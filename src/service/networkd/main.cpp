@@ -1,0 +1,259 @@
+#include "backend.hpp"
+#include "control.hpp"
+#include "interfaces.hpp"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace sx::networkd {
+namespace {
+using clock = std::chrono::steady_clock;
+
+// Close descriptors on every exceptional exit from daemon startup or dispatch.
+struct descriptor {
+    int fd = -1;
+
+    explicit descriptor(int value = -1) : fd(value) {}
+
+    ~descriptor() {
+        if(fd >= 0) {
+            ::close(fd);
+        }
+    }
+
+    descriptor(const descriptor&) = delete;
+    descriptor& operator=(const descriptor&) = delete;
+};
+
+// Never unlink an existing socket: a second daemon must not steal the endpoint.
+class listener {
+  public:
+    listener(const std::string& path, uid_t allowed_uid) : path_(path) {
+        sockaddr_un address{};
+        if(path.empty() || path.size() >= sizeof(address.sun_path)) {
+            throw std::runtime_error("invalid control socket path");
+        }
+        socket_.fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if(socket_.fd < 0) {
+            throw std::runtime_error("cannot create control socket");
+        }
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+        if(::bind(socket_.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+            throw std::runtime_error("cannot bind control socket (existing paths are not removed)");
+        }
+        if(::chown(path.c_str(), allowed_uid, getegid()) < 0 || ::chmod(path.c_str(), 0600) < 0 ||
+           ::listen(socket_.fd, 16) < 0) {
+            ::unlink(path.c_str());
+            throw std::runtime_error("cannot secure control socket");
+        }
+    }
+
+    ~listener() {
+        ::unlink(path_.c_str());
+    }
+
+    int fd() const {
+        return socket_.fd;
+    }
+
+  private:
+    std::string path_;
+    descriptor socket_;
+};
+
+// Buffer at most one reply per peer; slow readers cannot block daemon progress.
+struct peer {
+    int fd;
+    bool reply_pending = false;
+    wire_response reply{};
+    clock::time_point deadline = clock::now() + std::chrono::seconds(5);
+};
+
+// Reject unauthenticated peers before reading any commands, even with permissive parents.
+void accept_peer(int server, uid_t allowed_uid, std::vector<peer>& peers) {
+    const int fd = ::accept4(server, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if(fd < 0) {
+        return;
+    }
+    ucred credentials{};
+    socklen_t length = sizeof(credentials);
+    const bool authenticated =
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
+        length == sizeof(credentials) && (credentials.uid == allowed_uid || credentials.uid == 0);
+    if(!authenticated || peers.size() >= 64) {
+        ::close(fd);
+        return;
+    }
+    peers.push_back({fd});
+}
+
+// Receive exactly one record; malformed lengths close the connection without dispatch.
+bool service_peer(peer& client, short events, const control_actions& actions) {
+    const bool failed = (events & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+    if(failed || clock::now() >= client.deadline) {
+        return false;
+    }
+    if(client.reply_pending && (events & POLLOUT)) {
+        const auto sent = ::send(client.fd, &client.reply, sizeof(client.reply), MSG_NOSIGNAL);
+        if(sent == sizeof(client.reply)) {
+            client.reply_pending = false;
+            client.deadline = clock::now() + std::chrono::seconds(5);
+        } else {
+            const bool retryable =
+                sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+            if(!retryable) {
+                return false;
+            }
+        }
+    } else if(!client.reply_pending && (events & POLLIN)) {
+        wire_request request{};
+        const auto received = ::recv(client.fd, &request, sizeof(request), MSG_TRUNC);
+        if(received != sizeof(request)) {
+            return false;
+        }
+        client.reply = handle_request(request, actions);
+        client.reply_pending = true;
+        client.deadline = clock::now() + std::chrono::seconds(5);
+    }
+    return true;
+}
+
+// Apply a fresh CFtar snapshot; only successful transactions replace active state.
+void run(const std::string& archive, const std::string& socket_path, uid_t allowed_uid) {
+    ::umask(0077);
+    listener server(socket_path, allowed_uid);
+    topology_monitor monitor;
+    sigset_t signals;
+    sigemptyset(&signals);
+    for(int signal : {SIGTERM, SIGINT, SIGHUP}) {
+        sigaddset(&signals, signal);
+    }
+    if(sigprocmask(SIG_BLOCK, &signals, nullptr) < 0) {
+        throw std::runtime_error("cannot block signals");
+    }
+    descriptor signal_fd(signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK));
+    if(signal_fd.fd < 0) {
+        throw std::runtime_error("cannot open signal descriptor");
+    }
+
+    backend firewall;
+    auto configured = load_config(archive);
+    firewall.configure(configured);
+    control_actions actions;
+    actions.reload = [&] {
+        auto next = load_config(archive);
+        firewall.configure(next);
+        configured = std::move(next);
+    };
+    actions.apply = [&](const tuple& flow, unsigned ttl) { firewall.blackhole(flow, ttl); };
+
+    std::vector<peer> peers;
+    bool running = true;
+    bool topology_pending = false;
+    auto refresh_at = clock::now() + std::chrono::seconds(30);
+    while(running) {
+        std::vector<pollfd> fds{
+            {server.fd(), POLLIN, 0}, {monitor.fd(), POLLIN, 0}, {signal_fd.fd, POLLIN, 0}};
+        for(const auto& peer : peers) {
+            fds.push_back({peer.fd, short(peer.reply_pending ? POLLOUT : POLLIN), 0});
+        }
+        const int result = ::poll(fds.data(), fds.size(), 200);
+        if(result < 0) {
+            if(errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error("daemon poll failed");
+        }
+        if(fds[2].revents & POLLIN) {
+            signalfd_siginfo signal{};
+            if(::read(signal_fd.fd, &signal, sizeof(signal)) == sizeof(signal)) {
+                if(signal.ssi_signo == SIGHUP) {
+                    try {
+                        actions.reload();
+                    } catch(const std::exception& error) {
+                        std::cerr << "reload failed: " << error.what() << '\n';
+                    }
+                } else {
+                    running = false;
+                }
+            }
+        }
+        if(!running) {
+            break;
+        }
+        if(fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            throw std::runtime_error("topology monitor unavailable");
+        }
+        if((fds[1].revents & POLLIN) && monitor.drain() && !topology_pending) {
+            topology_pending = true;
+            refresh_at = clock::now() + std::chrono::milliseconds(200);
+        }
+        if(clock::now() >= refresh_at) {
+            try {
+                firewall.configure(configured);
+            } catch(const std::exception& error) {
+                std::cerr << "topology update failed: " << error.what() << '\n';
+            }
+            topology_pending = false;
+            refresh_at = clock::now() + std::chrono::seconds(30);
+        }
+        // Dispatch the original poll snapshot before accepting another peer.
+        for(std::size_t i = peers.size(); i > 0; --i) {
+            if(!service_peer(peers[i - 1], fds[i + 2].revents, actions)) {
+                ::close(peers[i - 1].fd);
+                peers.erase(peers.begin() + i - 1);
+            }
+        }
+        if(fds[0].revents & POLLIN) {
+            accept_peer(server.fd(), allowed_uid, peers);
+        }
+    }
+    for(const auto& peer : peers) {
+        ::close(peer.fd);
+    }
+}
+} // namespace
+} // namespace sx::networkd
+
+// Require explicit archive and endpoint paths so startup never touches an unintended config.
+int main(int argc, char** argv) {
+    if(argc == 2 && std::string(argv[1]) == "--help") {
+        std::cout << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n";
+        return 0;
+    }
+    if(argc < 3 || argc > 4) {
+        std::cerr << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n";
+        return 2;
+    }
+    try {
+        uid_t allowed_uid = geteuid();
+        if(argc == 4) {
+            const std::string value(argv[3]);
+            if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::runtime_error("invalid UID");
+            }
+            const auto parsed = std::stoull(value);
+            if(parsed >= static_cast<unsigned long long>(static_cast<uid_t>(-1))) {
+                throw std::runtime_error("invalid UID");
+            }
+            allowed_uid = static_cast<uid_t>(parsed);
+        }
+        sx::networkd::run(argv[1], argv[2], allowed_uid);
+        return 0;
+    } catch(const std::exception& error) {
+        std::cerr << "networkd: " << error.what() << '\n';
+        return 1;
+    }
+}

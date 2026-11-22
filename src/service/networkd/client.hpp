@@ -29,9 +29,9 @@ class client {
     void close();
     bool is_connected() const;
 
-    bool blackhole_add(const flow_tuple& tuple, std::uint32_t ttl_ms, bool add_reverse = true);
-    bool blackhole_remove(const flow_tuple& tuple, bool remove_reverse = true);
-    bool blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms, bool add_reverse = true);
+    bool blackhole_add(const flow_tuple& tuple, std::uint32_t ttl_ms);
+    bool blackhole_remove(const flow_tuple& tuple);
+    bool blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms);
     bool ping();
     // Success acknowledges that the current configuration was applied.
     bool reload();

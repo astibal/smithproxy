@@ -282,6 +282,7 @@ target_include_directories(smithproxy_libcli PUBLIC
 )
 
 include(${PROJECT_SOURCE_DIR}/cmake/SxCfTar.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/Networkd.cmake)
 
 add_executable(smithproxy-cftar
         src/resources/default_templates.cpp
@@ -869,6 +870,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_test(NAME unit.webhook_control COMMAND webhook_control_test)
 
         add_executable(sx_gtests_networkd_blackhole
+                src/service/networkd/control.cpp
+                tests/unit/service/networkd/control_tests.cpp
                 src/service/networkd/interfaces.cpp
                 src/service/networkd/client.cpp
                 src/service/networkd/rules.cpp

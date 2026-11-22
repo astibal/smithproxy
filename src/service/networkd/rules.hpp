@@ -23,7 +23,8 @@ priorities choose_priorities(const configuration&, const std::string& ruleset_js
 std::string interception_rules(const configuration&, const priorities&, bool replacing);
 
 // Generate persistent timed sets and their drop chains.
-std::string blackhole_rules(const configuration&, const priorities&);
+std::string blackhole_rules(const configuration&, const priorities&,
+                            const std::string& chain_suffix = "");
 
 // Generate a bidirectional lease update; zero TTL removes the entries.
 std::string blackhole_update(const configuration&, const std::vector<tuple>&, unsigned ttl_ms);

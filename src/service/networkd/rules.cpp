@@ -205,7 +205,8 @@ std::string interception_rules(const configuration& config, const priorities& ho
 }
 
 // Create persistent timeout sets and bidirectional drop lookups at every hook.
-std::string blackhole_rules(const configuration& config, const priorities& hook_priorities) {
+std::string blackhole_rules(const configuration& config, const priorities& hook_priorities,
+                            const std::string& chain_suffix) {
     const std::string table = config.table + "_blackhole";
     std::ostringstream commands;
     commands << "create table inet " << table
@@ -217,14 +218,15 @@ std::string blackhole_rules(const configuration& config, const priorities& hook_
     }
 
     for(const auto* hook : {"prerouting", "input", "forward", "output", "postrouting"}) {
-        chain(commands, table, hook, "filter", hook, hook_priorities.at(hook));
+        const auto name = std::string(hook) + chain_suffix;
+        chain(commands, table, name.c_str(), "filter", hook, hook_priorities.at(hook));
         // Consult current routing state too: an existing lease must not match
         // this box if an endpoint becomes local after the admission check.
-        commands << "add rule inet " << table << " " << hook << " fib saddr type local return\n";
-        commands << "add rule inet " << table << " " << hook << " fib daddr type local return\n";
+        commands << "add rule inet " << table << " " << name << " fib saddr type local return\n";
+        commands << "add rule inet " << table << " " << name << " fib daddr type local return\n";
         for(int family : {4, 6}) {
             const auto* ip = family == 4 ? "ip" : "ip6";
-            commands << "add rule inet " << table << " " << hook
+            commands << "add rule inet " << table << " " << name
                      << " meta l4proto { tcp, udp } meta l4proto . " << ip << " saddr . th sport . "
                      << ip << " daddr . th dport @blocked" << family << " counter drop\n";
         }

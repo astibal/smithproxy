@@ -1,0 +1,31 @@
+#pragma once
+#include "config.hpp"
+#include "rules.hpp"
+#include <memory>
+#include <string>
+
+struct nft_ctx;
+
+namespace sx::networkd {
+
+// One context owns the netlink socket and therefore our nftables owner tables.
+class backend {
+  public:
+    backend();
+    ~backend();
+    backend(const backend&) = delete;
+    backend& operator=(const backend&) = delete;
+
+    // Commit all changes before returning; exceptions leave the previous config active.
+    void configure(configuration config);
+    // Return only after kernel acknowledgement. Both directions share one transaction.
+    void blackhole(const tuple& flow, unsigned ttl_ms);
+
+  private:
+    std::string execute(const std::string& commands);
+    nft_ctx* context_ = nullptr;
+    std::unique_ptr<configuration> active_;
+    std::string last_rules_;
+};
+
+} // namespace sx::networkd

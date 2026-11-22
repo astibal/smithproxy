@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
@@ -21,21 +22,23 @@ namespace {
 
 // Wait for socket readiness, retrying interrupted poll calls.
 bool wait_for_fd(int fd, short events, std::uint32_t timeout_ms) {
-    struct pollfd descriptor;
-    int result;
-
-    descriptor.fd = fd;
-    descriptor.events = events;
-    descriptor.revents = 0;
-
-    do {
-        result = poll(&descriptor, 1, static_cast<int>(timeout_ms));
-    } while(result < 0 && errno == EINTR);
-
-    if(result <= 0) {
-        return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    pollfd descriptor{fd, events, 0};
+    for(;;) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   deadline - std::chrono::steady_clock::now())
+                                   .count();
+        const int result =
+            poll(&descriptor, 1, static_cast<int>(std::max<std::int64_t>(0, remaining)));
+        if(result < 0 && errno == EINTR) {
+            if(std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            continue;
+        }
+        const bool failed = (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        return result > 0 && !failed && (descriptor.revents & events) != 0;
     }
-    return (descriptor.revents & events) != 0;
 }
 
 // Identify transport failures for which a fresh connection may help.
@@ -205,18 +208,18 @@ bool client::endpoint_from_socket(int socket_fd, bool peer, endpoint& output) {
     return false;
 }
 
-// Request a timed blackhole lease, optionally covering the reverse direction.
-bool client::blackhole_add(const flow_tuple& tuple, std::uint32_t ttl_ms, bool add_reverse) {
-    return transact(operation_blackhole_add, &tuple, ttl_ms, add_reverse);
+// Request a timed blackhole lease covering both directions.
+bool client::blackhole_add(const flow_tuple& tuple, std::uint32_t ttl_ms) {
+    return transact(operation_blackhole_add, &tuple, ttl_ms, true);
 }
 
-// Remove a tuple lease and optionally its reverse entry.
-bool client::blackhole_remove(const flow_tuple& tuple, bool remove_reverse) {
-    return transact(operation_blackhole_remove, &tuple, 0, remove_reverse);
+// Remove both directions of a tuple lease.
+bool client::blackhole_remove(const flow_tuple& tuple) {
+    return transact(operation_blackhole_remove, &tuple, 0, true);
 }
 
 // Derive the flow tuple from a connected socket and request a blackhole lease.
-bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms, bool add_reverse) {
+bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms) {
     endpoint source;
     endpoint destination;
     flow_tuple tuple;
@@ -268,7 +271,7 @@ bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms, bool add_
     tuple.destination_address = destination_text.data();
     tuple.destination_port = destination.port;
 
-    return transact_locked(operation_blackhole_add, &tuple, ttl_ms, add_reverse, true);
+    return transact_locked(operation_blackhole_add, &tuple, ttl_ms, true, true);
 }
 
 // Request a configuration reload and wait for its acknowledgement.
@@ -345,6 +348,7 @@ bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tu
         return false;
     }
     if(!wait_for_fd(socket_fd_, POLLOUT, timeout_ms_)) {
+        close_locked();
         last_error_ = "control socket send timeout";
         return false;
     }
