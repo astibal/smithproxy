@@ -1,0 +1,71 @@
+#ifndef SMITHPROXY_NETWORKD_PROTOCOL_H
+#define SMITHPROXY_NETWORKD_PROTOCOL_H
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sx::networkd {
+
+constexpr std::uint32_t protocol_magic = 0x53584e44U; // "SXND"
+constexpr std::uint16_t protocol_version = 1;
+constexpr std::size_t response_message_size = 128;
+
+// Keep daemon control and feature-specific commands in separate opcode ranges.
+enum operation : std::uint16_t {
+    operation_ping = 3,
+    operation_reload = 4,
+
+    // Blackhole commands occupy the 10000 range.
+    operation_blackhole_add = 10001,
+    operation_blackhole_remove = 10002
+};
+
+enum request_flags : std::uint16_t { request_flag_reverse = 1U << 0 };
+
+enum status_code : std::uint16_t {
+    status_ok = 0,
+    status_bad_request = 1,
+    status_unauthorized = 2,
+    status_not_ready = 3,
+    status_backend_error = 4,
+    status_internal_error = 5
+};
+
+// One SOCK_SEQPACKET record carries exactly one request or response.
+// Multibyte numeric fields use network byte order; addresses contain raw bytes.
+#pragma pack(push, 1)
+
+// Request IDs correlate acknowledgements; unused tuple fields are zeroed.
+struct wire_request {
+    std::uint32_t magic;
+    std::uint16_t version;
+    std::uint16_t operation;
+    std::uint32_t request_id;
+    std::uint8_t family;
+    std::uint8_t protocol;
+    std::uint16_t flags;
+    std::uint16_t source_port;
+    std::uint16_t destination_port;
+    std::uint32_t ttl_ms;
+    std::uint8_t source_address[16];
+    std::uint8_t destination_address[16];
+};
+
+// Status and optional diagnostic text describe the result of one request.
+struct wire_response {
+    std::uint32_t magic;
+    std::uint16_t version;
+    std::uint16_t status;
+    std::uint32_t request_id;
+    std::int32_t system_error;
+    char message[response_message_size];
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(wire_request) == 56, "wire_request layout changed");
+static_assert(sizeof(wire_response) == 144, "wire_response layout changed");
+
+} // namespace sx::networkd
+
+#endif

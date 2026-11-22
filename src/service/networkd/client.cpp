@@ -1,0 +1,405 @@
+#include "client.hpp"
+#include "address.hpp"
+
+#include "protocol.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <limits>
+
+namespace sx::networkd {
+
+namespace {
+
+// Wait for socket readiness, retrying interrupted poll calls.
+bool wait_for_fd(int fd, short events, std::uint32_t timeout_ms) {
+    struct pollfd descriptor;
+    int result;
+
+    descriptor.fd = fd;
+    descriptor.events = events;
+    descriptor.revents = 0;
+
+    do {
+        result = poll(&descriptor, 1, static_cast<int>(timeout_ms));
+    } while(result < 0 && errno == EINTR);
+
+    if(result <= 0) {
+        return false;
+    }
+    return (descriptor.revents & events) != 0;
+}
+
+// Identify transport failures for which a fresh connection may help.
+bool is_reconnect_error(int error_number) {
+    return error_number == EPIPE || error_number == ECONNRESET || error_number == ENOTCONN ||
+           error_number == EBADF;
+}
+
+} // namespace
+
+// Store the control endpoint and clamp the timeout to the poll API range.
+client::client(const std::string& socket_path, std::uint32_t timeout_ms)
+    : socket_path_(socket_path),
+      timeout_ms_(
+          std::min(timeout_ms, static_cast<std::uint32_t>(std::numeric_limits<int>::max()))),
+      socket_fd_(-1), next_request_id_(1) {}
+
+// Close the control connection while holding the client lock.
+client::~client() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    close_locked();
+}
+
+// Open the control connection under the client lock.
+bool client::connect() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return connect_locked();
+}
+
+// Reuse an open socket or connect to the configured Unix endpoint; caller holds the lock.
+bool client::connect_locked() {
+    struct sockaddr_un address;
+    int new_socket;
+
+    if(socket_fd_ >= 0) {
+        return true;
+    }
+    if(socket_path_.empty() || socket_path_.size() >= sizeof(address.sun_path)) {
+        last_error_ = "control socket path is empty or too long";
+        return false;
+    }
+
+    new_socket = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if(new_socket < 0) {
+        last_error_ = "socket() failed: ";
+        last_error_ += std::strerror(errno);
+        return false;
+    }
+
+    std::memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
+
+    if(::connect(new_socket, reinterpret_cast<const struct sockaddr*>(&address), sizeof(address)) !=
+       0) {
+        last_error_ = "connect() failed: ";
+        last_error_ += std::strerror(errno);
+        ::close(new_socket);
+        return false;
+    }
+
+    socket_fd_ = new_socket;
+    last_error_.clear();
+    return true;
+}
+
+// Close the control connection under the client lock.
+void client::close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    close_locked();
+}
+
+// Release the socket and clear its cached descriptor; caller holds the lock.
+void client::close_locked() {
+    if(socket_fd_ >= 0) {
+        ::close(socket_fd_);
+        socket_fd_ = -1;
+    }
+}
+
+// Report whether a descriptor is open; this does not probe daemon liveness.
+bool client::is_connected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return socket_fd_ >= 0;
+}
+
+// Parse a numeric address and normalize IPv4-mapped IPv6 to IPv4.
+bool client::make_endpoint(const std::string& address, std::uint16_t port, endpoint& output) {
+    if(address.find('\0') != std::string::npos) {
+        last_error_ = "invalid embedded NUL in address";
+        return false;
+    }
+    output.address.fill(0);
+    output.port = port;
+
+    if(inet_pton(AF_INET, address.c_str(), output.address.data()) == 1) {
+        output.family = 4;
+        return true;
+    }
+    if(inet_pton(AF_INET6, address.c_str(), output.address.data()) == 1) {
+        const struct in6_addr* address_ipv6;
+
+        address_ipv6 = reinterpret_cast<const struct in6_addr*>(output.address.data());
+        if(IN6_IS_ADDR_V4MAPPED(address_ipv6)) {
+            std::memmove(output.address.data(), output.address.data() + 12, 4);
+            std::memset(output.address.data() + 4, 0, 12);
+            output.family = 4;
+        } else {
+            output.family = 6;
+        }
+        return true;
+    }
+
+    last_error_ = "invalid IPv4 or IPv6 address: " + address;
+    return false;
+}
+
+// Read a local or peer endpoint without taking ownership of the socket.
+bool client::endpoint_from_socket(int socket_fd, bool peer, endpoint& output) {
+    struct sockaddr_storage address;
+    socklen_t address_length;
+    int result;
+
+    std::memset(&address, 0, sizeof(address));
+    address_length = sizeof(address);
+
+    if(peer) {
+        result =
+            getpeername(socket_fd, reinterpret_cast<struct sockaddr*>(&address), &address_length);
+    } else {
+        result =
+            getsockname(socket_fd, reinterpret_cast<struct sockaddr*>(&address), &address_length);
+    }
+    if(result != 0) {
+        last_error_ = peer ? "getpeername() failed: " : "getsockname() failed: ";
+        last_error_ += std::strerror(errno);
+        return false;
+    }
+
+    output.address.fill(0);
+    if(address.ss_family == AF_INET) {
+        const struct sockaddr_in* address_ipv4;
+
+        address_ipv4 = reinterpret_cast<const struct sockaddr_in*>(&address);
+        output.family = 4;
+        output.port = ntohs(address_ipv4->sin_port);
+        std::memcpy(output.address.data(), &address_ipv4->sin_addr, 4);
+        return true;
+    }
+    if(address.ss_family == AF_INET6) {
+        const struct sockaddr_in6* address_ipv6;
+
+        address_ipv6 = reinterpret_cast<const struct sockaddr_in6*>(&address);
+        output.port = ntohs(address_ipv6->sin6_port);
+        if(IN6_IS_ADDR_V4MAPPED(&address_ipv6->sin6_addr)) {
+            output.family = 4;
+            std::memcpy(output.address.data(), &address_ipv6->sin6_addr.s6_addr[12], 4);
+        } else {
+            output.family = 6;
+            std::memcpy(output.address.data(), &address_ipv6->sin6_addr, 16);
+        }
+        return true;
+    }
+
+    last_error_ =
+        peer ? "unsupported peer socket address family" : "unsupported local socket address family";
+    return false;
+}
+
+// Request a timed blackhole lease, optionally covering the reverse direction.
+bool client::blackhole_add(const flow_tuple& tuple, std::uint32_t ttl_ms, bool add_reverse) {
+    return transact(operation_blackhole_add, &tuple, ttl_ms, add_reverse);
+}
+
+// Remove a tuple lease and optionally its reverse entry.
+bool client::blackhole_remove(const flow_tuple& tuple, bool remove_reverse) {
+    return transact(operation_blackhole_remove, &tuple, 0, remove_reverse);
+}
+
+// Derive the flow tuple from a connected socket and request a blackhole lease.
+bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms, bool add_reverse) {
+    endpoint source;
+    endpoint destination;
+    flow_tuple tuple;
+    std::array<char, INET6_ADDRSTRLEN> source_text;
+    std::array<char, INET6_ADDRSTRLEN> destination_text;
+    socklen_t type_length;
+    int socket_type;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if(!endpoint_from_socket(socket_fd, true, source) ||
+       !endpoint_from_socket(socket_fd, false, destination)) {
+        return false;
+    }
+    if(source.family != destination.family) {
+        last_error_ = "socket endpoints use different address families";
+        return false;
+    }
+
+    socket_type = 0;
+    type_length = sizeof(socket_type);
+    if(getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &socket_type, &type_length) != 0) {
+        last_error_ = "getsockopt(SO_TYPE) failed: ";
+        last_error_ += std::strerror(errno);
+        return false;
+    }
+    if(socket_type == SOCK_STREAM) {
+        tuple.protocol = IPPROTO_TCP;
+    } else if(socket_type == SOCK_DGRAM) {
+        tuple.protocol = IPPROTO_UDP;
+    } else {
+        last_error_ = "only TCP and UDP sockets are supported";
+        return false;
+    }
+
+    source_text.fill(0);
+    destination_text.fill(0);
+    if(inet_ntop(source.family == 4 ? AF_INET : AF_INET6, source.address.data(), source_text.data(),
+                 source_text.size()) == nullptr ||
+       inet_ntop(destination.family == 4 ? AF_INET : AF_INET6, destination.address.data(),
+                 destination_text.data(), destination_text.size()) == nullptr) {
+        last_error_ = "inet_ntop() failed: ";
+        last_error_ += std::strerror(errno);
+        return false;
+    }
+
+    tuple.source_address = source_text.data();
+    tuple.source_port = source.port;
+    tuple.destination_address = destination_text.data();
+    tuple.destination_port = destination.port;
+
+    return transact_locked(operation_blackhole_add, &tuple, ttl_ms, add_reverse, true);
+}
+
+// Request a configuration reload and wait for its acknowledgement.
+bool client::reload() {
+    return transact(operation_reload, nullptr, 0, false);
+}
+
+// Probe daemon responsiveness with a request/response exchange.
+bool client::ping() {
+    return transact(operation_ping, nullptr, 0, false);
+}
+
+// Serialize a complete exchange under the client lock.
+bool client::transact(std::uint16_t operation_value, const flow_tuple* tuple, std::uint32_t ttl_ms,
+                      bool reverse) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return transact_locked(operation_value, tuple, ttl_ms, reverse, true);
+}
+
+// Encode one request, validate its response and optionally retry a broken connection.
+// The caller holds the lock throughout the exchange.
+bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tuple,
+                             std::uint32_t ttl_ms, bool reverse, bool allow_reconnect) {
+    wire_request request;
+    wire_response response;
+    endpoint source;
+    endpoint destination;
+    ssize_t count;
+    int saved_error;
+
+    std::memset(&request, 0, sizeof(request));
+    request.magic = htonl(protocol_magic);
+    request.version = htons(protocol_version);
+    request.operation = htons(operation_value);
+    request.request_id = htonl(next_request_id_++);
+
+    if(tuple != nullptr) {
+        if(!make_endpoint(tuple->source_address, tuple->source_port, source) ||
+           !make_endpoint(tuple->destination_address, tuple->destination_port, destination)) {
+            return false;
+        }
+        const bool unspecified_endpoint =
+            unspecified_address(source.address.data(), source.family) ||
+            unspecified_address(destination.address.data(), destination.family);
+        if(unspecified_endpoint) {
+            last_error_ = "blackhole address must not be unspecified";
+            return false;
+        }
+        if(source.family != destination.family) {
+            last_error_ = "tuple endpoints use different address families";
+            return false;
+        }
+        if(tuple->protocol != IPPROTO_TCP && tuple->protocol != IPPROTO_UDP) {
+            last_error_ = "tuple protocol must be TCP(6) or UDP(17)";
+            return false;
+        }
+        if(source.port == 0 || destination.port == 0) {
+            last_error_ = "tuple ports must be non-zero";
+            return false;
+        }
+
+        request.family = source.family;
+        request.protocol = tuple->protocol;
+        request.flags = htons(reverse ? request_flag_reverse : 0);
+        request.source_port = htons(source.port);
+        request.destination_port = htons(destination.port);
+        request.ttl_ms = htonl(ttl_ms);
+        std::memcpy(request.source_address, source.address.data(), source.family == 4 ? 4 : 16);
+        std::memcpy(request.destination_address, destination.address.data(),
+                    destination.family == 4 ? 4 : 16);
+    }
+
+    if(!connect_locked()) {
+        return false;
+    }
+    if(!wait_for_fd(socket_fd_, POLLOUT, timeout_ms_)) {
+        last_error_ = "control socket send timeout";
+        return false;
+    }
+
+    count = send(socket_fd_, &request, sizeof(request), MSG_NOSIGNAL);
+    if(count != static_cast<ssize_t>(sizeof(request))) {
+        saved_error = count < 0 ? errno : EIO;
+        close_locked();
+        if(allow_reconnect && is_reconnect_error(saved_error)) {
+            return transact_locked(operation_value, tuple, ttl_ms, reverse, false);
+        }
+        last_error_ = "control socket send failed: ";
+        last_error_ += std::strerror(saved_error);
+        return false;
+    }
+
+    if(!wait_for_fd(socket_fd_, POLLIN, timeout_ms_)) {
+        last_error_ = "control socket response timeout";
+        close_locked();
+        return false;
+    }
+
+    std::memset(&response, 0, sizeof(response));
+    count = recv(socket_fd_, &response, sizeof(response), MSG_TRUNC);
+    if(count != static_cast<ssize_t>(sizeof(response))) {
+        saved_error = count < 0 ? errno : ECONNRESET;
+        close_locked();
+        last_error_ = "control socket response failed: ";
+        last_error_ += std::strerror(saved_error);
+        return false;
+    }
+    if(ntohl(response.magic) != protocol_magic || ntohs(response.version) != protocol_version ||
+       ntohl(response.request_id) != ntohl(request.request_id)) {
+        last_error_ = "invalid control socket response";
+        close_locked();
+        return false;
+    }
+
+    response.message[response_message_size - 1] = '\0';
+    if(ntohs(response.status) != status_ok) {
+        last_error_.assign(response.message);
+        if(last_error_.empty()) {
+            last_error_ = "daemon rejected request";
+        }
+        return false;
+    }
+
+    last_error_.clear();
+    return true;
+}
+
+// Return a snapshot of the most recent client error under the lock.
+std::string client::last_error() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_error_;
+}
+
+} // namespace sx::networkd
