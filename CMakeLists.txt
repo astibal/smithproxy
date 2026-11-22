@@ -281,24 +281,16 @@ target_include_directories(smithproxy_libcli PUBLIC
         ${PROJECT_SOURCE_DIR}/src/service/libcli
 )
 
+include(${PROJECT_SOURCE_DIR}/cmake/SxCfTar.cmake)
+
 add_executable(smithproxy-cftar
         src/resources/default_templates.cpp
-        src/utils/crypto.cpp
         src/service/cfgapi/cftar_main.cpp
         src/service/cfgapi/cftar_cli.cpp
-        src/service/cfgapi/cfg_pack.cpp
-        src/service/cfgapi/cfg_archive.cpp
-        src/service/cfgapi/cfg_archive_session.cpp
-        src/service/cfgapi/cfg_io.cpp
-        src/service/cfgapi/cfg_exposure.cpp
-        src/service/cfgapi/cfg_file_lock.cpp
-        src/service/cfgapi/cfg_runtime_tree.cpp
-        src/service/cfgapi/cfg_tar.cpp
 )
 target_include_directories(smithproxy-cftar PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(smithproxy-cftar PRIVATE
-        smithproxy_libcli pthread crypto LibArchive::LibArchive
-        nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
+        sxcftar smithproxy_libcli pthread)
 
 # Ship a native configuration from the first installation. The historical
 # files remain package inputs for upgrades and emergency fallback, but a new
@@ -350,7 +342,6 @@ add_executable(smithproxy
 
         src/main.cpp
         src/smithlog.cpp
-        src/utils/crypto.cpp
         src/resources/default_templates.cpp
         src/service/cfgapi/cfgapi.cpp
         src/service/cfgapi/cfg_lease.cpp
@@ -364,17 +355,12 @@ add_executable(smithproxy
         src/service/cfgapi/cfg_template_files.cpp
         src/service/cfgapi/cfg_template_maintenance.cpp
         src/service/cfgapi/cfg_resource_write.cpp
-        src/service/cfgapi/cfg_io.cpp
-        src/service/cfgapi/cfg_runtime_tree.cpp
         src/service/httpd/cfg/save.cpp
         src/service/httpd/cfg/archive.cpp
         src/service/httpd/cfg/transaction.cpp
         src/service/httpd/cfg/state.cpp
         src/service/cfgapi/cfg_update.cpp
         src/service/cfgapi/cfg_revision.cpp
-        src/service/cfgapi/cfg_tar.cpp
-        src/service/cfgapi/cfg_archive.cpp
-        src/service/cfgapi/cfg_pack.cpp
         src/staticcontent.cpp
         src/proxy/tls_replacement.cpp
 
@@ -638,7 +624,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
     find_package(GTest)
     if(GTEST_FOUND)
         add_executable(sx_gtests
-                src/service/cfgapi/cfg_pack.cpp
                 src/resources/default_templates.cpp
                 src/inspect/dns.cpp
                 src/inspect/protocol_fork.cpp
@@ -666,7 +651,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/utils/str_test.cpp
                 tests/unit/utils/fs_test.cpp
                 tests/unit/utils/atomic_json_tests.cpp
-                src/utils/crypto.cpp
                 tests/unit/utils/crypto_tests.cpp
                 tests/unit/base/staticcontent_tests.cpp
                 tests/unit/ext/nltemplate/nltemplate_tests.cpp
@@ -761,8 +745,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/cfgapi/cfg_tx_basket_tests.cpp
                 src/service/cfgapi/cfg_save.cpp
                 tests/unit/service/cfgapi/cfg_save_tests.cpp
-                src/service/cfgapi/cfg_tar.cpp
-                src/service/cfgapi/cfg_archive.cpp
                 src/service/cfgapi/cfg_archive_restore.cpp
                 tests/unit/service/cfgapi/cfg_archive_restore_tests.cpp
                 src/service/cfgapi/cfg_template_files.cpp
@@ -867,12 +849,9 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         )
 
         add_executable(sx_gtests_cfg_archive_monitor
-                src/utils/crypto.cpp
                 src/service/comm.cpp
                 src/service/privileged_file.cpp
                 src/service/reload/file_reload_service.cpp
-                src/service/cfgapi/cfg_tar.cpp
-                src/service/cfgapi/cfg_archive.cpp
                 src/service/cfgapi/cfg_archive_monitor.cpp
                 tests/unit/service/cfg_archive_monitor_tests.cpp
         )
@@ -950,7 +929,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_compile_definitions(tls_testbed PRIVATE
                 SMITHPROXY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
-        target_link_libraries(sx_gtests gtest gtest_main smithproxy_libcli smithproxy_qpack socle_lib pthread crypto ssl crypt
+        target_link_libraries(sx_gtests sxcftar gtest gtest_main smithproxy_libcli smithproxy_qpack socle_lib pthread crypto ssl crypt
                 LibArchive::LibArchive nlohmann_json::nlohmann_json ${UNWIND_LIB})
         add_executable(sx_gtests_cfg_tar
                 src/ext/nltemplate/nltemplate.cpp
@@ -963,21 +942,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/cfg_template_maintenance_tests.cpp
                 src/resources/default_templates.cpp
                 tests/unit/service/default_templates_tests.cpp
-                src/utils/crypto.cpp
-                src/service/cfgapi/cfg_tar.cpp
-                src/service/cfgapi/cfg_archive.cpp
-                src/service/cfgapi/cfg_archive_session.cpp
-                src/service/cfgapi/cfg_io.cpp
-                src/service/cfgapi/cfg_exposure.cpp
-                src/service/cfgapi/cfg_file_lock.cpp
-                src/service/cfgapi/cfg_pack.cpp
-                src/service/cfgapi/cfg_runtime_tree.cpp
                 tests/unit/service/cfg_tar_tests.cpp
                 tests/unit/service/cfg_archive_tests.cpp
                 tests/unit/service/cfg_archive_session_tests.cpp
                 tests/unit/service/cfg_pack_tests.cpp
                 tests/unit/service/cfg_runtime_tree_tests.cpp)
-        target_link_libraries(sx_gtests_cfg_tar PRIVATE gtest gtest_main
+        target_link_libraries(sx_gtests_cfg_tar PRIVATE sxcftar gtest gtest_main
                 pthread crypto LibArchive::LibArchive nlohmann_json::nlohmann_json
                 ${LIBCONFIGPP_LIBRARIES})
         target_compile_definitions(sx_gtests_cfg_tar PRIVATE
@@ -985,12 +955,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_test(NAME unit.cfg_tar COMMAND sx_gtests_cfg_tar)
 
         add_executable(sx_gtests_cfg_io_faults
-                src/utils/crypto.cpp
-                src/service/cfgapi/cfg_tar.cpp
-                src/service/cfgapi/cfg_archive.cpp
-                src/service/cfgapi/cfg_pack.cpp
                 tests/unit/service/cfg_io_fault_tests.cpp)
-        target_link_libraries(sx_gtests_cfg_io_faults PRIVATE gtest gtest_main
+        target_link_libraries(sx_gtests_cfg_io_faults PRIVATE sxcftar gtest gtest_main
                 pthread crypto LibArchive::LibArchive nlohmann_json::nlohmann_json)
         target_link_options(sx_gtests_cfg_io_faults PRIVATE
                 -Wl,--wrap=open -Wl,--wrap=openat
@@ -1030,7 +996,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_file_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_cfg_archive_monitor PRIVATE
-                gtest gtest_main socle_lib pthread crypto ssl
+                sxcftar gtest gtest_main socle_lib pthread crypto ssl
                 LibArchive::LibArchive nlohmann_json::nlohmann_json)
         target_link_libraries(sx_gtests_gre_broker gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_cli_broker gtest gtest_main pthread)
@@ -1594,7 +1560,7 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy smithproxy_libcli smithproxy_qpack socle_lib pthread ssl crypto rt
+target_link_libraries(smithproxy sxcftar smithproxy_libcli smithproxy_qpack socle_lib pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")
