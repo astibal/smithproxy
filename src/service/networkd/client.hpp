@@ -8,6 +8,8 @@
 
 namespace sx::networkd {
 
+inline constexpr const char* default_control_socket = "/run/smithproxy-networkd/control.sock";
+
 struct flow_tuple {
     std::string source_address;
     std::uint16_t source_port;
@@ -18,7 +20,7 @@ struct flow_tuple {
 
 class client {
   public:
-    explicit client(const std::string& socket_path = "/run/smithproxy/networkd.sock",
+    explicit client(const std::string& socket_path = default_control_socket,
                     std::uint32_t timeout_ms = 2000);
     ~client();
 

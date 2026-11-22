@@ -26,7 +26,11 @@ root = Path(tempfile.mkdtemp(prefix='sx-networkd-'))
 (root / 'startup.cfg').write_text('# Networkd integration fixture\n')
 subprocess.run([build / 'smithproxy-cftar', 'create', '--config', root / 'main.cfg', '--startup', root / 'startup.cfg', '--output', root / 'config.cftar'], check=True)
 log = open(root / 'daemon.log', 'w+')
-p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log)
+notifier = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+notifier.bind(str(root / 'notify.sock'))
+notifier.settimeout(3)
+daemon_env = {**os.environ, 'NOTIFY_SOCKET': str(root / 'notify.sock')}
+p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log, env=daemon_env)
 try:
     for i in range(100):
         if p.poll() is not None:
@@ -54,6 +58,8 @@ try:
         magic, version, status, rid = struct.unpack('!IHHI', response[:12])
         assert (magic, version, rid) == (0x53584E44, 1, 42)
         return (status, response[16:].split(b'\x00')[0])
+    assert b'READY=1' in notifier.recv(1024)
+    subprocess.run(['nft', 'list', 'table', 'inet', 'smithproxy_networkd'], check=True, stdout=subprocess.DEVNULL)
     assert request(3)[0] == 0
     print('ping OK', flush=True)
 
@@ -123,10 +129,13 @@ try:
         pending.replace(root / 'config.cftar')
 
     change_config('after')
+    subprocess.run([build / 'smithproxy-networkd', '--reload', root / 'control.sock'], check=True)
     assert request(4)[0] == 0
     send_teardown(4)
     assert observed() is None, 'reload discarded blackhole'
     change_config('invalid')
+    reload_result = subprocess.run([build / 'smithproxy-networkd', '--reload', root / 'control.sock'], capture_output=True)
+    assert reload_result.returncode != 0
     assert request(4)[0] != 0
     send_teardown(4)
     assert observed() is None, 'failed reload discarded blackhole'
@@ -141,7 +150,7 @@ try:
     sock.close()
     p.terminate()
     p.wait(timeout=5)
-    p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log)
+    p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log, env=daemon_env)
     for i in range(100):
         assert p.poll() is None, 'restart failed'
         try:
@@ -154,6 +163,8 @@ try:
             time.sleep(0.05)
     else:
         raise RuntimeError('restart socket not ready')
+    assert b'READY=1' in notifier.recv(1024)
+    subprocess.run(['nft', 'list', 'table', 'inet', 'smithproxy_networkd'], check=True, stdout=subprocess.DEVNULL)
     assert request(3)[0] == 0
     data = json.loads(subprocess.check_output(['nft', '-j', 'list', 'set', 'inet', 'smithproxy_networkd_blackhole', 'blocked4']))
     assert len(next((item['set'] for item in data['nftables'] if 'set' in item))['elem']) == 2

@@ -1,3 +1,10 @@
+# The small control client has no dependency on nftables or the daemon build option.
+add_library(sxnetworkd_client STATIC src/service/networkd/client.cpp)
+add_library(Smithproxy::NetworkClient ALIAS sxnetworkd_client)
+target_compile_features(sxnetworkd_client PUBLIC cxx_std_17)
+target_include_directories(sxnetworkd_client PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(sxnetworkd_client PRIVATE pthread)
+
 # Keep libnftables out of CONNECT-only installations and the main proxy binary.
 option(SMITHPROXY_NETWORKD "Build the optional Linux networking daemon" OFF)
 if(SMITHPROXY_NETWORKD)
@@ -20,5 +27,5 @@ if(SMITHPROXY_NETWORKD)
     target_include_directories(smithproxy-networkd PRIVATE
             ${PROJECT_SOURCE_DIR}/src ${NFTABLES_INCLUDE_DIR} ${LIBCONFIGPP_INCLUDE_DIRS})
     target_link_libraries(smithproxy-networkd PRIVATE
-            Smithproxy::CfTar nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
+            Smithproxy::CfTar Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
 endif()

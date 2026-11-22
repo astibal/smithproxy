@@ -1,5 +1,6 @@
 #include "backend.hpp"
 #include "control.hpp"
+#include "client.hpp"
 #include "interfaces.hpp"
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -12,6 +13,8 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <cstddef>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -130,6 +133,87 @@ bool service_peer(peer& client, short events, const control_actions& actions) {
     return true;
 }
 
+// Consume a service signal; reload errors keep the current process and rules alive.
+bool handle_signal(int fd, short events, const control_actions& actions) {
+    if(events & POLLIN) {
+        signalfd_siginfo signal{};
+        if(::read(fd, &signal, sizeof(signal)) == sizeof(signal)) {
+            if(signal.ssi_signo == SIGHUP) {
+                try {
+                    actions.reload();
+                } catch(const std::exception& error) {
+                    std::cerr << "reload failed: " << error.what() << '\n';
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Coalesce bursts of topology notifications, with a periodic recovery rescan.
+void refresh_topology(topology_monitor& monitor, short events, backend& firewall,
+                      const configuration& configured, bool& topology_pending,
+                      clock::time_point& refresh_at) {
+    if(events & (POLLERR | POLLHUP | POLLNVAL)) {
+        throw std::runtime_error("topology monitor unavailable");
+    }
+    if((events & POLLIN) && monitor.drain() && !topology_pending) {
+        topology_pending = true;
+        refresh_at = clock::now() + std::chrono::milliseconds(200);
+    }
+    if(clock::now() >= refresh_at) {
+        try {
+            firewall.configure(configured);
+        } catch(const std::exception& error) {
+            std::cerr << "topology update failed: " << error.what() << '\n';
+        }
+        topology_pending = false;
+        refresh_at = clock::now() + std::chrono::seconds(30);
+    }
+}
+
+// Process only peers represented in the poll snapshot, removing disconnected clients.
+void dispatch_peers(std::vector<peer>& peers, const std::vector<pollfd>& fds,
+                    const control_actions& actions) {
+    // Dispatch the original poll snapshot before accepting another peer.
+    for(std::size_t i = peers.size(); i > 0; --i) {
+        if(!service_peer(peers[i - 1], fds[i + 2].revents, actions)) {
+            ::close(peers[i - 1].fd);
+            peers.erase(peers.begin() + i - 1);
+        }
+    }
+}
+
+// Signal systemd readiness only after initial configuration has committed in the kernel.
+void notify_service_ready() {
+    const char* endpoint = std::getenv("NOTIFY_SOCKET");
+    if(!endpoint || !*endpoint) {
+        return;
+    }
+    sockaddr_un address{};
+    const auto length = std::strlen(endpoint);
+    if(length >= sizeof(address.sun_path) || (endpoint[0] != '/' && endpoint[0] != '@')) {
+        throw std::runtime_error("invalid systemd notify socket");
+    }
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, endpoint, length);
+    const bool abstract = endpoint[0] == '@';
+    if(abstract) {
+        address.sun_path[0] = '\0';
+    }
+    descriptor socket(::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    const auto address_length =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + length + (abstract ? 0 : 1));
+    constexpr char ready[] = "READY=1\nSTATUS=Networking rules applied";
+    const auto sent = ::sendto(socket.fd, ready, sizeof(ready) - 1, MSG_NOSIGNAL,
+                               reinterpret_cast<sockaddr*>(&address), address_length);
+    if(sent != sizeof(ready) - 1) {
+        throw std::runtime_error("cannot notify systemd readiness");
+    }
+}
+
 // Apply a fresh CFtar snapshot; only successful transactions replace active state.
 void run(const std::string& archive, const std::string& socket_path, uid_t allowed_uid) {
     ::umask(0077);
@@ -151,6 +235,7 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
     backend firewall;
     auto configured = load_config(archive);
     firewall.configure(configured);
+    notify_service_ready();
     control_actions actions;
     actions.reload = [&] {
         auto next = load_config(archive);
@@ -176,46 +261,13 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
             }
             throw std::runtime_error("daemon poll failed");
         }
-        if(fds[2].revents & POLLIN) {
-            signalfd_siginfo signal{};
-            if(::read(signal_fd.fd, &signal, sizeof(signal)) == sizeof(signal)) {
-                if(signal.ssi_signo == SIGHUP) {
-                    try {
-                        actions.reload();
-                    } catch(const std::exception& error) {
-                        std::cerr << "reload failed: " << error.what() << '\n';
-                    }
-                } else {
-                    running = false;
-                }
-            }
-        }
+        running = handle_signal(signal_fd.fd, fds[2].revents, actions);
         if(!running) {
             break;
         }
-        if(fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            throw std::runtime_error("topology monitor unavailable");
-        }
-        if((fds[1].revents & POLLIN) && monitor.drain() && !topology_pending) {
-            topology_pending = true;
-            refresh_at = clock::now() + std::chrono::milliseconds(200);
-        }
-        if(clock::now() >= refresh_at) {
-            try {
-                firewall.configure(configured);
-            } catch(const std::exception& error) {
-                std::cerr << "topology update failed: " << error.what() << '\n';
-            }
-            topology_pending = false;
-            refresh_at = clock::now() + std::chrono::seconds(30);
-        }
-        // Dispatch the original poll snapshot before accepting another peer.
-        for(std::size_t i = peers.size(); i > 0; --i) {
-            if(!service_peer(peers[i - 1], fds[i + 2].revents, actions)) {
-                ::close(peers[i - 1].fd);
-                peers.erase(peers.begin() + i - 1);
-            }
-        }
+        refresh_topology(monitor, fds[1].revents, firewall, configured, topology_pending,
+                         refresh_at);
+        dispatch_peers(peers, fds, actions);
         if(fds[0].revents & POLLIN) {
             accept_peer(server.fd(), allowed_uid, peers);
         }
@@ -229,12 +281,22 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
 
 // Require explicit archive and endpoint paths so startup never touches an unintended config.
 int main(int argc, char** argv) {
+    if(argc == 3 && std::string(argv[1]) == "--reload") {
+        sx::networkd::client daemon(argv[2]);
+        if(daemon.reload()) {
+            return 0;
+        }
+        std::cerr << "networkd reload: " << daemon.last_error() << '\n';
+        return 1;
+    }
     if(argc == 2 && std::string(argv[1]) == "--help") {
-        std::cout << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n";
+        std::cout << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
+                     "smithproxy-networkd --reload SOCKET\n";
         return 0;
     }
     if(argc < 3 || argc > 4) {
-        std::cerr << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n";
+        std::cerr << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
+                     "smithproxy-networkd --reload SOCKET\n";
         return 2;
     }
     try {

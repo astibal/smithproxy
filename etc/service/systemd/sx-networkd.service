@@ -1,0 +1,27 @@
+[Unit]
+Description=Smithproxy nftables networking daemon
+After=network.target
+Before=sx-core@default.service
+Conflicts=sx-network@default.service sx-network-check@default.service sx-network-check@default.timer
+
+[Service]
+Type=notify
+NotifyAccess=main
+Environment=NETWORKD_ALLOWED_UID=0
+RuntimeDirectory=smithproxy-networkd
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/smithproxy-networkd /etc/smithproxy/smithproxy.cftar /run/smithproxy-networkd/control.sock ${NETWORKD_ALLOWED_UID}
+ExecReload=/usr/bin/smithproxy-networkd --reload /run/smithproxy-networkd/control.sock
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=30
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1573,7 +1573,7 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxcftar smithproxy_libcli smithproxy_qpack socle_lib pthread ssl crypto rt
+target_link_libraries(smithproxy sxcftar sxnetworkd_client smithproxy_libcli smithproxy_qpack socle_lib pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")

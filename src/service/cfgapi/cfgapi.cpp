@@ -2,6 +2,7 @@
 
 #include <proxy/master_policy.hpp>
 #include <service/interface_roles.hpp>
+#include <service/networkd/client.hpp>
 #include <proxy/proxymaker.hpp>
 /*
     Smithproxy- transparent proxy with SSL inspection capabilities.
@@ -6710,6 +6711,13 @@ bool CfgFactory::save_config() const {
 
     int n = 0;
 
+    // Networkd owns interpretation; preserve its complete subtree when serializing
+    // proxy settings, including future keys unknown to the proxy runtime.
+    if(cfg_root().exists("networking")) {
+        auto& networking = ex.getRoot().add("networking", Setting::TypeGroup);
+        cfg_clone_setting(networking, cfg_root()["networking"]);
+    }
+
     n = save_settings(ex);
     _inf("... common settings");
 
@@ -6815,6 +6823,22 @@ bool CfgFactory::save_config() const {
             throw FileIOException();
         }
         log.event(NOT, "Configuration saved");
+
+        // Networkd reads the committed archive, never the mutable running tree.
+        // A reload failure must not misreport the already completed save as failed.
+        if(archive_storage_.available() && cfg_root().exists("networking")) {
+            try {
+                std::string endpoint = sx::networkd::default_control_socket;
+                cfg_root()["networking"].lookupValue("control_socket", endpoint);
+                sx::networkd::client networkd(endpoint);
+                if(!networkd.reload()) {
+                    log.event(WAR, "Configuration saved, Networkd reload not confirmed: %s",
+                              networkd.last_error().c_str());
+                }
+            } catch(const std::exception& error) {
+                log.event(WAR, "Configuration saved, Networkd notification failed: %s", error.what());
+            }
+        }
 
         return true;
     }
