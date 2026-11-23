@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "tenant.hpp"
 #include <service/cfgapi/cfg_archive.hpp>
 #include <libconfig.h++>
 #include <arpa/inet.h>
@@ -171,34 +172,45 @@ void read_listener_settings(const libconfig::Setting& settings, configuration& c
 }
 
 // Preserve tenant address scoping and TPROXY port offsets in the main archive.
-void read_tenant_settings(const libconfig::Setting& networking, configuration& config) {
+void read_tenant_settings(const libconfig::Setting& networking, configuration& config,
+                          const tenant_selection* tenant) {
+    config.tenant_index = number(networking, "tenant_index", tenant ? tenant->index : 0, 0, 65534);
+    if(tenant && config.tenant_index != tenant->index) {
+        invalid("tenant_index disagrees with the tenant registry");
+    }
+    config.quic_target_port = config.quic_port;
+    for(auto* port : {&config.tcp_port, &config.tls_port, &config.udp_port, &config.dtls_port,
+                      &config.quic_target_port}) {
+        *port += config.tenant_index;
+        if(*port > 64535) {
+            invalid("tenant listener port leaves no room for redirect offsets");
+        }
+    }
     config.redirect_tcp_port =
         number(networking, "redirect_tcp_port", config.tcp_port + 1000, 1, 65535);
     config.redirect_tls_port =
         number(networking, "redirect_tls_port", config.tls_port + 1000, 1, 65535);
     config.redirect_dns_port =
         number(networking, "redirect_dns_port", config.udp_port + 973, 1, 65535);
-    config.tenant_index = number(networking, "tenant_index", 0, 0, 65534);
-    for(auto* port : {&config.tcp_port, &config.tls_port, &config.udp_port, &config.dtls_port}) {
-        *port += config.tenant_index;
-        if(*port > 65535) {
-            invalid("tenant listener port overflows");
-        }
+    if(tenant) {
+        config.tenant_ranges = tenant->ranges;
+        config.excluded_ranges = tenant->excluded_ranges;
     }
     if(networking.exists("tenant_ranges")) {
         const auto& ranges = networking["tenant_ranges"];
         if((!ranges.isArray() && !ranges.isList()) || ranges.getLength() > 256) {
             invalid("tenant_ranges must be a bounded address list");
         }
-        config.tenant_ranges.clear();
+        std::vector<std::string> specified;
         for(int i = 0; i < ranges.getLength(); ++i) {
             int family;
-            config.tenant_ranges.push_back(network(static_cast<const char*>(ranges[i]), family));
+            specified.push_back(network(static_cast<const char*>(ranges[i]), family));
         }
-        if(config.tenant_ranges.empty()) {
-            invalid("tenant_ranges must not be empty");
+        if(specified.empty() || (tenant && specified != tenant->ranges)) {
+            invalid("tenant_ranges are empty or disagree with the tenant registry");
         }
-    } else if(config.tenant_index != 0) {
+        config.tenant_ranges = std::move(specified);
+    } else if(!tenant && config.tenant_index != 0) {
         invalid("nondefault tenants require explicit tenant_ranges");
     }
 }
@@ -273,7 +285,7 @@ void read_bypasses(const libconfig::Setting& networking, configuration& config) 
 } // namespace
 
 // Build a read-only Networkd configuration from the main config text.
-configuration parse_config(const std::string& text) {
+configuration parse_config(const std::string& text, const tenant_selection* tenant) {
     libconfig::Config cfg;
     cfg.readString(text.c_str());
     if(text.find('\0') != std::string::npos) {
@@ -291,7 +303,7 @@ configuration parse_config(const std::string& text) {
     read_table_settings(networking, config);
     read_interface_settings(networking, config);
     read_listener_settings(cfg.lookup("settings"), config);
-    read_tenant_settings(networking, config);
+    read_tenant_settings(networking, config, tenant);
     read_interception_settings(networking, config);
     read_bypasses(networking, config);
 

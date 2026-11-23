@@ -870,6 +870,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_test(NAME unit.webhook_control COMMAND webhook_control_test)
 
         add_executable(sx_gtests_networkd_blackhole
+                src/service/networkd/tenant.cpp
+                tests/unit/service/networkd/tenant_tests.cpp
                 src/service/networkd/config.cpp
                 tests/unit/service/networkd/config_rules_tests.cpp
                 src/service/networkd/control.cpp

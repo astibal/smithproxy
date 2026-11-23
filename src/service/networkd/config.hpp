@@ -31,12 +31,16 @@ struct configuration {
     int udp_port = 50080;
     int dtls_port = 50443;
     int quic_port = 443;
+    int quic_target_port = 443;
     int redirect_tcp_port = 51080;
     int redirect_tls_port = 51443;
     int redirect_dns_port = 51053;
     // Tenant scope replaces the startup script's external tenant-table lookup.
     int tenant_index = 0;
     std::vector<std::string> tenant_ranges{"0.0.0.0/0", "::/0"};
+
+    // Default excludes registered tenant ranges, regardless of service startup order.
+    std::vector<std::string> excluded_ranges;
 
     // Specific port matches take precedence over catch-all interception.
     bool tcp_all = true;
@@ -70,7 +74,8 @@ struct configuration {
 };
 
 // Parse and validate the main configuration without modifying it.
-configuration parse_config(const std::string& text);
+struct tenant_selection;
+configuration parse_config(const std::string& text, const tenant_selection* tenant = nullptr);
 
 // Read the main configuration from a native CFtar archive.
 configuration load_config(const std::string& archive_path);

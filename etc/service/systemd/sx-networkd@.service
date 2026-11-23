@@ -1,0 +1,32 @@
+[Unit]
+Description=Smithproxy nftables networking - tenant %i
+Requires=sx-networkd-host.service
+BindsTo=sx-networkd-host.service
+PartOf=sx-networkd-host.service
+After=network.target sx-networkd-host.service
+Before=sx-core@%i.service
+Conflicts=sx-network@%i.service sx-network-check@%i.service sx-network-check@%i.timer
+
+[Service]
+Type=notify
+NotifyAccess=main
+Environment=NETWORKD_ALLOWED_UID=0
+RuntimeDirectory=smithproxy-networkd/%i
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/smithproxy-networkd --tenant %i /etc/smithproxy /run/smithproxy-networkd/%i/control.sock ${NETWORKD_ALLOWED_UID}
+ExecReload=/usr/bin/smithproxy-networkd --reload /run/smithproxy-networkd/%i/control.sock
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=30
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+# A tenant may inspect but never write host sysctls.
+ReadOnlyPaths=/proc/sys
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

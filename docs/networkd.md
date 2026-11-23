@@ -6,7 +6,7 @@ Installation does not enable the daemon or replace existing services.
 
 Networkd reads `smithproxy.cfg` from the native CFtar archive. It never writes
 configuration, assigns inside/outside roles, or executes `smithproxy.startup.cfg`.
-The packaged service currently targets the default tenant only.
+The packaged services separate shared host state from per-tenant firewall state.
 
 Add a top-level section to the main configuration inside the archive:
 
@@ -15,14 +15,14 @@ networking = {
     table = "smithproxy_networkd";
     placement = "before";
     interfaces = [ "-" ];
-    control_socket = "/run/smithproxy-networkd/control.sock";
     mark = 1;
     mask = 1;
 };
 ```
 
 `control_socket` tells Smithproxy where to notify after a successful archive save;
-the daemon's endpoint is set by its command-line argument. Keep them identical.
+the default is `/run/smithproxy-networkd/TENANT/control.sock`. Omit this setting
+when using the packaged template; an explicit override must match the daemon endpoint.
 A failed notification is logged as a warning without reversing a completed save.
 Unsaved edits do not change Networkd's active configuration.
 
@@ -48,8 +48,8 @@ uses `routing_table=100`, `routing_priority=10000` and the configured `mark/mask
 Reserved kernel tables and conflicting entries are rejected before mutation.
 Exact existing routes/rules can be borrowed and survive clean shutdown. Entries
 created by this process are removed on clean shutdown, after interception stops.
-After a crash, exact leftover entries can be borrowed on restart. Do not use the
-same routing table/priority for independent tenant daemons.
+After a crash, exact leftover entries can be borrowed on restart. Packaged tenant
+instances only check this state; the host instance alone creates or repairs it.
 
 Host defaults are `forwarding=true`, `nonlocal_bind=true`, `tcp_syn_retries=3` and
 legacy `tcp_low_latency=true`. The last knob has no effect on modern kernels and
@@ -60,17 +60,29 @@ reset other IPv4 defaults. Configure routing/sysctls externally and set the two
 management flags false when another service owns them. Routing identifiers and
 management mode cannot change during reload; they require a restart.
 
-The daemon unit uses systemd `Type=notify`: readiness follows the initial kernel
-commit. `systemctl reload sx-networkd` waits for a control-socket acknowledgement
-and reports failure if the new configuration cannot be applied.
+The services use `Type=notify`: readiness follows successful initial application.
+The dependency chain is `sx-core@NAME` -> `sx-networkd@NAME` -> `sx-networkd-host`.
+The host reads `/etc/smithproxy/smithproxy.cftar` for shared routing/sysctl policy,
+independent of the default proxy's `accept_tproxy`. Stopping default or the last
+tenant leaves the host running. Stopping/restarting the host propagates to tenant
+services and cores. After an unexpected host failure, explicitly restart affected
+cores once the host is healthy; dependency startup is not automatic recovery of
+previously stopped consumers.
 
-For an explicit switch of the default tenant, install the provided **full unit**
-example `/usr/share/smithproxy/networkd/sx-core@default.networkd.service` as
-`/etc/systemd/system/sx-core@default.service`. Preserve any site-specific settings.
-A drop-in cannot remove the template's existing `Requires=sx-network@default.service`.
-Reload systemd, stop/disable the old default network service and check timer,
-then start the core with its new dependency. These operations are not performed
-by the installer. The daemon unit conflicts with the legacy default service/timer.
+For an explicit switch, install the provided **full template**
+`/usr/share/smithproxy/networkd/sx-core@.networkd.service` as
+`/etc/systemd/system/sx-core@.service`. Preserve site-specific settings and remove
+any old explicit `sx-core@default.service` override. A drop-in cannot clear old
+`Requires` dependencies. Reload systemd, stop/disable legacy network services and
+check timers, then start each core with its new dependency. Installation performs
+none of these actions. Each tenant unit conflicts with its legacy service/timer.
+All archives must already contain the migrated `networking` settings; conversion
+of arbitrary legacy startup scripts is not implemented by this patch.
+
+`systemctl reload sx-networkd@NAME` waits for a synchronous acknowledgement.
+Tenant reload refuses missing shared prerequisites; reload `sx-networkd-host`
+to repair them. Shared policy changes require a coordinated restart of the host
+and dependent tenants. Saving tenant configuration notifies only that tenant.
 
 The socket lives in a dedicated systemd runtime directory. By default only root
 is authorized. For a proxy running under another UID, override
@@ -153,14 +165,32 @@ remain 10001/10002.
 | SMITH_CHAIN_NAME / DIVERT_CHAIN_NAME | networking.table; private internal chains |
 | before/after shell hooks | explicitly migrate required behavior; no shell execution |
 
-Nondefault tenants require explicit `tenant_ranges`, a unique table name, control
-socket and routing table/priority. `tenant_index` offsets TPROXY listener ports,
-not redirect ports, matching the old script. The packaged service still targets
-the default tenant; additional tenants can run the same executable with their own
-archive and endpoint. The daemon never assigns or publishes inside/outside roles.
+Tenant names, numeric indices and IPv4/IPv6 ranges come from
+`smithproxy.tenants.cfg`. Named instances prefer `smithproxy.NAME.cftar`; a
+present but unusable tenant archive or legacy configuration is an error, not a
+fallback. With no tenant-specific configuration, they read the shared archive.
+Registry indices offset both TPROXY and default redirect listeners; QUIC still
+matches its original service port and targets its offset listener. Shared policy
+is inherited from the main archive, with conflicting tenant overrides rejected.
+Tables receive a `_tINDEX` suffix and sockets have separate runtime directories.
+
+Duplicate names/indices and overlapping named CIDRs are rejected. Names must use
+at most 32 alphanumeric, underscore or hyphen characters. Default excludes all
+registered named ranges, even when those tenants are stopped. Registry changes
+require coordinated reloads of default and affected tenants; changing a running
+tenant's index requires restart. Registry files are not watched automatically.
+Blackhole admission and live rules obey the same tenant scope. Traffic between
+two named tenant ranges retains the legacy source-or-destination matching rule;
+this patch does not define a new precedence policy for such traffic.
+The daemon never assigns or publishes inside/outside roles.
 DNS redirect defaults to `settings.udp_port + 973`, matching the proxy listener.
 Explicit listener overrides are available for migration but must match the proxy.
 
 `tests/integration/networkd/host_state_test.py BUILD_DIRECTORY` checks native route
 installation, sysctl defaults, health, pause/resume, drift repair, routing conflicts,
 rollback after a rejected firewall commit and preservation of borrowed state.
+
+`tests/integration/networkd/tenant_services_test.py BUILD_DIRECTORY` exercises
+shared-host lifetime, three tenant instances, IPv4/IPv6 TCP/UDP/QUIC delivery,
+reload and restart isolation, invalid shared-policy overrides, drift repair and
+unchanged archive contents inside isolated network namespaces.

@@ -3,6 +3,7 @@
 #include "control.hpp"
 #include "client.hpp"
 #include "interfaces.hpp"
+#include "tenant.hpp"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/signalfd.h>
@@ -235,8 +236,11 @@ void check_health(const control_actions& actions, std::string& previous_health,
     }
 }
 
-// Apply a fresh CFtar snapshot; only successful transactions replace active state.
-void run(const std::string& archive, const std::string& socket_path, uid_t allowed_uid) {
+enum class daemon_role { standalone, host, tenant };
+
+// One event loop serves all roles; only the host owns shared routing in service mode.
+void run(const std::function<configuration()>& load, const std::string& socket_path,
+         uid_t allowed_uid, daemon_role role) {
     ::umask(0077);
     listener server(socket_path, allowed_uid);
     topology_monitor monitor;
@@ -254,28 +258,62 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
     }
 
     host_network networking;
-    backend firewall;
-    auto configured = load_config(archive);
-    networking.configure(configured, [&] { firewall.configure(configured); });
+    // Host mode deliberately opens no nftables context and publishes no tenant rules.
+    std::unique_ptr<backend> firewall;
+    if(role != daemon_role::host) {
+        firewall = std::make_unique<backend>();
+    }
+    const auto apply = [&](const configuration& next) {
+        if(role == daemon_role::tenant) {
+            // Tenant instances inspect shared state but never acquire its ownership.
+            networking.check(next);
+            firewall->configure(next);
+        } else {
+            networking.configure(next, [&] {
+                if(firewall) {
+                    firewall->configure(next);
+                }
+            });
+        }
+    };
+    auto configured = load();
+    apply(configured);
     notify_service_ready();
     control_actions actions;
     actions.reload = [&] {
-        auto next = load_config(archive);
+        auto next = load();
+        const bool shared_change = !same_host_policy(configured, next);
+        if(role != daemon_role::standalone && shared_change) {
+            throw std::runtime_error("host policy changes require a coordinated service restart");
+        }
+        if(role == daemon_role::tenant && next.tenant_index != configured.tenant_index) {
+            throw std::runtime_error("tenant identity changes require a restart");
+        }
         next.paused = configured.paused;
-        networking.configure(next, [&] { firewall.configure(next); });
+        apply(next);
         configured = std::move(next);
     };
     actions.check = [&] {
         networking.check(configured);
-        firewall.check();
+        if(firewall) {
+            firewall->check();
+        }
     };
     actions.pause = [&](bool paused) {
+        if(!firewall) {
+            throw std::runtime_error("host service does not own interception");
+        }
         auto next = configured;
         next.paused = paused;
-        networking.configure(next, [&] { firewall.configure(next); });
+        apply(next);
         configured = std::move(next);
     };
-    actions.apply = [&](const tuple& flow, unsigned ttl) { firewall.blackhole(flow, ttl); };
+    actions.apply = [&](const tuple& flow, unsigned ttl) {
+        if(!firewall) {
+            throw std::runtime_error("blackhole commands require a tenant service");
+        }
+        firewall->blackhole(flow, ttl);
+    };
 
     std::vector<peer> peers;
     bool running = true;
@@ -300,8 +338,12 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
         if(!running) {
             break;
         }
-        refresh_topology(monitor, fds[1].revents, firewall, configured, topology_pending,
-                         refresh_at);
+        if(firewall) {
+            refresh_topology(monitor, fds[1].revents, *firewall, configured, topology_pending,
+                             refresh_at);
+        } else if(fds[1].revents & POLLIN) {
+            monitor.drain();
+        }
         check_health(actions, previous_health, health_at);
         dispatch_peers(peers, fds, actions);
         if(fds[0].revents & POLLIN) {
@@ -315,47 +357,64 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
 } // namespace
 } // namespace sx::networkd
 
-// Require explicit archive and endpoint paths so startup never touches an unintended config.
+namespace {
+// Parse credentials once, before opening sockets or modifying host state.
+uid_t parse_uid(const char* argument) {
+    if(!argument) {
+        return geteuid();
+    }
+    const std::string value(argument);
+    const bool numeric =
+        !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+    if(!numeric) {
+        throw std::runtime_error("invalid UID");
+    }
+    const auto parsed = std::stoull(value);
+    if(parsed >= static_cast<unsigned long long>(static_cast<uid_t>(-1))) {
+        throw std::runtime_error("invalid UID");
+    }
+    return static_cast<uid_t>(parsed);
+}
+
+constexpr const char* usage =
+    "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n"
+    "       smithproxy-networkd --host ARCHIVE SOCKET [ALLOWED_UID]\n"
+    "       smithproxy-networkd --tenant NAME CONFIG_DIR SOCKET [ALLOWED_UID]\n"
+    "       smithproxy-networkd {--reload|--check|--pause|--resume} SOCKET\n";
+} // namespace
+
+// Standalone mode remains available for isolated tests and explicit manual deployments.
 int main(int argc, char** argv) {
+    using namespace sx::networkd;
     const std::string command = argc > 1 ? argv[1] : "";
     const bool control_command = command == "--reload" || command == "--check" ||
                                  command == "--pause" || command == "--resume";
-    if(argc == 3 && control_command) {
-        sx::networkd::client daemon(argv[2]);
-        const bool success = command == "--reload"  ? daemon.reload()
-                             : command == "--check" ? daemon.check()
-                             : command == "--pause" ? daemon.pause()
-                                                    : daemon.resume();
-        if(success) {
-            return 0;
-        }
-        std::cerr << "networkd control: " << daemon.last_error() << '\n';
-        return 1;
-    }
-    if(argc == 2 && std::string(argv[1]) == "--help") {
-        std::cout << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
-                     "smithproxy-networkd {--reload|--check|--pause|--resume} SOCKET\n";
-        return 0;
-    }
-    if(argc < 3 || argc > 4) {
-        std::cerr << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
-                     "smithproxy-networkd {--reload|--check|--pause|--resume} SOCKET\n";
-        return 2;
-    }
     try {
-        uid_t allowed_uid = geteuid();
-        if(argc == 4) {
-            const std::string value(argv[3]);
-            if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-                throw std::runtime_error("invalid UID");
+        if(argc == 3 && control_command) {
+            client daemon(argv[2]);
+            const bool success = command == "--reload"  ? daemon.reload()
+                                 : command == "--check" ? daemon.check()
+                                 : command == "--pause" ? daemon.pause()
+                                                        : daemon.resume();
+            if(success) {
+                return 0;
             }
-            const auto parsed = std::stoull(value);
-            if(parsed >= static_cast<unsigned long long>(static_cast<uid_t>(-1))) {
-                throw std::runtime_error("invalid UID");
-            }
-            allowed_uid = static_cast<uid_t>(parsed);
+            std::cerr << "networkd control: " << daemon.last_error() << '\n';
+            return 1;
         }
-        sx::networkd::run(argv[1], argv[2], allowed_uid);
+        if(command == "--host" && (argc == 4 || argc == 5)) {
+            run([&] { return load_host_config(argv[2]); }, argv[3],
+                parse_uid(argc == 5 ? argv[4] : nullptr), daemon_role::host);
+        } else if(command == "--tenant" && (argc == 5 || argc == 6)) {
+            run([&] { return load_tenant_config(argv[3], argv[2]); }, argv[4],
+                parse_uid(argc == 6 ? argv[5] : nullptr), daemon_role::tenant);
+        } else if(!command.empty() && command.front() != '-' && (argc == 3 || argc == 4)) {
+            run([&] { return load_config(argv[1]); }, argv[2],
+                parse_uid(argc == 4 ? argv[3] : nullptr), daemon_role::standalone);
+        } else {
+            std::cerr << usage;
+            return command == "--help" ? 0 : 2;
+        }
         return 0;
     } catch(const std::exception& error) {
         std::cerr << "networkd: " << error.what() << '\n';

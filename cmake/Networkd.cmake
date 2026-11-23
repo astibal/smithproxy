@@ -22,6 +22,7 @@ if(SMITHPROXY_NETWORKD)
             src/service/networkd/routing.cpp
             src/service/networkd/control.cpp
             src/service/networkd/config.cpp
+            src/service/networkd/tenant.cpp
             src/service/networkd/interfaces.cpp
             src/service/networkd/rules.cpp)
     target_compile_features(smithproxy-networkd PRIVATE cxx_std_17)

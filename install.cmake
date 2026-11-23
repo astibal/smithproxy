@@ -3,10 +3,11 @@ if(UNIX)
     install(TARGETS smithproxy smithproxy-cftar DESTINATION bin)
     if(TARGET smithproxy-networkd)
         install(TARGETS smithproxy-networkd DESTINATION bin COMPONENT networkd)
-        install(FILES etc/service/systemd/sx-networkd.service
+        install(FILES etc/service/systemd/sx-networkd-host.service
+                      etc/service/systemd/sx-networkd@.service
                 DESTINATION /usr/lib/systemd/system COMPONENT networkd)
         # Opt-in example: installation must not silently replace the existing network service.
-        install(FILES etc/service/systemd/sx-core@default.networkd.service
+        install(FILES etc/service/systemd/sx-core@.networkd.service
                 DESTINATION share/smithproxy/networkd COMPONENT networkd)
     endif()
     install(FILES man/smithproxy.1 DESTINATION share/man/man1)

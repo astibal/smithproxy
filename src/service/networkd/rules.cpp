@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <array>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 
 namespace sx::networkd {
@@ -55,17 +56,52 @@ std::string address(const std::string& text, int family) {
     return out.data();
 }
 
-// Emit transparent interception in bypass, specific-port and catch-all order.
-void append_tproxy_rules(std::ostringstream& commands, const configuration& config,
-                         const priorities& hook_priorities) {
-    const std::string pre = "add rule inet " + config.table + " prerouting ";
-    if(!config.tproxy) {
-        return;
+// Test a canonical endpoint against the validated CIDRs of the active tenant.
+bool matches_ranges(const std::string& endpoint, int family,
+                    const std::vector<std::string>& ranges) {
+    const int af = family == 4 ? AF_INET : AF_INET6;
+    std::array<unsigned char, 16> host{};
+    inet_pton(af, endpoint.c_str(), host.data());
+    for(const auto& range : ranges) {
+        const bool ipv6 = range.find(':') != std::string::npos;
+        if(ipv6 != (family == 6)) {
+            continue;
+        }
+        const auto slash = range.find('/');
+        std::array<unsigned char, 16> network{};
+        const auto network_address = range.substr(0, slash);
+        if(inet_pton(af, network_address.c_str(), network.data()) != 1) {
+            throw std::runtime_error("invalid tenant network");
+        }
+        const int prefix =
+            slash == std::string::npos ? (ipv6 ? 128 : 32) : std::stoi(range.substr(slash + 1));
+        if(prefix < 0 || prefix > (ipv6 ? 128 : 32)) {
+            throw std::runtime_error("invalid tenant prefix");
+        }
+        bool matches = true;
+        for(int bit = 0; bit < prefix; ++bit) {
+            const auto mask = 1u << (7 - bit % 8);
+            if((host[bit / 8] & mask) != (network[bit / 8] & mask)) {
+                matches = false;
+                break;
+            }
+        }
+        if(matches) {
+            return true;
+        }
     }
+    return false;
+}
 
-    chain(commands, config.table, "prerouting", "filter", "prerouting",
-          hook_priorities.at("prerouting"));
-    // An unselected tenant must not divert even an existing transparent socket.
+// Scope interception, redirects and blackhole leases to the active tenant.
+// Default excludes registered tenant networks, independent of base-chain ordering.
+void append_tenant_scope(std::ostringstream& commands, const std::string& rule,
+                         const configuration& config) {
+    for(const auto& range : config.excluded_ranges) {
+        const std::string ip = range.find(':') == std::string::npos ? "ip" : "ip6";
+        commands << rule << ip << " saddr " << range << " return\n";
+        commands << rule << ip << " daddr " << range << " return\n";
+    }
     for(bool ipv6 : {false, true}) {
         std::string ranges;
         for(const auto& range : config.tenant_ranges) {
@@ -79,12 +115,25 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
         const std::string ip = ipv6 ? "ip6" : "ip";
         const std::string family = ipv6 ? "ipv6" : "ipv4";
         if(ranges.empty()) {
-            commands << pre << "meta nfproto " << family << " return\n";
+            commands << rule << "meta nfproto " << family << " return\n";
         } else {
-            commands << pre << ip << " saddr != { " << ranges << " } " << ip << " daddr != { "
+            commands << rule << ip << " saddr != { " << ranges << " } " << ip << " daddr != { "
                      << ranges << " } return\n";
         }
     }
+}
+
+// Emit transparent interception in bypass, specific-port and catch-all order.
+void append_tproxy_rules(std::ostringstream& commands, const configuration& config,
+                         const priorities& hook_priorities) {
+    const std::string pre = "add rule inet " + config.table + " prerouting ";
+    if(!config.tproxy) {
+        return;
+    }
+
+    chain(commands, config.table, "prerouting", "filter", "prerouting",
+          hook_priorities.at("prerouting"));
+    append_tenant_scope(commands, pre, config);
     commands << pre << "meta l4proto { tcp, udp } socket transparent 1 " << mark(config)
              << " accept\n";
     if(config.paused) {
@@ -115,7 +164,8 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
         }
         commands << rule << "udp dport " << config.quic_port;
         if(config.quic) {
-            commands << " tproxy to :" << config.quic_port << " " << mark(config) << " accept\n";
+            commands << " tproxy to :" << config.quic_target_port << " " << mark(config)
+                     << " accept\n";
         } else {
             commands << " drop\n";
         }
@@ -151,6 +201,7 @@ void append_redirect_rules(std::ostringstream& commands, const configuration& co
 
     chain(commands, config.table, "output", "nat", "output", hook_priorities.at("output"));
     const std::string out = "add rule inet " + config.table + " output ";
+    append_tenant_scope(commands, out, config);
     commands << out << "meta skuid 0 return\n";
     commands << out << "ip saddr 127.0.0.0/8 return\n";
     commands << out << "ip6 saddr ::1 return\n";
@@ -181,6 +232,21 @@ priorities choose_priorities(const configuration& config, const std::string& jso
     priorities hook_priorities{
         {"prerouting", -150}, {"input", 0}, {"forward", 0}, {"output", -100}, {"postrouting", 100}};
     const auto rules = nlohmann::json::parse(json);
+    // Sibling Networkd instances are peers, not competing external firewalls.
+    // Including their priorities would move all tenants on every periodic refresh.
+    std::set<std::string> managed_tables;
+    for(const auto& item : rules.at("nftables")) {
+        if(!item.contains("table")) {
+            continue;
+        }
+        const auto& table = item.at("table");
+        const auto comment = table.value("comment", "");
+        const bool managed = comment == "smithproxy-networkd interception" ||
+                             comment == "smithproxy-networkd blackhole v1";
+        if(table.value("family", "") == "inet" && managed) {
+            managed_tables.insert(table.at("name").get<std::string>());
+        }
+    }
     for(const auto& item : rules.at("nftables")) {
         if(!item.contains("chain")) {
             continue;
@@ -194,7 +260,8 @@ priorities choose_priorities(const configuration& config, const std::string& jso
             continue;
         }
         const auto table = entry.value("table", "");
-        if(family == "inet" && (table == config.table || table == config.table + "_blackhole")) {
+        if(family == "inet" && (table == config.table || table == config.table + "_blackhole" ||
+                                managed_tables.count(table))) {
             continue;
         }
         const auto hook = entry.at("hook").get<std::string>();
@@ -247,6 +314,7 @@ std::string blackhole_rules(const configuration& config, const priorities& hook_
     for(const auto* hook : {"prerouting", "input", "forward", "output", "postrouting"}) {
         const auto name = std::string(hook) + chain_suffix;
         chain(commands, table, name.c_str(), "filter", hook, hook_priorities.at(hook));
+        append_tenant_scope(commands, "add rule inet " + table + " " + name + " ", config);
         // Consult current routing state too: an existing lease must not match
         // this box if an endpoint becomes local after the admission check.
         commands << "add rule inet " << table << " " << name << " fib saddr type local return\n";
@@ -284,6 +352,14 @@ std::string blackhole_update(const configuration& config, const std::vector<tupl
             local_address(src, local_addresses) || local_address(dst, local_addresses);
         if(targets_box) {
             throw std::runtime_error("blackhole endpoints must not be local addresses");
+        }
+        const bool excluded = matches_ranges(src, flow.family, config.excluded_ranges) ||
+                              matches_ranges(dst, flow.family, config.excluded_ranges);
+        const bool in_scope = matches_ranges(src, flow.family, config.tenant_ranges) ||
+                              matches_ranges(dst, flow.family, config.tenant_ranges);
+        // Removal stays available after a scope change to clean up an old lease.
+        if(ttl && (excluded || !in_scope)) {
+            throw std::runtime_error("blackhole endpoints are outside this tenant");
         }
         for(bool reverse : {false, true}) {
             const auto element =

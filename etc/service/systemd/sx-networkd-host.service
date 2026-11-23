@@ -1,0 +1,26 @@
+[Unit]
+Description=Smithproxy shared host routing and sysctls
+After=network.target
+# Tenants require this service. Stopping one tenant never stops shared prerequisites.
+StopWhenUnneeded=no
+
+[Service]
+Type=notify
+NotifyAccess=main
+RuntimeDirectory=smithproxy-networkd-host
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/smithproxy-networkd --host /etc/smithproxy/smithproxy.cftar /run/smithproxy-networkd-host/control.sock
+ExecReload=/usr/bin/smithproxy-networkd --reload /run/smithproxy-networkd-host/control.sock
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=30
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

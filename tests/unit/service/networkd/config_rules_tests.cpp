@@ -23,7 +23,7 @@ TEST(NetworkdConfiguration, TenantScopeAndOffsetsAreExplicit) {
         parse_config("settings={};networking={tenant_index=3;tenant_ranges=[\"192.0.2.0/24\"];};");
     EXPECT_EQ(config.tcp_port, 50083);
     EXPECT_EQ(config.tls_port, 50446);
-    EXPECT_EQ(config.redirect_tcp_port, 51080);
+    EXPECT_EQ(config.redirect_tcp_port, 51083);
     const auto rules = render(config);
     EXPECT_NE(rules.find("ip saddr != { 192.0.2.0/24 } ip daddr != { 192.0.2.0/24 } return"),
               std::string::npos);

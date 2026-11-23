@@ -6828,7 +6828,7 @@ bool CfgFactory::save_config() const {
         // A reload failure must not misreport the already completed save as failed.
         if(archive_storage_.available() && cfg_root().exists("networking")) {
             try {
-                std::string endpoint = sx::networkd::default_control_socket;
+                std::string endpoint = sx::networkd::tenant_control_socket(tenant_name);
                 cfg_root()["networking"].lookupValue("control_socket", endpoint);
                 sx::networkd::client networkd(endpoint);
                 if(!networkd.reload()) {

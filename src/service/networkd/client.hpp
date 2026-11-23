@@ -5,10 +5,27 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 
 namespace sx::networkd {
 
-inline constexpr const char* default_control_socket = "/run/smithproxy-networkd/control.sock";
+inline constexpr const char* default_control_socket = "/run/smithproxy-networkd/default/control.sock";
+
+// Restrict instance names before using them in filesystem paths or systemd instances.
+inline bool valid_tenant_name(const std::string& name) {
+    return !name.empty() && name.size() <= 32 &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+               std::string::npos;
+}
+
+// An implicit/default instance and --tenant-name default use the same endpoint.
+inline std::string tenant_control_socket(const std::string& name) {
+    const auto tenant = name.empty() ? std::string("default") : name;
+    if(!valid_tenant_name(tenant)) {
+        throw std::invalid_argument("invalid Networkd tenant name");
+    }
+    return "/run/smithproxy-networkd/" + tenant + "/control.sock";
+}
 
 struct flow_tuple {
     std::string source_address;
