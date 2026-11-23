@@ -18,6 +18,8 @@ class backend {
 
     // Commit all changes before returning; exceptions leave the previous config active.
     void configure(configuration config);
+    // Validate the live interception table against the last committed snapshot.
+    void check();
     // Return only after kernel acknowledgement. Both directions share one transaction.
     void blackhole(const tuple& flow, unsigned ttl_ms);
 
@@ -26,6 +28,7 @@ class backend {
     nft_ctx* context_ = nullptr;
     std::unique_ptr<configuration> active_;
     std::string last_rules_;
+    std::string expected_table_;
 };
 
 } // namespace sx::networkd

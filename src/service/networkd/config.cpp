@@ -170,6 +170,39 @@ void read_listener_settings(const libconfig::Setting& settings, configuration& c
     config.quic = number(settings, "quic_workers", -1, -1, 65535) >= 0;
 }
 
+// Preserve tenant address scoping and TPROXY port offsets in the main archive.
+void read_tenant_settings(const libconfig::Setting& networking, configuration& config) {
+    config.redirect_tcp_port =
+        number(networking, "redirect_tcp_port", config.tcp_port + 1000, 1, 65535);
+    config.redirect_tls_port =
+        number(networking, "redirect_tls_port", config.tls_port + 1000, 1, 65535);
+    config.redirect_dns_port =
+        number(networking, "redirect_dns_port", config.udp_port + 973, 1, 65535);
+    config.tenant_index = number(networking, "tenant_index", 0, 0, 65534);
+    for(auto* port : {&config.tcp_port, &config.tls_port, &config.udp_port, &config.dtls_port}) {
+        *port += config.tenant_index;
+        if(*port > 65535) {
+            invalid("tenant listener port overflows");
+        }
+    }
+    if(networking.exists("tenant_ranges")) {
+        const auto& ranges = networking["tenant_ranges"];
+        if((!ranges.isArray() && !ranges.isList()) || ranges.getLength() > 256) {
+            invalid("tenant_ranges must be a bounded address list");
+        }
+        config.tenant_ranges.clear();
+        for(int i = 0; i < ranges.getLength(); ++i) {
+            int family;
+            config.tenant_ranges.push_back(network(static_cast<const char*>(ranges[i]), family));
+        }
+        if(config.tenant_ranges.empty()) {
+            invalid("tenant_ranges must not be empty");
+        }
+    } else if(config.tenant_index != 0) {
+        invalid("nondefault tenants require explicit tenant_ranges");
+    }
+}
+
 // Read interception policy, routing mark and the blackhole lease limit.
 void read_interception_settings(const libconfig::Setting& networking, configuration& config) {
     read(networking, "tcp_all", config.tcp_all);
@@ -193,6 +226,19 @@ void read_interception_settings(const libconfig::Setting& networking, configurat
     if(!mark_fits_mask) {
         invalid("mark must fit mask");
     }
+
+    read(networking, "manage_routing", config.manage_routing);
+    read(networking, "manage_sysctls", config.manage_sysctls);
+    config.routing_table = number(networking, "routing_table", 100, 1, 2147483647);
+    const bool reserved_table = config.routing_table >= 253 && config.routing_table <= 255;
+    if(reserved_table) {
+        invalid("routing_table must not be a built-in kernel table");
+    }
+    config.routing_priority = number(networking, "routing_priority", 10000, 1, 32765);
+    read(networking, "forwarding", config.forwarding);
+    read(networking, "nonlocal_bind", config.nonlocal_bind);
+    read(networking, "tcp_low_latency", config.tcp_low_latency);
+    config.tcp_syn_retries = number(networking, "tcp_syn_retries", 3, 1, 127);
 
     config.maximum_ttl_ms = number(networking, "blackhole_max_ttl_ms", 86400000, 1, 86400000);
 }
@@ -245,6 +291,7 @@ configuration parse_config(const std::string& text) {
     read_table_settings(networking, config);
     read_interface_settings(networking, config);
     read_listener_settings(cfg.lookup("settings"), config);
+    read_tenant_settings(networking, config);
     read_interception_settings(networking, config);
     read_bypasses(networking, config);
 

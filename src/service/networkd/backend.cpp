@@ -119,6 +119,24 @@ void backend::configure(configuration config) {
     execute(commands);
     active_ = std::move(next);
     last_rules_ = signature;
+    // The transaction is already committed. A diagnostic read must not cause
+    // the caller to roll back routing underneath the now-active firewall.
+    expected_table_.clear();
+    try {
+        expected_table_ = execute("list table inet " + active_->table + "\n");
+    } catch(const std::exception&) { /* check() reports unavailable verification. */
+    }
+}
+
+// Owner-protected tables should remain identical between our transactions.
+void backend::check() {
+    if(!active_ || expected_table_.empty()) {
+        throw std::runtime_error("firewall is not ready");
+    }
+    const auto actual = execute("list table inet " + active_->table + "\n");
+    if(nlohmann::json::parse(actual) != nlohmann::json::parse(expected_table_)) {
+        throw std::runtime_error("interception rules have drifted");
+    }
 }
 
 // Validate local endpoints immediately before creating the atomic lease update.

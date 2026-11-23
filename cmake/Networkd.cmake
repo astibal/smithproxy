@@ -19,6 +19,7 @@ if(SMITHPROXY_NETWORKD)
     add_executable(smithproxy-networkd
             src/service/networkd/main.cpp
             src/service/networkd/backend.cpp
+            src/service/networkd/routing.cpp
             src/service/networkd/control.cpp
             src/service/networkd/config.cpp
             src/service/networkd/interfaces.cpp

@@ -37,6 +37,10 @@ class client {
     bool ping();
     // Success acknowledges that the current configuration was applied.
     bool reload();
+    // Inspect live prerequisites or pause/resume new transparent interception.
+    bool check();
+    bool pause();
+    bool resume();
 
     std::string last_error() const;
 

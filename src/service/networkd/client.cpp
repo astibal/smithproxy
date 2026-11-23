@@ -279,6 +279,21 @@ bool client::reload() {
     return transact(operation_reload, nullptr, 0, false);
 }
 
+// Request a read-only inspection of live networking state.
+bool client::check() {
+    return transact(operation_check, nullptr, 0, false);
+}
+
+// Pause new interception while retaining established transparent sockets.
+bool client::pause() {
+    return transact(operation_pause, nullptr, 0, false);
+}
+
+// Resume new interception using the current configuration.
+bool client::resume() {
+    return transact(operation_resume, nullptr, 0, false);
+}
+
 // Probe daemon responsiveness with a request/response exchange.
 bool client::ping() {
     return transact(operation_ping, nullptr, 0, false);

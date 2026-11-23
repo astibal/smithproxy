@@ -23,6 +23,7 @@ struct configuration {
 
     // Listener availability and ports inherited from Smithproxy settings.
     bool tproxy = true;
+    bool paused = false; // Runtime state, never serialized into configuration.
     bool redirect = true;
     bool quic = false;
     int tcp_port = 50080;
@@ -30,6 +31,12 @@ struct configuration {
     int udp_port = 50080;
     int dtls_port = 50443;
     int quic_port = 443;
+    int redirect_tcp_port = 51080;
+    int redirect_tls_port = 51443;
+    int redirect_dns_port = 51053;
+    // Tenant scope replaces the startup script's external tenant-table lookup.
+    int tenant_index = 0;
+    std::vector<std::string> tenant_ranges{"0.0.0.0/0", "::/0"};
 
     // Specific port matches take precedence over catch-all interception.
     bool tcp_all = true;
@@ -45,6 +52,16 @@ struct configuration {
     bool redirect_exempt_lan = false;
     std::vector<int> exempt_uids{0};
     std::vector<bypass> bypasses;
+
+    // Native routing and the host prerequisites formerly applied by sx_network.
+    bool manage_routing = true;
+    bool manage_sysctls = true;
+    int routing_table = 100;
+    int routing_priority = 10000;
+    bool forwarding = true;
+    bool nonlocal_bind = true;
+    bool tcp_low_latency = true;
+    int tcp_syn_retries = 3;
 
     // Preserve mark bits outside this mask; bound externally requested leases.
     std::uint32_t mark = 1;

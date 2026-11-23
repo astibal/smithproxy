@@ -65,8 +65,31 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
 
     chain(commands, config.table, "prerouting", "filter", "prerouting",
           hook_priorities.at("prerouting"));
+    // An unselected tenant must not divert even an existing transparent socket.
+    for(bool ipv6 : {false, true}) {
+        std::string ranges;
+        for(const auto& range : config.tenant_ranges) {
+            if((range.find(':') != std::string::npos) == ipv6) {
+                if(!ranges.empty()) {
+                    ranges += ", ";
+                }
+                ranges += range;
+            }
+        }
+        const std::string ip = ipv6 ? "ip6" : "ip";
+        const std::string family = ipv6 ? "ipv6" : "ipv4";
+        if(ranges.empty()) {
+            commands << pre << "meta nfproto " << family << " return\n";
+        } else {
+            commands << pre << ip << " saddr != { " << ranges << " } " << ip << " daddr != { "
+                     << ranges << " } return\n";
+        }
+    }
     commands << pre << "meta l4proto { tcp, udp } socket transparent 1 " << mark(config)
              << " accept\n";
+    if(config.paused) {
+        return;
+    }
     commands << pre << "fib daddr type { local, broadcast, multicast } return\n";
     for(const auto& bypass_rule : config.bypasses) {
         for(const auto* proto : {"tcp", "udp"}) {
@@ -87,6 +110,7 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
             commands << rule << "udp dport " << set(config.drop_udp_ports) << " drop\n";
         }
         if(!config.ipv6_udp) {
+            commands << rule << "meta nfproto ipv6 udp dport " << config.quic_port << " drop\n";
             commands << rule << "meta nfproto ipv6 meta l4proto udp return\n";
         }
         commands << rule << "udp dport " << config.quic_port;
@@ -127,6 +151,9 @@ void append_redirect_rules(std::ostringstream& commands, const configuration& co
 
     chain(commands, config.table, "output", "nat", "output", hook_priorities.at("output"));
     const std::string out = "add rule inet " + config.table + " output ";
+    commands << out << "meta skuid 0 return\n";
+    commands << out << "ip saddr 127.0.0.0/8 return\n";
+    commands << out << "ip6 saddr ::1 return\n";
     commands << out << "meta skuid " << set(config.exempt_uids) << " return\n";
     commands << out << "fib daddr type { local, broadcast, multicast } return\n";
     if(config.redirect_exempt_lan) {
@@ -135,16 +162,16 @@ void append_redirect_rules(std::ostringstream& commands, const configuration& co
     }
     if(!config.tls_ports.empty()) {
         commands << out << "tcp dport " << set(config.tls_ports)
-                 << " redirect to :" << config.tls_port + 1000 << "\n";
+                 << " redirect to :" << config.redirect_tls_port << "\n";
     }
     if(!config.tcp_ports.empty()) {
         commands << out << "tcp dport " << set(config.tcp_ports)
-                 << " redirect to :" << config.tcp_port + 1000 << "\n";
+                 << " redirect to :" << config.redirect_tcp_port << "\n";
     }
     if(config.tcp_all) {
-        commands << out << "meta l4proto tcp redirect to :" << config.tcp_port + 1000 << "\n";
+        commands << out << "meta l4proto tcp redirect to :" << config.redirect_tcp_port << "\n";
     }
-    commands << out << "udp dport 53 redirect to :" << config.udp_port + 1000 << "\n";
+    commands << out << "udp dport 53 redirect to :" << config.redirect_dns_port << "\n";
 }
 
 } // namespace

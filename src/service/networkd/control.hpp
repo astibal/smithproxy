@@ -9,6 +9,8 @@ namespace sx::networkd {
 struct control_actions {
     std::function<void()> reload;
     std::function<void(const tuple&, unsigned)> apply;
+    std::function<void()> check{};
+    std::function<void(bool)> pause{};
 };
 
 // Decode a fully received record and acknowledge only after its action returns.

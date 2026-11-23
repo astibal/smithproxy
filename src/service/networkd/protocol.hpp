@@ -14,6 +14,9 @@ constexpr std::size_t response_message_size = 128;
 enum operation : std::uint16_t {
     operation_ping = 3,
     operation_reload = 4,
+    operation_check = 5,
+    operation_pause = 6,
+    operation_resume = 7,
 
     // Blackhole commands occupy the 10000 range.
     operation_blackhole_add = 10001,

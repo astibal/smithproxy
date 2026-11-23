@@ -21,6 +21,7 @@ if len(sys.argv) == 2:
     raise SystemExit(result.returncode)
 if len(sys.argv) != 4 or sys.argv[2] != '--isolated' or os.readlink('/proc/self/ns/net') == sys.argv[3]:
     raise SystemExit('Integration test requires a fresh network namespace')
+subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 root = Path(tempfile.mkdtemp(prefix='sx-networkd-'))
 (root / 'main.cfg').write_text('settings={accept_tproxy=true;accept_redirect=true;};networking={interfaces=["*"];};')
 (root / 'startup.cfg').write_text('# Networkd integration fixture\n')

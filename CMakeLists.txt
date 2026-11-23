@@ -870,6 +870,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_test(NAME unit.webhook_control COMMAND webhook_control_test)
 
         add_executable(sx_gtests_networkd_blackhole
+                src/service/networkd/config.cpp
+                tests/unit/service/networkd/config_rules_tests.cpp
                 src/service/networkd/control.cpp
                 tests/unit/service/networkd/control_tests.cpp
                 src/service/networkd/interfaces.cpp
@@ -878,6 +880,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/networkd/blackhole_validation_tests.cpp)
         target_include_directories(sx_gtests_networkd_blackhole PRIVATE ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(sx_gtests_networkd_blackhole PRIVATE
+                Smithproxy::CfTar ${LIBCONFIGPP_LIBRARIES}
                 nlohmann_json::nlohmann_json gtest gtest_main pthread)
         add_test(NAME unit.networkd_blackhole COMMAND sx_gtests_networkd_blackhole)
 

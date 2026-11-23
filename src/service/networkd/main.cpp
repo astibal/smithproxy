@@ -1,4 +1,5 @@
 #include "backend.hpp"
+#include "routing.hpp"
 #include "control.hpp"
 #include "client.hpp"
 #include "interfaces.hpp"
@@ -214,6 +215,26 @@ void notify_service_ready() {
     }
 }
 
+// Emit health transitions only; checks never silently rewrite administrator state.
+void check_health(const control_actions& actions, std::string& previous_health,
+                  clock::time_point& health_at) {
+    if(clock::now() >= health_at) {
+        std::string health;
+        try {
+            actions.check();
+        } catch(const std::exception& error) {
+            health = error.what();
+        }
+        if(health != previous_health) {
+            std::cerr << (health.empty() ? "network state recovered"
+                                         : "network state drift: " + health)
+                      << '\n';
+            previous_health = std::move(health);
+        }
+        health_at = clock::now() + std::chrono::seconds(30);
+    }
+}
+
 // Apply a fresh CFtar snapshot; only successful transactions replace active state.
 void run(const std::string& archive, const std::string& socket_path, uid_t allowed_uid) {
     ::umask(0077);
@@ -232,14 +253,26 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
         throw std::runtime_error("cannot open signal descriptor");
     }
 
+    host_network networking;
     backend firewall;
     auto configured = load_config(archive);
-    firewall.configure(configured);
+    networking.configure(configured, [&] { firewall.configure(configured); });
     notify_service_ready();
     control_actions actions;
     actions.reload = [&] {
         auto next = load_config(archive);
-        firewall.configure(next);
+        next.paused = configured.paused;
+        networking.configure(next, [&] { firewall.configure(next); });
+        configured = std::move(next);
+    };
+    actions.check = [&] {
+        networking.check(configured);
+        firewall.check();
+    };
+    actions.pause = [&](bool paused) {
+        auto next = configured;
+        next.paused = paused;
+        networking.configure(next, [&] { firewall.configure(next); });
         configured = std::move(next);
     };
     actions.apply = [&](const tuple& flow, unsigned ttl) { firewall.blackhole(flow, ttl); };
@@ -247,6 +280,8 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
     std::vector<peer> peers;
     bool running = true;
     bool topology_pending = false;
+    std::string previous_health;
+    auto health_at = clock::now() + std::chrono::seconds(30);
     auto refresh_at = clock::now() + std::chrono::seconds(30);
     while(running) {
         std::vector<pollfd> fds{
@@ -267,6 +302,7 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
         }
         refresh_topology(monitor, fds[1].revents, firewall, configured, topology_pending,
                          refresh_at);
+        check_health(actions, previous_health, health_at);
         dispatch_peers(peers, fds, actions);
         if(fds[0].revents & POLLIN) {
             accept_peer(server.fd(), allowed_uid, peers);
@@ -281,22 +317,29 @@ void run(const std::string& archive, const std::string& socket_path, uid_t allow
 
 // Require explicit archive and endpoint paths so startup never touches an unintended config.
 int main(int argc, char** argv) {
-    if(argc == 3 && std::string(argv[1]) == "--reload") {
+    const std::string command = argc > 1 ? argv[1] : "";
+    const bool control_command = command == "--reload" || command == "--check" ||
+                                 command == "--pause" || command == "--resume";
+    if(argc == 3 && control_command) {
         sx::networkd::client daemon(argv[2]);
-        if(daemon.reload()) {
+        const bool success = command == "--reload"  ? daemon.reload()
+                             : command == "--check" ? daemon.check()
+                             : command == "--pause" ? daemon.pause()
+                                                    : daemon.resume();
+        if(success) {
             return 0;
         }
-        std::cerr << "networkd reload: " << daemon.last_error() << '\n';
+        std::cerr << "networkd control: " << daemon.last_error() << '\n';
         return 1;
     }
     if(argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
-                     "smithproxy-networkd --reload SOCKET\n";
+                     "smithproxy-networkd {--reload|--check|--pause|--resume} SOCKET\n";
         return 0;
     }
     if(argc < 3 || argc > 4) {
         std::cerr << "Usage: smithproxy-networkd ARCHIVE SOCKET [ALLOWED_UID]\n       "
-                     "smithproxy-networkd --reload SOCKET\n";
+                     "smithproxy-networkd {--reload|--check|--pause|--resume} SOCKET\n";
         return 2;
     }
     try {

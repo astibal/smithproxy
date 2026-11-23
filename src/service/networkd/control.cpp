@@ -53,10 +53,17 @@ wire_response handle_request(const wire_request& request, const control_actions&
             throw std::invalid_argument("unsupported protocol");
         }
         const auto operation = ntohs(request.operation);
-        if(operation == operation_ping || operation == operation_reload) {
+        const bool daemon_control = operation == operation_ping || operation == operation_reload ||
+                                    operation == operation_check || operation == operation_pause ||
+                                    operation == operation_resume;
+        if(daemon_control) {
             require_empty_payload(request);
             if(operation == operation_reload) {
                 actions.reload();
+            } else if(operation == operation_check) {
+                actions.check();
+            } else if(operation == operation_pause || operation == operation_resume) {
+                actions.pause(operation == operation_pause);
             }
         } else if(operation == operation_blackhole_add || operation == operation_blackhole_remove) {
             const bool tcp_or_udp = request.protocol == 6 || request.protocol == 17;

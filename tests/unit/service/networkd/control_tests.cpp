@@ -88,3 +88,27 @@ TEST(NetworkdControl, MalformedCommandsNeverReachBackend) {
     }
     EXPECT_EQ(calls, 0U);
 }
+
+// New daemon operations use the same strict empty-payload and ACK contract.
+TEST(NetworkdControl, HealthAndPauseDispatchSynchronously) {
+    bool paused = false;
+    unsigned checks = 0;
+    control_actions actions;
+    actions.check = [&] { ++checks; };
+    actions.pause = [&](bool value) { paused = value; };
+    wire_request request{};
+    request.magic = htonl(protocol_magic);
+    request.version = htons(protocol_version);
+    request.operation = htons(operation_pause);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_ok);
+    EXPECT_TRUE(paused);
+    request.operation = htons(operation_resume);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_ok);
+    EXPECT_FALSE(paused);
+    request.operation = htons(operation_check);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_ok);
+    EXPECT_EQ(checks, 1U);
+    request.ttl_ms = htonl(1);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
+    EXPECT_EQ(checks, 1U);
+}
