@@ -162,6 +162,53 @@ std::optional<std::string> resolve_run_as(const std::optional<std::string>& comm
     return std::nullopt;
 }
 
+int prepare_cli_transport(const std::optional<std::string>& external_path) {
+    if(external_path) {
+        return sx::comm::cli::prepare_external_ingress(*external_path);
+    }
+
+    const auto config = CfgFactory::get();
+
+    // apply_tenant_config() has already added the plaintext CLI port offset.
+    sx::comm::cli::BrokerConfig plain;
+    plain.listen_port = static_cast<std::uint16_t>(config->cli_port);
+    plain.listen_address = config->cli_address;
+    plain.bind_interface = config->cli_bind_interface;
+
+    if(!config->cli_ssh_enabled) {
+        return sx::comm::cli::start_internal_broker(std::move(plain));
+    }
+
+    // SSH has its own base port and tenant offset.
+    auto ssh = config->cli_ssh;
+    ssh.tenant_index = config->tenant_index;
+
+    const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
+    const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;
+    if(!port_valid) {
+        DaemonFactory::instance()->get_log().fat("invalid SSH CLI base port plus tenant offset");
+        errno = EINVAL;
+        return -1;
+    }
+
+    try {
+        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
+        if(!resource.is_native()) {
+            errno = ENOENT;
+            return -1;
+        }
+
+        ssh.host_key_pem = resource.content();
+    } catch(const std::exception& error) {
+        DaemonFactory::instance()->get_log().fat(
+            "cannot load administrative SSH host key: %s", error.what());
+        errno = EINVAL;
+        return -1;
+    }
+
+    return sx::comm::cli::start_internal_broker(std::move(plain), &ssh);
+}
+
 int prepare_privilege_separation(DaemonFactory& daemon, const std::string& config_file,
                                  const std::optional<std::string>& run_as,
                                  const std::optional<std::string>& comm_gre,
@@ -196,13 +243,9 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    // apply_tenant_config() has already validated and added the CLI port offset.
-    const int cli_result = comm_cli
-        ? sx::comm::cli::prepare_external_ingress(*comm_cli)
-        : sx::comm::cli::start_internal_broker(
-            static_cast<std::uint16_t>(CfgFactory::get()->cli_port));
+    const int cli_result = prepare_cli_transport(comm_cli);
     if(cli_result != 0) {
-        _fat("cannot initialize CLI broker: %s", string_error().c_str());
+        _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
         sx::privsep::files::stop_local_helper();
         return -1;

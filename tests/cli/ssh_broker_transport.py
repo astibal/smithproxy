@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Live loopback tests: pass the freshly built smithproxy-cli-broker as argv[1]."""
+import contextlib
+import io
+import tarfile
+import logging
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import paramiko
+
+BROKER = str(Path(sys.argv.pop(1)).resolve())
+logging.getLogger('paramiko').setLevel(logging.CRITICAL)
+
+
+def free_port(address="127.0.0.1"):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family) as sock:
+        sock.bind((address, 0))
+        return sock.getsockname()[1]
+
+
+class Lab:
+    def __init__(self, key_type="ed25519", tenant=0, default_port=False, address="127.0.0.1",
+                 ssh_interface=None, plain_interface=None, omit_key=False):
+        self.tmp = tempfile.TemporaryDirectory(prefix='ssh-cli-test-')
+        self.path = Path(self.tmp.name)
+        self.key = self.path / 'host'
+        subprocess.run(['ssh-keygen', '-q', '-t', key_type, '-N', '', '-f', str(self.key)], check=True)
+        archive = self.path / 'config.cftar'
+        entries = {
+            'manifest.json': b'{"format":"smithproxy-cftar","version":1}',
+            'smithproxy.cfg': b'settings = {};',
+            'smithproxy.startup.cfg': b'',
+        }
+        if not omit_key:
+            entries['pki/admin/ssh/hostkeys/ed25519'] = self.key.read_bytes()
+        with tarfile.open(archive, 'w', format=tarfile.USTAR_FORMAT) as output:
+            for name, content in entries.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                entry.mode = 0o600
+                output.addfile(entry, io.BytesIO(content))
+        archive.chmod(0o600)
+        self.core = socket.socket(socket.AF_UNIX)
+        self.core.bind(str(self.path / 'core'))
+        self.core.listen()
+        self.core.settimeout(.1)
+        self.stopping = threading.Event()
+        self.headers = []
+        self.clients = []
+        self.workers = []
+        self.acceptor = threading.Thread(target=self.accept)
+        self.acceptor.start()
+        self.address = address
+        self.plain = free_port()
+        self.ssh = 2200 + tenant if default_port else free_port(address)
+        self.log = open(self.path / 'log', 'w+')
+        args = [BROKER, '--comm-cli', str(self.path / 'core'), '--listen-port', str(self.plain),
+                '--tenant-index', str(tenant),
+                '--config', str(archive)]
+        if address != '127.0.0.1':
+            args += ['--ssh-address', address]
+        if ssh_interface is not None:
+            args += ['--ssh-bind-interface', ssh_interface]
+        if plain_interface is not None:
+            args += ['--bind-interface', plain_interface]
+        if not default_port:
+            args += ['--ssh-port', str(self.ssh-tenant)]
+        self.process = subprocess.Popen(args, stdout=self.log, stderr=self.log)
+
+    def ready(self):
+        for _ in range(150):
+            if self.process.poll() is not None:
+                self.log.seek(0)
+                raise AssertionError(self.log.read())
+            try:
+                with socket.create_connection(('127.0.0.1', self.plain), .1):
+                    pass
+                with socket.create_connection((self.address, self.ssh), .1):
+                    pass
+                return
+            except OSError:
+                time.sleep(.02)
+        raise AssertionError('broker not ready')
+
+    def accept(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.core.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.clients.append(client)
+            thread = threading.Thread(target=self.echo, args=(client,))
+            self.workers.append(thread)
+            thread.start()
+
+    def echo(self, client):
+        try:
+            client.settimeout(3)
+            header = b''
+            while len(header) < 8:
+                chunk = client.recv(8-len(header))
+                if not chunk:
+                    return
+                header += chunk
+            self.headers.append(header)
+            client.sendall(b'hello\r\n')
+            data = b''
+            while True:
+                chunk = client.recv(16384)
+                if not chunk:
+                    return
+                data += chunk
+                client.sendall(chunk)
+                if b'quit\r' in data:
+                    return
+        except OSError:
+            pass
+        finally:
+            client.close()
+
+    def connect(self, password='test', user='test'):
+        tr = paramiko.Transport((self.address, self.ssh))
+        tr.start_client(timeout=3)
+        assert tr.remote_version == 'SSH-2.0-OpenSSH'
+        expected_key = paramiko.Ed25519Key.from_private_key_file(str(self.key))
+        if tr.get_remote_server_key() != expected_key:
+            tr.close()
+            raise AssertionError('port belongs to another SSH server')
+        try:
+            tr.auth_password(user, password)
+        except BaseException:
+            tr.close()
+            raise
+        return tr
+
+    def shell(self, tr):
+        channel = tr.open_session(timeout=3)
+        channel.settimeout(3)
+        channel.get_pty()
+        channel.invoke_shell()
+        greeting = b''
+        while len(greeting) < 7:
+            chunk = channel.recv(7 - len(greeting))
+            assert chunk, 'channel closed before greeting'
+            greeting += chunk
+        assert greeting == b'hello\r\n', repr(greeting)
+        return channel
+
+    def blocked(self):
+        with socket.create_connection((self.address, self.ssh), 2) as sock:
+            sock.settimeout(2)
+            try:
+                return sock.recv(64) == b''
+            except ConnectionResetError:
+                return True
+
+    def close(self):
+        was_running = self.process.poll() is None
+        self.process.terminate()
+        try:
+            self.process.wait(4)
+            if was_running and self.process.returncode != 0:
+                self.log.seek(0)
+                raise AssertionError(self.log.read())
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise AssertionError('shutdown timeout')
+        finally:
+            self.stopping.set()
+            self.acceptor.join()
+            self.core.close()
+            for client in self.clients:
+                with contextlib.suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
+            for thread in self.workers:
+                thread.join()
+            self.log.close()
+            self.tmp.cleanup()
+
+
+class SshBrokerTests(unittest.TestCase):
+    def lab(self, **kwargs):
+        lab = Lab(**kwargs)
+        self.addCleanup(lab.close)
+        return lab
+
+    def test_coexistence_tenant_port_and_independent_channels(self):
+        lab = self.lab(tenant=3)
+        lab.ready()
+        with lab.connect() as first, lab.connect() as second:
+            a, b = lab.shell(first), lab.shell(second)
+            a.sendall(b'help\r')
+            self.assertEqual(a.recv(64), b'help\r')
+            b.sendall(b'quit\r')
+            self.assertEqual(b.recv(64), b'quit\r')
+            self.assertEqual(b.recv_exit_status(), 0)
+            with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
+                self.assertEqual(plain.recv(64), b'hello\r\n')
+            self.assertIn(b'SCCL\x02\x01\0\0', lab.headers)
+            self.assertIn(b'SCCL\x01\0\0\0', lab.headers)
+
+    def test_default_port_and_next_tenant_coexist(self):
+        for port in (2200, 2201):
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    probe.bind(('127.0.0.1', port))
+                except OSError:
+                    self.skipTest(f'port {port} is occupied by another listener')
+        first = self.lab(default_port=True)
+        second = self.lab(default_port=True, tenant=1)
+        first.ready()
+        second.ready()
+        self.assertEqual((first.ssh, second.ssh), (2200, 2201))
+        for lab in (first, second):
+            with lab.connect() as transport:
+                channel = lab.shell(transport)
+                channel.sendall(b'help\r')
+                self.assertEqual(channel.recv(64), b'help\r')
+
+    def test_ipv6_loopback_transport(self):
+        lab = self.lab(address='::1')
+        lab.ready()
+        with lab.connect() as transport:
+            channel = lab.shell(transport)
+            channel.sendall(b'help\r')
+            self.assertEqual(channel.recv(64), b'help\r')
+
+    def test_exec_subsystem_forwarding_and_second_channel_rejected(self):
+        lab = self.lab(); lab.ready()
+        for request in ('exec', 'subsystem'):
+            with lab.connect() as tr:
+                ch = tr.open_session(timeout=3)
+                ch.settimeout(3)
+                with self.assertRaises(paramiko.SSHException):
+                    ch.exec_command('id') if request == 'exec' else ch.invoke_subsystem('sftp')
+        with lab.connect() as tr:
+            lab.shell(tr)
+            with self.assertRaises(paramiko.ChannelException):
+                tr.open_session(timeout=3)
+            with self.assertRaises(paramiko.ChannelException):
+                tr.open_channel('direct-tcpip', ('127.0.0.1',22), ('127.0.0.1',1234), timeout=3)
+            with self.assertRaises(paramiko.SSHException):
+                tr.request_port_forward('127.0.0.1', 0)
+
+    def test_five_failed_logins_ban_without_breaking_plaintext(self):
+        lab = self.lab(); lab.ready()
+        for _ in range(5):
+            with self.assertRaises((paramiko.AuthenticationException, paramiko.SSHException, EOFError)):
+                lab.connect(password='invalid\x01')
+        self.assertTrue(lab.blocked())
+        with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
+            self.assertEqual(plain.recv(64), b'hello\r\n')
+
+    def test_invalid_channel_data_immediately_bans_existing_and_new_sessions(self):
+        lab = self.lab(); lab.ready()
+        with lab.connect() as first, lab.connect() as second:
+            a, b = lab.shell(first), lab.shell(second)
+            a.sendall(b'\0')
+            self.assertEqual(a.recv(64), b'')
+            self.assertEqual(b.recv(64), b'')
+            self.assertTrue(lab.blocked())
+
+    def test_fragmented_escape_and_timeout(self):
+        lab = self.lab(); lab.ready()
+        with lab.connect() as tr:
+            ch = lab.shell(tr)
+            ch.sendall(b'\x1b'); time.sleep(.05)
+            self.assertFalse(ch.recv_ready())
+            ch.sendall(b'['); time.sleep(.05)
+            self.assertFalse(ch.recv_ready())
+            ch.sendall(b'A')
+            self.assertEqual(ch.recv(64), b'\x1b[A')
+            ch.sendall(b'\x1b')
+            self.assertEqual(ch.recv(64), b'')
+            self.assertTrue(lab.blocked())
+
+    def test_printable_login_needs_no_policy_switch(self):
+        lab = self.lab(); lab.ready()
+        listeners = [line.split()[1] for line in Path('/proc/net/tcp').read_text().splitlines()[1:]
+                     if line.split()[3] == '0A'
+                     and int(line.split()[1].split(':')[1], 16) == lab.ssh]
+        self.assertEqual(listeners, [f'0100007F:{lab.ssh:04X}'])
+        with lab.connect(user='arbitrary user', password='arbitrary password') as transport:
+            channel = lab.shell(transport)
+            channel.sendall(b'help\r')
+            self.assertEqual(channel.recv(64), b'help\r')
+
+    def test_missing_host_key_fails_closed(self):
+        lab = self.lab(omit_key=True)
+        self.assertNotEqual(lab.process.wait(3), 0)
+
+    def test_rsa_host_key_fails_closed(self):
+        lab = self.lab(key_type='rsa')
+        self.assertNotEqual(lab.process.wait(3), 0)
+
+    def test_interface_bind_on_both_listeners(self):
+        lab = self.lab(ssh_interface='lo', plain_interface='lo')
+        lab.ready()
+        with lab.connect() as transport:
+            channel = lab.shell(transport)
+            channel.sendall(b'help\r')
+            self.assertEqual(channel.recv(64), b'help\r')
+        with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
+            self.assertEqual(plain.recv(64), b'hello\r\n')
+
+    def test_unknown_interfaces_fail_closed(self):
+        for option in ('ssh_interface', 'plain_interface'):
+            with self.subTest(option=option):
+                lab = self.lab(**{option: 'sx-no-such-if'})
+                self.assertNotEqual(lab.process.wait(3), 0)
+
+    def test_overlong_interfaces_fail_closed(self):
+        for option in ('ssh_interface', 'plain_interface'):
+            with self.subTest(option=option):
+                lab = self.lab(**{option: 'lo' + 'x' * 32})
+                self.assertNotEqual(lab.process.wait(3), 0)
+
+    def test_openssh_client_verifies_host_key_and_exit_status(self):
+        lab = self.lab(); lab.ready()
+        known = lab.path / 'known_hosts'
+        known.write_text(f'[127.0.0.1]:{lab.ssh} ' + (lab.path / 'host.pub').read_text())
+        askpass = lab.path / 'askpass'
+        askpass.write_text('#!/bin/sh\nprintf test\n'); askpass.chmod(0o700)
+        env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force', DISPLAY='test')
+        result = subprocess.run(['ssh','-F','/dev/null','-oStrictHostKeyChecking=yes',
+            '-oUserKnownHostsFile='+str(known),'-oPreferredAuthentications=password',
+            '-oPubkeyAuthentication=no','-oNumberOfPasswordPrompts=1','-oConnectTimeout=3',
+            '-p',str(lab.ssh),'test@127.0.0.1'],input=b'quit\r',capture_output=True,env=env,timeout=5)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn(b'hello',result.stdout)
+
+    def test_slow_handshakes_do_not_block_other_sessions_or_shutdown(self):
+        lab = self.lab(); lab.ready()
+        slow = [socket.create_connection(('127.0.0.1',lab.ssh),2) for _ in range(3)]
+        for sock in slow:
+            self.addCleanup(sock.close)
+        with lab.connect() as tr:
+            ch = lab.shell(tr)
+            ch.sendall(b'quit\r')
+            self.assertEqual(ch.recv(64),b'quit\r')
+        started = time.monotonic()
+        lab.process.terminate()
+        self.assertEqual(lab.process.wait(3),0)
+        self.assertLess(time.monotonic()-started,2)
+
+    def test_rekey_and_large_transfer_preserve_data(self):
+        lab = self.lab(); lab.ready()
+        with lab.connect() as tr:
+            ch = lab.shell(tr)
+            tr.renegotiate_keys()
+            payload = b'a' * (512 * 1024)
+            failure = []
+            def send():
+                try:
+                    ch.sendall(payload)
+                except Exception as error:
+                    failure.append(error)
+            sender = threading.Thread(target=send)
+            sender.start()
+            received = b''
+            try:
+                while len(received) < len(payload):
+                    chunk = ch.recv(32768)
+                    self.assertTrue(chunk)
+                    received += chunk
+            finally:
+                sender.join(4)
+            self.assertFalse(sender.is_alive())
+            self.assertFalse(failure)
+            self.assertEqual(received,payload)
+
+    @unittest.expectedFailure
+    def test_embedded_nul_login_rejected(self):
+        # libssh 0.11's password callback loses the SSH string length. Keep this
+        # contract test visible until a length-preserving API is available.
+        lab = self.lab(); lab.ready()
+        with self.assertRaises(paramiko.AuthenticationException):
+            with lab.connect(password='valid\0invalid'):
+                pass
+
+
+if __name__ == '__main__':
+    unittest.main()

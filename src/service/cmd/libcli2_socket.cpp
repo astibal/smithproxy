@@ -29,8 +29,8 @@ std::string common_prefix(const std::vector<libcli2::CompletionItem>& items) {
 class SocketEditor {
 public:
     SocketEditor(libcli2::FdTransport& transport, libcli2::Cli& cli, libcli2::Context& context,
-                 std::function<int(libcli2::Context&)>& regular)
-        : transport_(transport), cli_(cli), context_(context), regular_(regular) {}
+                 std::function<int(libcli2::Context&)>& regular, bool telnet)
+        : transport_(transport), cli_(cli), context_(context), regular_(regular), telnet_(telnet) {}
 
     bool read_line(const std::string& prompt, std::string& line, bool echo = true) {
         line.clear();
@@ -48,7 +48,7 @@ public:
             }
             unsigned char key = 0;
             if (transport_.read_some(&key, 1) != 1) return false;
-            if (key == 0xff) {
+            if (telnet_ && key == 0xff) {
                 unsigned char option[2];
                 if (!read_exact(option, sizeof(option))) return false;
                 continue;
@@ -123,7 +123,7 @@ private:
         pollfd descriptor{transport_.input_fd(), POLLIN, 0};
         if (::poll(&descriptor, 1, 0) <= 0) return;
         unsigned char next = 0; ::recv(transport_.input_fd(), &next, 1, MSG_PEEK);
-        if (next == '\n' || next == 0) transport_.read_some(&next, 1);
+        if (next == '\n' || (telnet_ && next == 0)) transport_.read_some(&next, 1);
     }
     bool redraw(const std::string& prompt, const std::string& line, std::size_t cursor) const {
         std::string output = "\r\033[2K" + prompt + line;
@@ -170,6 +170,7 @@ private:
     libcli2::Cli& cli_;
     libcli2::Context& context_;
     std::function<int(libcli2::Context&)>& regular_;
+    bool telnet_;
     std::vector<std::string> history_;
 };
 
@@ -177,7 +178,8 @@ private:
 
 int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions options) {
     static constexpr char telnet_options[] = "\xff\xfb\x03\xff\xfb\x01\xff\xfd\x03\xff\xfd\x01";
-    sx::cli::write_all(transport, std::string_view(telnet_options, sizeof(telnet_options) - 1));
+    if(options.telnet)
+        sx::cli::write_all(transport, std::string_view(telnet_options, sizeof(telnet_options) - 1));
 
     libcli2::Cli cli;
     libcli2::Context context;
@@ -252,7 +254,7 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
             return 0;
         });
     if (options.register_commands) options.register_commands(cli);
-    SocketEditor editor(transport, cli, context, options.regular);
+    SocketEditor editor(transport, cli, context, options.regular, options.telnet);
     context.confirm = [&editor](std::string_view prompt, const std::vector<std::string>& accepted_answers) {
         std::string answer;
         if (!editor.read_line(std::string(prompt), answer)) return false;

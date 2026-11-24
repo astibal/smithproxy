@@ -155,6 +155,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     load_defaults();
 
     Libcli2SocketOptions options;
+    options.telnet = metadata.transport == sx::comm::cli::Transport::telnet;
     options.banner = "--==[ Smithproxy command line utility ]==--";
     options.enable_password = std::move(enable_password);
     options.config_access = make_smithproxy_config_access(cli_id());
@@ -211,8 +212,12 @@ void cli_loop(int server) {
             clients.push_back({
                 std::thread([client, finished] {
                     try {
-                        if(sx::comm::cli::receive_handshake(client))
-                            CliSession(client, CliSessionMetadata{{}, {}, "comm broker"}).run();
+                        sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
+                        if(sx::comm::cli::receive_handshake(client, 5000, &transport)) {
+                            const char* broker = transport == sx::comm::cli::Transport::ssh
+                                ? "SSH broker" : "comm broker";
+                            CliSession(client, CliSessionMetadata{{}, {}, broker, transport}).run();
+                        }
                         else
                             ::close(client);
                     } catch(std::exception const& error) {

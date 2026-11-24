@@ -1,11 +1,13 @@
 #pragma once
 
 #include <string>
+#include <service/cli/cli_broker.hpp>
 
 struct CliSessionMetadata {
     std::string authenticated_user;
     std::string source;
     std::string broker;
+    sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
 };
 
 class CliSession {

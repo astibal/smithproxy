@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <poll.h>
 #include <cerrno>
@@ -379,3 +380,142 @@ TEST(CliBrokerTest, ExternalBrokerUsesFilesystemCommSocket) {
 }
 
 } // namespace
+
+namespace {
+class CliHandshakeTest : public ::testing::Test {
+protected:
+    int sockets[2]{-1, -1};
+    void SetUp() override {
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+    }
+    void TearDown() override {
+        for(int fd : sockets) if(fd >= 0) ::close(fd);
+    }
+    void send(std::string_view bytes) {
+        ASSERT_EQ(::send(sockets[0], bytes.data(), bytes.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(bytes.size()));
+    }
+};
+
+TEST_F(CliHandshakeTest, PreservesLegacyWireFormatAndDefaultReader) {
+    const std::string expected("SCCL\1\0\0\0", 8);
+    EXPECT_EQ(sx::comm::cli::handshake(), expected);
+    send(expected);
+    EXPECT_TRUE(sx::comm::cli::receive_handshake(sockets[1]));
+}
+
+TEST_F(CliHandshakeTest, DecodesSshWithoutConsumingFirstCommand) {
+    using sx::comm::cli::Transport;
+    send(sx::comm::cli::handshake(Transport::ssh) + "help\r");
+    auto transport = Transport::telnet;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(sockets[1], 100, &transport));
+    EXPECT_EQ(transport, Transport::ssh);
+    char command[5]{};
+    ASSERT_EQ(::recv(sockets[1], command, sizeof(command), MSG_DONTWAIT), 5);
+    EXPECT_EQ(std::string_view(command, 5), "help\r");
+}
+
+TEST_F(CliHandshakeTest, DecodesLegacyTransportExplicitly) {
+    using sx::comm::cli::Transport;
+    send(sx::comm::cli::handshake());
+    auto transport = Transport::ssh;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(sockets[1], 100, &transport));
+    EXPECT_EQ(transport, Transport::telnet);
+}
+
+TEST_F(CliHandshakeTest, LegacyReaderRejectsSshInsteadOfEnablingTelnet) {
+    send(sx::comm::cli::handshake(sx::comm::cli::Transport::ssh));
+    EXPECT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100));
+}
+
+TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata) {
+    using sx::comm::cli::Transport;
+    for(const auto type : {Transport::telnet, Transport::ssh}) {
+        const auto valid = sx::comm::cli::handshake(type);
+        for(std::size_t index = 0; index < valid.size(); ++index) {
+            for(unsigned byte = 0; byte < 256; ++byte) {
+                if(byte == static_cast<unsigned char>(valid[index])) continue;
+                auto malformed = valid;
+                malformed[index] = static_cast<char>(byte);
+                send(malformed);
+                auto output = Transport::telnet;
+                ASSERT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100, &output));
+                ASSERT_EQ(output, Transport::telnet);
+            }
+        }
+    }
+}
+
+TEST_F(CliHandshakeTest, TruncatedHeaderIsRejected) {
+    send("SCCL");
+    ASSERT_EQ(::shutdown(sockets[0], SHUT_WR), 0);
+    EXPECT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100));
+}
+
+TEST_F(CliHandshakeTest, DeadlineAppliesToWholeHeader) {
+    const auto header = sx::comm::cli::handshake();
+    std::thread sender([&] {
+        for(char byte : header) {
+            (void)::send(sockets[0], &byte, 1, MSG_NOSIGNAL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+    });
+    const auto started = std::chrono::steady_clock::now();
+    const bool accepted = sx::comm::cli::receive_handshake(sockets[1], 70);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    sender.join();
+    EXPECT_FALSE(accepted);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(200));
+}
+} // namespace
+
+TEST(BrokerDiagnostics, StorageExceptionHasDistinctCodeAndVisibleCounter) {
+    using namespace sx::comm::stream;
+    auto* counters = create_shared_stats();
+    ASSERT_NE(counters, nullptr);
+    BrokerConfig config;
+    config.listen_port = 0;
+    config.max_active_sessions = std::numeric_limits<std::size_t>::max();
+
+    const int result = BrokerServer(config, counters).run();
+    const auto state = snapshot(counters);
+    destroy_shared_stats(counters);
+
+    EXPECT_EQ(result, static_cast<int>(Failure::session_storage));
+    EXPECT_EQ(state.exceptions.session_storage_failed, 1u);
+    EXPECT_EQ(state.exceptions.ssh_authentication_failed, 0u);
+}
+
+TEST(BrokerDiagnostics, ChildExceptionRemainsVisibleInParent) {
+    using namespace sx::comm::stream;
+    auto* counters = create_shared_stats();
+    ASSERT_NE(counters, nullptr);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if(child == 0) {
+        ++exception_counters(counters).ssh_authentication_failed;
+        ++exception_counters(counters).ssh_authentication_failed;
+        ++exception_counters(counters).ssh_session_failed;
+        ::_exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    const auto state = snapshot(counters);
+    destroy_shared_stats(counters);
+
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    EXPECT_EQ(state.exceptions.ssh_authentication_failed, 2u);
+    EXPECT_EQ(state.exceptions.ssh_session_failed, 1u);
+    EXPECT_EQ(state.exceptions.session_storage_failed, 0u);
+}
+
+TEST(BrokerDiagnostics, MissingSharedStorageStillCountsEachSite) {
+    using namespace sx::comm::stream;
+    const auto before = snapshot(nullptr);
+    ++exception_counters().broker_monitor_failed;
+    const auto after = snapshot(nullptr);
+    EXPECT_EQ(after.exceptions.broker_monitor_failed, before.exceptions.broker_monitor_failed + 1);
+    EXPECT_EQ(after.exceptions.ssh_session_failed, before.exceptions.ssh_session_failed);
+}

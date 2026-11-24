@@ -1504,8 +1504,18 @@ bool CfgFactory::load_settings () {
     if(cfgapi.getRoot()["settings"].exists("cli")) {
         load_if_exists<int>(cfgapi.getRoot()["settings"]["cli"], "port", CfgFactory::get()->cli_port_base);
         CfgFactory::get()->cli_port = CfgFactory::get()->cli_port_base;
+        load_if_exists(cfgapi.getRoot()["settings"]["cli"], "address", CfgFactory::get()->cli_address);
+        load_if_exists(cfgapi.getRoot()["settings"]["cli"], "bind_interface", CfgFactory::get()->cli_bind_interface);
 
         load_if_exists(cfgapi.getRoot()["settings"]["cli"], "enable_password", CfgFactory::get()->cli_enable_password);
+        if(cfgapi.getRoot()["settings"]["cli"].exists("ssh")) {
+            const auto& ssh = cfgapi.getRoot()["settings"]["cli"]["ssh"];
+            auto& options = CfgFactory::get()->cli_ssh;
+            load_if_exists(ssh, "enabled", CfgFactory::get()->cli_ssh_enabled);
+            load_if_exists(ssh, "address", options.listen_address);
+            load_if_exists(ssh, "port", options.port_base);
+            load_if_exists(ssh, "bind_interface", options.bind_interface);
+        }
     }
 
     if(cfgapi.getRoot()["settings"].exists("admin")) {
@@ -6541,7 +6551,15 @@ int save_settings(Config& ex) {
 
     Setting& cli_objects = objects.add("cli", Setting::TypeGroup);
     cli_objects.add("port", Setting::TypeInt) = CfgFactory::get()->cli_port_base;
+    cli_objects.add("address", Setting::TypeString) = CfgFactory::get()->cli_address;
+    cli_objects.add("bind_interface", Setting::TypeString) = CfgFactory::get()->cli_bind_interface;
     cli_objects.add("enable_password", Setting::TypeString) = CfgFactory::get()->cli_enable_password;
+    Setting& ssh_objects = cli_objects.add("ssh", Setting::TypeGroup);
+    const auto& ssh = CfgFactory::get()->cli_ssh;
+    ssh_objects.add("enabled", Setting::TypeBoolean) = CfgFactory::get()->cli_ssh_enabled;
+    ssh_objects.add("address", Setting::TypeString) = ssh.listen_address;
+    ssh_objects.add("port", Setting::TypeInt) = static_cast<int>(ssh.port_base);
+    ssh_objects.add("bind_interface", Setting::TypeString) = ssh.bind_interface;
 
     Setting& tuning_objects = objects.add("tuning", Setting::TypeGroup);
     tuning_objects.add("host_bufsz_min", Setting::TypeInt) = (int) baseHostCX::params.buffsize;

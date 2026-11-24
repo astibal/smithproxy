@@ -1324,7 +1324,15 @@ void append_stream_broker_stats(std::ostringstream& output,
            << "  completed: " << stats.completed << "\n"
            << "  relay errors: " << stats.relay_errors << "\n"
            << "  bytes to core: " << stats.bytes_to_core << "\n"
-           << "  bytes from core: " << stats.bytes_from_core;
+           << "  bytes from core: " << stats.bytes_from_core << "\n"
+           << "  exceptions.session_storage_failed: " << stats.exceptions.session_storage_failed << "\n"
+           << "  exceptions.session_worker_failed: " << stats.exceptions.session_worker_failed << "\n"
+           << "  exceptions.ssh_worker_start_failed: " << stats.exceptions.ssh_worker_start_failed << "\n"
+           << "  exceptions.ssh_listener_failed: " << stats.exceptions.ssh_listener_failed << "\n"
+           << "  exceptions.plain_listener_failed: " << stats.exceptions.plain_listener_failed << "\n"
+           << "  exceptions.broker_monitor_failed: " << stats.exceptions.broker_monitor_failed << "\n"
+           << "  exceptions.ssh_authentication_failed: " << stats.exceptions.ssh_authentication_failed << "\n"
+           << "  exceptions.ssh_session_failed: " << stats.exceptions.ssh_session_failed;
 }
 
 int cli_diag_sys_cli_stats(DiagCli* cli, const char* command,

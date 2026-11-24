@@ -40,7 +40,7 @@ set(USE_PYTHON "N")
 set(USE_LMHPP "Y")
 set(USE_UNWIND "Y")
 set(USE_PAM "Y")
-set(USE_LIBSSH "Y")
+set(USE_LIBSSH "Y" CACHE STRING "Build SSH MITM and SSH CLI support (Y/N)")
 
 if("${USE_LIBSSH}" STREQUAL "Y")
     find_package(LibSSH QUIET)
@@ -537,7 +537,12 @@ add_executable(smithproxy-cli-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-cli-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-cli-broker pthread)
+target_link_libraries(smithproxy-cli-broker pthread sxcftar::sxcftar)
+if("${USE_LIBSSH}" STREQUAL "Y")
+    target_compile_definitions(smithproxy-cli-broker PRIVATE USE_LIBSSH)
+    target_sources(smithproxy-cli-broker PRIVATE src/service/cli/ssh_cli.cpp)
+    target_link_libraries(smithproxy-cli-broker LibSSH::LibSSH)
+endif()
 
 add_executable(smithproxy-api-broker
         src/service/api/api_broker_main.cpp
@@ -722,6 +727,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/ext/libsxcli2/tests/unit/service/libcli/fd_transport_tests.cpp
                 src/service/cmd/config_cli2.cpp
                 tests/unit/service/cmd/config_cli2_tests.cpp
+                src/service/cmd/libcli2_socket.cpp
+                tests/unit/service/cmd/cli_socket_transport_tests.cpp
                 src/service/cmd/config_cli2_schema.cpp
                 tests/unit/service/cmd/config_cli2_schema_tests.cpp
                 tests/unit/service/http/jsonize_tests.cpp
@@ -893,6 +900,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_executable(sx_gtests_cli_broker
                 src/service/cli/cli_broker.cpp
                 tests/unit/service/cli_broker_tests.cpp
+                tests/unit/service/ssh_policy_tests.cpp
         )
         target_link_options(sx_gtests_cli_broker PRIVATE "-Wl,--wrap=poll")
         add_executable(sx_gtests_api_broker
@@ -1574,6 +1582,7 @@ target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib pthre
 if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy PRIVATE USE_LIBSSH)
     target_sources(smithproxy PRIVATE
+            src/service/cli/ssh_cli.cpp
             src/proxy/ssh/sshmitm.cpp
             src/proxy/ssh/sshstream.cpp)
     target_link_libraries(smithproxy LibSSH::LibSSH)

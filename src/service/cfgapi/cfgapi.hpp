@@ -48,6 +48,7 @@
 #include <utility>
  
 #include <libconfig.h++>
+#include <service/cli/ssh_cli.hpp>
 #include <ext/libcidr/cidr.hpp>
 #include <ranges.hpp>
 #include <policy/policy.hpp>
@@ -327,7 +328,11 @@ public:
 
     int cli_port = 50000;
     int cli_port_base = 50000;
+    std::string cli_address = "127.0.0.1";
+    std::string cli_bind_interface;
     std::string cli_enable_password;
+    bool cli_ssh_enabled = false;
+    sx::comm::cli::SshConfig cli_ssh;
 
     std::string syslog_server;
     int syslog_port     = 514;
