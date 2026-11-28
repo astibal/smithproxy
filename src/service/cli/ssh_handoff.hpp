@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cerrno>
+#include <cstdint>
 #include <string_view>
 #include <poll.h>
 #include <sys/socket.h>
@@ -21,12 +22,17 @@ namespace sx::comm::cli {
 // commands; the remote client continues using SSH throughout this local exchange.
 inline constexpr std::array<char, 8> ssh_handoff_magic{'\0', 'S', 'X', 'S', 'S', 'H', '1', '\n'};
 inline constexpr std::string_view ssh_handoff_ack = "SXAUTH1\n";
+inline constexpr std::size_t cli_ticket_bytes = 32;
+inline constexpr std::size_t cli_ticket_size = cli_ticket_bytes * 2;
+inline constexpr std::size_t public_handoff_size = ssh_handoff_magic.size() + cli_ticket_size;
+inline constexpr std::size_t internal_handoff_size = sizeof(std::uint32_t) + cli_ticket_size;
 
 // Wire-format check only: authenticity, expiry and single use are checked in Core.
 inline bool valid_cli_ticket(std::string_view value) {
-    return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char ch) {
-        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-    });
+    return value.size() == cli_ticket_size &&
+        std::all_of(value.begin(), value.end(), [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        });
 }
 
 // Read one fixed-size bootstrap field without consuming subsequent CLI bytes.

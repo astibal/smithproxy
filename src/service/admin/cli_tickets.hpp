@@ -10,6 +10,8 @@
 #include <openssl/rand.h>
 #include <sys/types.h>
 
+#include <service/cli/ssh_handoff.hpp>
+
 namespace sx::admin {
 
 // Bind a new CLI connection to an administrator authenticated on a separate socket.
@@ -52,13 +54,13 @@ public:
             return std::nullopt;
         }
 
-        std::array<unsigned char, 32> random{};
+        std::array<unsigned char, sx::comm::cli::cli_ticket_bytes> random{};
         if(RAND_bytes(random.data(), random.size()) != 1) {
             return std::nullopt;
         }
         constexpr char hex[] = "0123456789abcdef";
         std::string ticket;
-        ticket.reserve(64);
+        ticket.reserve(sx::comm::cli::cli_ticket_size);
         for(const auto byte : random) {
             ticket += hex[byte >> 4];
             ticket += hex[byte & 15];

@@ -151,12 +151,13 @@ bool public_ssh_preamble(int client, std::string& preamble) {
         return true;
     }
 
-    std::array<char, 72> request{};
+    std::array<char, sx::comm::cli::public_handoff_size> request{};
     if(!sx::comm::cli::receive_exact(client, request.data(), request.size(), 1000)) {
         return false;
     }
     const auto& magic = sx::comm::cli::ssh_handoff_magic;
-    const std::string_view ticket(request.data() + magic.size(), 64);
+    const std::string_view ticket(
+        request.data() + magic.size(), sx::comm::cli::cli_ticket_size);
     const bool valid = std::equal(magic.begin(), magic.end(), request.begin()) &&
         sx::comm::cli::valid_cli_ticket(ticket);
     if(!valid) {

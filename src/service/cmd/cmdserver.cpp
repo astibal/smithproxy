@@ -138,14 +138,16 @@ int regular(libcli2::Context& context) {
 // Core-owned administrator metadata. Consume it once, reject revoked identities,
 // and retain the identity on the CLI session before acknowledging the frontend.
 bool accept_ssh_handoff(int client, CliSessionMetadata& metadata) {
-    std::array<char, 68> handoff{};
+    std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
     if(!sx::comm::cli::receive_exact(client, handoff.data(), handoff.size(), 1000)) {
         return false;
     }
     std::uint32_t uid = 0;
     std::memcpy(&uid, handoff.data(), sizeof(uid));
     const auto identity = sx::admin::CliTickets::instance().consume(
-        std::string(handoff.data() + sizeof(uid), 64), ntohl(uid));
+        std::string(
+            handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size),
+        ntohl(uid));
     const bool current = identity &&
         sx::webserver::HttpSessions::administrator_generation(identity->username) == identity->generation;
     if(!current) {

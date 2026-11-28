@@ -340,7 +340,7 @@ TEST(CliBrokerTest, PublicUnixSshHandoffUsesKernelUidAndDoesNotForwardClientHead
     const int client = connect_unix_socket(socket_path);
     ASSERT_GE(client, 0);
     const auto& magic = sx::comm::cli::ssh_handoff_magic;
-    const std::string ticket(64, 'a');
+    const std::string ticket(sx::comm::cli::cli_ticket_size, 'a');
     const std::string request = std::string(magic.data(), magic.size()) + ticket;
     ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(request.size()));
@@ -351,12 +351,13 @@ TEST(CliBrokerTest, PublicUnixSshHandoffUsesKernelUidAndDoesNotForwardClientHead
     sx::comm::cli::Transport transport;
     ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
     EXPECT_EQ(transport, sx::comm::cli::Transport::ssh);
-    std::array<char, 68> handoff{};
+    std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
     ASSERT_TRUE(sx::comm::cli::receive_exact(core, handoff.data(), handoff.size(), 1000));
     std::uint32_t uid = 0;
     std::memcpy(&uid, handoff.data(), sizeof(uid));
     EXPECT_EQ(ntohl(uid), ::geteuid());
-    EXPECT_EQ(std::string(handoff.data() + sizeof(uid), 64), ticket);
+    EXPECT_EQ(std::string(
+        handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size), ticket);
     const auto ack = sx::comm::cli::ssh_handoff_ack;
     ASSERT_EQ(::send(core, ack.data(), ack.size(), MSG_NOSIGNAL), static_cast<ssize_t>(ack.size()));
     std::array<char, 8> response{};
