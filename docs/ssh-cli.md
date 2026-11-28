@@ -40,16 +40,39 @@ The effective port is `port + tenant_index`: 2200 for the default instance,
 Smithproxy tenant configuration. `address` accepts a numeric IPv4 or IPv6
 address; use `127.0.0.1` for a local-only trial.
 
-SSH currently supplies encrypted transport with access parity to the existing
-open CLI: printable credentials are accepted without verifying identity.
-This change deliberately adds encryption without introducing a different access
-policy for SSH.
-Authentication and further access hardening are deferred to a subsequent change.
-The default listener is therefore loopback-only (`127.0.0.1`).
-There is no login-policy switch and no embedded username or password. Full
-identity verification will be integrated separately. The known libssh C-string
-limitation for embedded NUL in credentials remains open.
-Existing core CLI policies (`admin.group` and `cli.enable_password`) still apply.
+SSH verifies username and password against the Core-owned administrative
+SOCK_SEQPACKET socket. The built-in broker resolves the endpoint from
+`admin.cfg` (including tenant defaults and the startup environment override).
+Wrong credentials, malformed replies, unavailable service and timeouts deny
+login. The Core managed-administrator/PAM policy and throttling remain authoritative;
+the SSH listener also retains its per-IP failure budget. No credentials are embedded.
+
+An accepted CLI-purpose login returns a random, single-use capability, bound
+to the caller's Unix UID and administrator generation, valid for 30 seconds.
+Core stores at most 256 pending capabilities. SSH connects to the public CLI
+Unix listener and presents the capability, never the password. The broker
+forwards the kernel UID; Core consumes the capability, checks the current
+administrator generation and acknowledges before SSH forwards terminal data.
+Changing/disabling an administrator invalidates pending capabilities and live
+SSH CLI sessions at the next command or idle check. The second CLI PAM login
+is skipped, but the existing `cli.enable_password` policy is unchanged.
+
+The public Unix listener recognizes a reserved binary SSH bootstrap prefix
+sent immediately after connect. Legacy Unix clients remain supported; clients
+waiting for the prompt incur a maximum 200 ms bootstrap detection delay.
+Incomplete SSH prefixes have a one-second deadline. Late or invalid bootstrap
+cannot grant a session: SSH requires an explicit Core acknowledgement.
+TCP plaintext clients cannot select authenticated SSH mode.
+
+SSH authentication is polled without blocking the shared SSH event loop.
+Authentication requests expire after three seconds. The auth endpoint's kernel
+UID must match the expected Core UID. External brokers currently require the
+same UID as Core (the built-in broker knows the configured Core run-as UID).
+The existing printable-ASCII credential policy remains. libssh exposes
+passwords as C strings; embedded NUL truncation remains a known limitation,
+covered by an expected-failure regression test. Enrollment and user public-key
+authentication are not part of this patch. SSH remains disabled by default,
+with a loopback-only default address.
 
 Restart Smithproxy with the updated configuration, then connect interactively:
 
@@ -70,12 +93,15 @@ When using an external CLI broker (`--comm-cli`), configure SSH on that broker:
 ```sh
 smithproxy-cli-broker --comm-cli /path/to/core.sock \
     --config /etc/smithproxy/smithproxy.cftar \
+    --cli-socket /path/to/public-cli.sock \
+    --ssh-cli-socket /path/to/public-cli.sock \
+    --ssh-auth-socket /run/smithproxy/admin-auth.sock \
     --ssh-port 2200 --tenant-index 0
 ```
 
 The default SSH address is `127.0.0.1`; `--ssh-address ::1` selects IPv6
 loopback. IPv4 and IPv6 use the same address option and family-aware socket
-creation. Explicit wildcard addresses expose the unauthenticated CLI to the network. The broker's plaintext address/port options remain independent.
+creation. Explicit wildcard addresses expose the SSH listener to the network. The broker's plaintext address/port options remain independent.
 
 Both `settings.cli.bind_interface` and `settings.cli.ssh.bind_interface` accept
 an optional Linux device name. They use `SO_BINDTODEVICE` before binding the

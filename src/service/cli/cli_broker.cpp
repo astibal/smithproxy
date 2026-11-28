@@ -1,3 +1,4 @@
+#include <service/cli/ssh_handoff.hpp>
 #include <service/cli/cli_broker.hpp>
 
 #include <algorithm>
@@ -115,6 +116,63 @@ int connect_unix(const std::string &path) {
         return -1;
     }
     return fd;
+}
+
+// Recognize an authenticated-session handoff on the public Unix CLI listener.
+// Before relaying terminal data, the SSH frontend sends magic + an opaque ticket
+// obtained from Core's auth socket. Replace that public prefix with the internal
+// SSH transport header + kernel-supplied peer UID + ticket. Core, not this broker,
+// consumes the ticket and attaches the authenticated administrator to the session.
+// No username/password is accepted here, and the ticket is not itself SSH framing.
+//
+// Called only for Unix clients after the listener's trusted-peer UID check. Plain
+// clients keep their original preamble and input; prompt-waiting clients incur a
+// bounded probe delay. A NUL prefix selects the handoff and must be complete/valid.
+// Core's acknowledgement then passes through the relay; the SSH frontend waits
+// for it before forwarding terminal input. Bootstrap bytes never reach CLI parsing.
+bool public_ssh_preamble(int client, std::string& preamble) {
+    pollfd descriptor{client, POLLIN, 0};
+    int ready;
+    do {
+        ready = ::poll(&descriptor, 1, 200);
+    } while(ready < 0 && errno == EINTR);
+    if(ready < 0) {
+        return false;
+    }
+    // Legacy Unix clients wait for the prompt. SSH sends its prefix immediately.
+    if(ready == 0) {
+        return true;
+    }
+    char first = 0;
+    if(::recv(client, &first, 1, MSG_PEEK | MSG_DONTWAIT) != 1) {
+        return false;
+    }
+    if(first != '\0') {
+        return true;
+    }
+
+    std::array<char, 72> request{};
+    if(!sx::comm::cli::receive_exact(client, request.data(), request.size(), 1000)) {
+        return false;
+    }
+    const auto& magic = sx::comm::cli::ssh_handoff_magic;
+    const std::string_view ticket(request.data() + magic.size(), 64);
+    const bool valid = std::equal(magic.begin(), magic.end(), request.begin()) &&
+        sx::comm::cli::valid_cli_ticket(ticket);
+    if(!valid) {
+        return false;
+    }
+    ucred peer{};
+    socklen_t peer_size = sizeof(peer);
+    if(::getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+       peer_size != sizeof(peer)) {
+        return false;
+    }
+    const std::uint32_t uid = htonl(peer.uid);
+    preamble = sx::comm::cli::handshake(sx::comm::cli::Transport::ssh);
+    preamble.append(reinterpret_cast<const char*>(&uid), sizeof(uid));
+    preamble.append(ticket);
+    return true;
 }
 
 int write_all(int fd, const char *data, std::size_t size) {
@@ -308,6 +366,9 @@ Stats snapshot(const SharedStats *stats) noexcept {
     result.exceptions.session_storage_failed =
         local_exceptions.session_storage_failed.load() +
         (stats ? stats->exceptions.session_storage_failed.load() : 0);
+    result.exceptions.session_relay_failed =
+        local_exceptions.session_relay_failed.load() +
+        (stats ? stats->exceptions.session_relay_failed.load() : 0);
     result.exceptions.session_worker_failed =
         local_exceptions.session_worker_failed.load() +
         (stats ? stats->exceptions.session_worker_failed.load() : 0);
@@ -645,14 +706,21 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
             session.done = done;
             session.worker =
                 std::thread([client, path = config_.comm_path, preamble = config_.preamble,
-                             stats = stats_, done, &active_sessions] {
-                    const int core = connect_unix(path);
+                             stats = stats_, done, &active_sessions, local = unix_ready] () mutable {
+                    int core = -1;
                     int relay_result = 0;
-                    if(core >= 0 && (preamble.empty() ||
-                                     write_all(core, preamble.data(), preamble.size()) == 0)) {
-                        relay_result = DuplexRelay{}.run(client, core, broker_stop, stats);
-                    } else if(stats) {
-                        stats->core_connect_errors.fetch_add(1);
+                    try {
+                        const bool ingress_ready = !local || public_ssh_preamble(client, preamble);
+                        core = ingress_ready ? connect_unix(path) : -1;
+                        if(core >= 0 && (preamble.empty() ||
+                                         write_all(core, preamble.data(), preamble.size()) == 0)) {
+                            relay_result = DuplexRelay{}.run(client, core, broker_stop, stats);
+                        } else if(stats) {
+                            stats->core_connect_errors.fetch_add(1);
+                        }
+                    } catch(...) {
+                        relay_result = -1;
+                        ++exception_counters(stats).session_relay_failed;
                     }
                     if(core >= 0) {
                         ::close(core);
@@ -784,7 +852,7 @@ int run_brokers(BrokerConfig config, const SshConfig *ssh, int stop_fd,
     std::thread worker;
     try {
         worker = std::thread([&] {
-            ssh_result = run_ssh_worker(*ssh, config.comm_path, stop, stats);
+            ssh_result = run_ssh_worker(*ssh, ssh->cli_socket_path, stop, stats);
             stop.store(true, std::memory_order_relaxed);
         });
     } catch(...) {

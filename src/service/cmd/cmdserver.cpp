@@ -7,6 +7,12 @@
 #include "libcli2_socket.hpp"
 #include "smith_cli2_commands.hpp"
 
+#include <service/admin/cli_tickets.hpp>
+#include <service/cli/ssh_handoff.hpp>
+#include <service/httpd/httpd.hpp>
+#include <arpa/inet.h>
+#include <cstring>
+
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
 #include <service/core/smithproxy.hpp>
@@ -127,6 +133,30 @@ int regular(libcli2::Context& context) {
     return 0;
 }
 
+// Complete the handoff after the internal SSH transport header was decoded.
+// The trusted broker supplies the public Unix peer UID; the ticket resolves to
+// Core-owned administrator metadata. Consume it once, reject revoked identities,
+// and retain the identity on the CLI session before acknowledging the frontend.
+bool accept_ssh_handoff(int client, CliSessionMetadata& metadata) {
+    std::array<char, 68> handoff{};
+    if(!sx::comm::cli::receive_exact(client, handoff.data(), handoff.size(), 1000)) {
+        return false;
+    }
+    std::uint32_t uid = 0;
+    std::memcpy(&uid, handoff.data(), sizeof(uid));
+    const auto identity = sx::admin::CliTickets::instance().consume(
+        std::string(handoff.data() + sizeof(uid), 64), ntohl(uid));
+    const bool current = identity &&
+        sx::webserver::HttpSessions::administrator_generation(identity->username) == identity->generation;
+    if(!current) {
+        return false;
+    }
+    metadata.authenticated_user = identity->username;
+    metadata.generation = identity->generation;
+    const auto ack = sx::comm::cli::ssh_handoff_ack;
+    return ::send(client, ack.data(), ack.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(ack.size());
+}
+
 void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     libcli2::FdTransport transport(libcli2::FdPair(client_socket, client_socket));
     if(!sx::cli::make_nonblocking(transport)) {
@@ -142,9 +172,9 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
         enable_password = CfgFactory::get()->cli_enable_password;
     }
     UpdateBoardSubscriber subscriber(cli_id(), CfgFactory::board());
-    Log::get()->events().insert(NOT, "admin CLI access via %s",
-                                metadata.broker.empty() ? "unknown transport"
-                                                        : metadata.broker.c_str());
+    Log::get()->events().insert(NOT, "admin CLI access via %s user=%s",
+                                metadata.broker.empty() ? "unknown transport" : metadata.broker.c_str(),
+                                metadata.authenticated_user.empty() ? "local" : metadata.authenticated_user.c_str());
     auto profile = std::make_shared<logger_profile>();
     profile->level_ = CfgFactory::get()->cli_init_level;
     if(!Log::get()->add_remote_target(string_format("cli-%d", client_socket), client_socket, profile)) {
@@ -160,12 +190,17 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.enable_password = std::move(enable_password);
     options.config_access = make_smithproxy_config_access(cli_id());
     options.prompt = prompt;
-    options.regular = regular;
+    options.session_valid = [user = metadata.authenticated_user, generation = metadata.generation] {
+        return user.empty() || sx::webserver::HttpSessions::administrator_generation(user) == generation;
+    };
+    options.regular = [valid = options.session_valid](libcli2::Context& context) {
+        return valid() ? regular(context) : 1;
+    };
     options.register_commands = [](libcli2::Cli& cli) {
         register_smithproxy_cli2_commands(cli, cli_id());
     };
 #ifdef USE_PAM
-    if (!admin_group.empty()) {
+    if (metadata.authenticated_user.empty() && !admin_group.empty()) {
         options.authenticate = [admin_group](std::string_view username, std::string_view password) {
             const std::string user(username), pass(password);
             if (!sx::auth::pam_auth_user_pass(user.c_str(), pass.c_str())) return -2;
@@ -216,7 +251,14 @@ void cli_loop(int server) {
                         if(sx::comm::cli::receive_handshake(client, 5000, &transport)) {
                             const char* broker = transport == sx::comm::cli::Transport::ssh
                                 ? "SSH broker" : "comm broker";
-                            CliSession(client, CliSessionMetadata{{}, {}, broker, transport}).run();
+                            CliSessionMetadata metadata{{}, {}, broker, transport};
+                            if(transport == sx::comm::cli::Transport::ssh &&
+                               !accept_ssh_handoff(client, metadata)) {
+                                ::close(client);
+                                finished->store(true, std::memory_order_release);
+                                return;
+                            }
+                            CliSession(client, std::move(metadata)).run();
                         }
                         else
                             ::close(client);

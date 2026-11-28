@@ -27,6 +27,8 @@ LoginResult authenticate(
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
+    const auto generation = sx::webserver::HttpSessions::administrator_generation(username);
+
     // Charge the attempt before any expensive password verifier or PAM work.
     auto& throttle = sx::webserver::LoginThrottle::instance();
     const auto throttle_decision = throttle.permit(source, username);
@@ -59,6 +61,8 @@ LoginResult authenticate(
             std::string(username),
             "password",
             true,
+            0,
+            generation,
         };
     }
 
@@ -94,6 +98,8 @@ LoginResult authenticate(
         std::string(username),
         "pam",
         false,
+        0,
+        generation,
     };
 }
 

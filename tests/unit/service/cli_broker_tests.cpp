@@ -1,3 +1,4 @@
+#include <service/cli/ssh_handoff.hpp>
 #include <service/cli/cli_broker.hpp>
 
 #include <array>
@@ -325,6 +326,45 @@ TEST(CliBrokerTest, PublicUnixSocketRelaysWhileTcpConsoleIsDisabled) {
     ::close(client);
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_FALSE(std::filesystem::exists(socket_path));
+    EXPECT_EQ(::rmdir(directory), 0);
+}
+
+TEST(CliBrokerTest, PublicUnixSshHandoffUsesKernelUidAndDoesNotForwardClientHeader) {
+    char directory_template[] = "./smithproxy-cli-handoff-test-XXXXXX";
+    char* directory = ::mkdtemp(directory_template);
+    ASSERT_NE(directory, nullptr);
+    const std::string socket_path = std::string(directory) + "/cli.sock";
+    const auto port = unused_loopback_port();
+    ASSERT_EQ(sx::comm::cli::start_internal_broker(
+        port, socket_path, ::geteuid(), ::getegid(), false), 0);
+    const int client = connect_unix_socket(socket_path);
+    ASSERT_GE(client, 0);
+    const auto& magic = sx::comm::cli::ssh_handoff_magic;
+    const std::string ticket(64, 'a');
+    const std::string request = std::string(magic.data(), magic.size()) + ticket;
+    ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+    const int listener = sx::comm::cli::ingress_fd();
+    const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    ::close(listener);
+    ASSERT_GE(core, 0);
+    sx::comm::cli::Transport transport;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
+    EXPECT_EQ(transport, sx::comm::cli::Transport::ssh);
+    std::array<char, 68> handoff{};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(core, handoff.data(), handoff.size(), 1000));
+    std::uint32_t uid = 0;
+    std::memcpy(&uid, handoff.data(), sizeof(uid));
+    EXPECT_EQ(ntohl(uid), ::geteuid());
+    EXPECT_EQ(std::string(handoff.data() + sizeof(uid), 64), ticket);
+    const auto ack = sx::comm::cli::ssh_handoff_ack;
+    ASSERT_EQ(::send(core, ack.data(), ack.size(), MSG_NOSIGNAL), static_cast<ssize_t>(ack.size()));
+    std::array<char, 8> response{};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(client, response.data(), ack.size(), 1000));
+    EXPECT_EQ(std::string_view(response.data(), ack.size()), ack);
+    ::close(core);
+    ::close(client);
+    EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_EQ(::rmdir(directory), 0);
 }
 

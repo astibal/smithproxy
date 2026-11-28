@@ -28,14 +28,17 @@ enum Option {
     ssh_interface,
     tenant,
     config_archive,
+    ssh_auth_socket,
+    ssh_cli_socket,
+    cli_socket,
 };
 
 void usage(const char *program) {
     std::cerr << "Usage: " << program
               << " --comm-cli <path> [--listen-address <IPv4>] [--listen-port <port>]\n"
-              << "  [--bind-interface <name>] [--config <CFtar>]\n"
+              << "  [--bind-interface <name>] [--config <CFtar>] [--cli-socket <path>]\n"
               << "  [--ssh-address <IP>] [--ssh-port <base>] [--ssh-bind-interface <name>]\n"
-              << "  [--tenant-index <offset>]\n";
+              << "  [--tenant-index <offset>] [--ssh-auth-socket <path>] [--ssh-cli-socket <path>]\n";
 }
 
 bool parse_port(const char *argument, bool allow_zero, unsigned &result) {
@@ -107,6 +110,9 @@ int main(int argc, char **argv) {
         {"ssh-port", required_argument, nullptr, ssh_port},
         {"ssh-bind-interface", required_argument, nullptr, ssh_interface},
         {"tenant-index", required_argument, nullptr, tenant},
+        {"cli-socket", required_argument, nullptr, cli_socket},
+        {"ssh-auth-socket", required_argument, nullptr, ssh_auth_socket},
+        {"ssh-cli-socket", required_argument, nullptr, ssh_cli_socket},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -133,6 +139,23 @@ int main(int argc, char **argv) {
 
             case interface:
                 options.plain.bind_interface = optarg;
+                break;
+
+            case cli_socket:
+                options.plain.unix_socket_path = optarg;
+                options.plain.unix_socket_owner = ::geteuid();
+                options.plain.unix_socket_group = ::getegid();
+                options.plain.allowed_unix_uids = {0, ::geteuid()};
+                break;
+
+            case ssh_auth_socket:
+                options.ssh.auth_socket_path = optarg;
+                options.ssh_requested = true;
+                break;
+
+            case ssh_cli_socket:
+                options.ssh.cli_socket_path = optarg;
+                options.ssh_requested = true;
                 break;
 
             case config_archive:
@@ -170,6 +193,10 @@ int main(int argc, char **argv) {
     }
 
     if(options.ssh_requested) {
+        if(options.ssh.auth_socket_path.empty() || options.ssh.cli_socket_path.empty()) {
+            std::cerr << "SSH requires --ssh-auth-socket and --ssh-cli-socket\n";
+            return EXIT_FAILURE;
+        }
         const bool port_valid = options.ssh.tenant_index <= 65535 - options.ssh.port_base;
         if(!port_valid) {
             std::cerr << "Invalid SSH base port plus tenant offset\n";

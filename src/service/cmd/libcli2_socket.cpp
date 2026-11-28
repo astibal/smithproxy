@@ -276,6 +276,9 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
 
     std::string line;
     while (editor.read_line(options.prompt ? options.prompt(context) : "smithproxy> ", line)) {
+        if(options.session_valid && !options.session_valid()) {
+            break;
+        }
         bool enable_request = line == "enable";
         if (!enable_request && line.find(' ') == std::string::npos) {
             const auto candidates = cli.complete(line, context);

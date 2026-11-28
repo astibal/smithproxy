@@ -1,4 +1,5 @@
 #include "auth_socket.hpp"
+#include "cli_tickets.hpp"
 
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
@@ -306,8 +307,18 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                     !password.value.empty() && password.value.size() <= 1024U;
                 if(valid_lengths) {
                     valid_request = true;
-                    response = response_for(authenticate_(
-                        peer_source(peer), username, password.value));
+                    const auto result = authenticate_(peer_source(peer), username, password.value);
+                    response = response_for(result);
+                    const bool cli_requested = request.value("purpose", std::string{}) == "cli";
+                    if(cli_requested && result.status == LoginStatus::accepted) {
+                        const auto ticket = CliTickets::instance().issue(peer.uid,
+                            {result.identity, result.generation});
+                        if(ticket) {
+                            response["cli_ticket"] = *ticket;
+                        } else {
+                            response = {{"version", protocol_version}, {"status", "unavailable"}};
+                        }
+                    }
                 }
             }
         }

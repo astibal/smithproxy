@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Live loopback tests: pass the freshly built smithproxy-cli-broker as argv[1]."""
+import json
+import secrets
 import contextlib
 import io
 import tarfile
@@ -59,13 +61,31 @@ class Lab:
         self.workers = []
         self.acceptor = threading.Thread(target=self.accept)
         self.acceptor.start()
+        self.auth_requests = []
+        self.auth_response = None
+        self.auth_delay = 0
+        self.tickets = set()
+        self.front_connections = 0
+        self.auth = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.auth.bind(str(self.path / 'auth'))
+        self.auth.listen()
+        self.auth.settimeout(.1)
+        self.front = socket.socket(socket.AF_UNIX)
+        self.front.bind(str(self.path / 'front'))
+        self.front.listen()
+        self.front.settimeout(.1)
+        self.auth_thread = threading.Thread(target=self.accept_auth)
+        self.front_thread = threading.Thread(target=self.accept_front)
+        self.auth_thread.start()
+        self.front_thread.start()
         self.address = address
         self.plain = free_port()
         self.ssh = 2200 + tenant if default_port else free_port(address)
         self.log = open(self.path / 'log', 'w+')
         args = [BROKER, '--comm-cli', str(self.path / 'core'), '--listen-port', str(self.plain),
                 '--tenant-index', str(tenant),
-                '--config', str(archive)]
+                '--config', str(archive), '--ssh-auth-socket', str(self.path / 'auth'),
+                '--ssh-cli-socket', str(self.path / 'front')]
         if address != '127.0.0.1':
             args += ['--ssh-address', address]
         if ssh_interface is not None:
@@ -75,6 +95,48 @@ class Lab:
         if not default_port:
             args += ['--ssh-port', str(self.ssh-tenant)]
         self.process = subprocess.Popen(args, stdout=self.log, stderr=self.log)
+
+    def accept_auth(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.auth.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with client:
+                client.settimeout(1)
+                try:
+                    request = json.loads(client.recv(4096))
+                    self.auth_requests.append(request)
+                    if self.stopping.wait(self.auth_delay):
+                        return
+                    response = {'version': 1, 'status': 'rejected'}
+                    if request.get('username') == 'test' and request.get('password') == 'test':
+                        ticket = secrets.token_hex(32)
+                        self.tickets.add(ticket)
+                        response = {'version': 1, 'status': 'accepted', 'identity': 'test',
+                                    'authentication_method': 'password', 'cli_ticket': ticket}
+                    if self.auth_response is not None:
+                        response = self.auth_response
+                    wire = response if isinstance(response, bytes) else json.dumps(response).encode()
+                    client.sendall(wire)
+                except (OSError, ValueError):
+                    pass
+
+    def accept_front(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.front.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.front_connections += 1
+            self.clients.append(client)
+            thread = threading.Thread(target=self.echo, args=(client, True))
+            self.workers.append(thread)
+            thread.start()
 
     def ready(self):
         for _ in range(150):
@@ -104,7 +166,7 @@ class Lab:
             self.workers.append(thread)
             thread.start()
 
-    def echo(self, client):
+    def echo(self, client, ssh=False):
         try:
             client.settimeout(3)
             header = b''
@@ -113,6 +175,20 @@ class Lab:
                 if not chunk:
                     return
                 header += chunk
+            if ssh:
+                if header != b'\0SXSSH1\n':
+                    return
+                ticket = b''
+                while len(ticket) < 64:
+                    part = client.recv(64 - len(ticket))
+                    if not part:
+                        return
+                    ticket += part
+                if ticket.decode() not in self.tickets:
+                    return
+                self.tickets.remove(ticket.decode())
+                client.sendall(b'SXAUTH1\n')
+                header = b'SCCL\2\1\0\0'
             self.headers.append(header)
             client.sendall(b'hello\r\n')
             data = b''
@@ -180,6 +256,10 @@ class Lab:
         finally:
             self.stopping.set()
             self.acceptor.join()
+            self.auth_thread.join()
+            self.front_thread.join()
+            self.auth.close()
+            self.front.close()
             self.core.close()
             for client in self.clients:
                 with contextlib.suppress(OSError):
@@ -195,6 +275,64 @@ class SshBrokerTests(unittest.TestCase):
         lab = Lab(**kwargs)
         self.addCleanup(lab.close)
         return lab
+
+    def test_wrong_password_never_reaches_cli(self):
+        lab = self.lab()
+        lab.ready()
+        with self.assertRaises(paramiko.AuthenticationException):
+            lab.connect(password='wrong')
+        self.assertEqual(lab.front_connections, 0)
+        self.assertEqual(lab.auth_requests[-1]['password'], 'wrong')
+
+    def test_missing_auth_socket_fails_closed(self):
+        lab = self.lab()
+        lab.ready()
+        (lab.path / 'auth').unlink()
+        with self.assertRaises(paramiko.AuthenticationException):
+            lab.connect()
+        self.assertEqual(lab.front_connections, 0)
+
+    def test_invalid_auth_responses_fail_closed(self):
+        lab = self.lab()
+        lab.ready()
+        for reply in [b'not json', {'version': 1, 'status': 'accepted'},
+                      {'version': 1, 'status': 'throttled', 'retry_after_seconds': 60},
+                      {'version': 2, 'status': 'accepted', 'cli_ticket': 'a' * 64}]:
+            lab.auth_response = reply
+            with self.assertRaises(paramiko.AuthenticationException):
+                lab.connect()
+        self.assertEqual(lab.front_connections, 0)
+
+    def test_auth_timeout_does_not_block_existing_shell(self):
+        lab = self.lab()
+        lab.ready()
+        with lab.connect() as transport:
+            channel = lab.shell(transport)
+            lab.auth_delay = 5
+            done = threading.Event()
+            failures = []
+            def login():
+                try:
+                    lab.connect()
+                    failures.append('unexpected success')
+                except paramiko.AuthenticationException:
+                    pass
+                except Exception as error:
+                    failures.append(repr(error))
+                finally:
+                    done.set()
+            thread = threading.Thread(target=login)
+            thread.start()
+            try:
+                time.sleep(.2)
+                before = time.monotonic()
+                channel.sendall(b'alive\r')
+                self.assertEqual(channel.recv(6), b'alive\r')
+                self.assertLess(time.monotonic() - before, 1)
+                self.assertTrue(done.wait(4))
+                self.assertEqual(failures, [])
+            finally:
+                thread.join(5)
 
     def test_coexistence_tenant_port_and_independent_channels(self):
         lab = self.lab(tenant=3)
@@ -287,13 +425,13 @@ class SshBrokerTests(unittest.TestCase):
             self.assertEqual(ch.recv(64), b'')
             self.assertTrue(lab.blocked())
 
-    def test_printable_login_needs_no_policy_switch(self):
+    def test_valid_core_login_needs_no_development_switch(self):
         lab = self.lab(); lab.ready()
         listeners = [line.split()[1] for line in Path('/proc/net/tcp').read_text().splitlines()[1:]
                      if line.split()[3] == '0A'
                      and int(line.split()[1].split(':')[1], 16) == lab.ssh]
         self.assertEqual(listeners, [f'0100007F:{lab.ssh:04X}'])
-        with lab.connect(user='arbitrary user', password='arbitrary password') as transport:
+        with lab.connect(user='test', password='test') as transport:
             channel = lab.shell(transport)
             channel.sendall(b'help\r')
             self.assertEqual(channel.recv(64), b'help\r')
@@ -384,11 +522,11 @@ class SshBrokerTests(unittest.TestCase):
 
     @unittest.expectedFailure
     def test_embedded_nul_login_rejected(self):
-        # libssh 0.11's password callback loses the SSH string length. Keep this
+        # libssh 0.11's server C-string API loses the SSH string length. Keep this
         # contract test visible until a length-preserving API is available.
         lab = self.lab(); lab.ready()
         with self.assertRaises(paramiko.AuthenticationException):
-            with lab.connect(password='valid\0invalid'):
+            with lab.connect(password='test\0invalid'):
                 pass
 
 

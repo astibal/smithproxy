@@ -1,4 +1,5 @@
 #include <service/admin/auth_socket.hpp>
+#include <service/admin/cli_tickets.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -265,3 +266,49 @@ TEST_F(AdminAuthSocketTest, RejectsUnsafeDirectoryWithoutChangingItsMode) {
 }
 
 } // namespace
+
+TEST(CliTickets, BoundUidSingleUseAndDeadline) {
+    sx::admin::CliTickets tickets;
+    const auto now = sx::admin::CliTickets::Clock::now();
+    const auto token = tickets.issue(1000, {"alice", 7}, now);
+    ASSERT_TRUE(token);
+    EXPECT_FALSE(tickets.consume(*token, 1001, now));
+    const auto identity = tickets.consume(*token, 1000, now);
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+    EXPECT_EQ(identity->generation, 7U);
+    EXPECT_FALSE(tickets.consume(*token, 1000, now));
+    const auto expired = tickets.issue(1000, {"alice", 8}, now);
+    ASSERT_TRUE(expired);
+    EXPECT_FALSE(tickets.consume(*expired, 1000, now + std::chrono::seconds(30)));
+}
+
+TEST(CliTickets, CapacityIsBoundedAndExpiredTicketsAreReclaimed) {
+    sx::admin::CliTickets tickets;
+    const auto now = sx::admin::CliTickets::Clock::now();
+    for(unsigned i = 0; i < 256; ++i) {
+        ASSERT_TRUE(tickets.issue(1000, {"alice", 0}, now));
+    }
+    EXPECT_FALSE(tickets.issue(1000, {"alice", 0}, now));
+    EXPECT_TRUE(tickets.issue(1000, {"alice", 0}, now + std::chrono::seconds(30)));
+}
+
+TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
+    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto password) {
+        if(password != "correct") {
+            return sx::admin::LoginResult{sx::admin::LoginStatus::rejected};
+        }
+        return sx::admin::LoginResult{sx::admin::LoginStatus::accepted, "alice", "password", true, 0, 9};
+    });
+    ASSERT_TRUE(server.start());
+    const auto denied = exchange_payload(R"({"version":1,"operation":"authenticate","purpose":"cli","username":"alice","password":"wrong"})");
+    EXPECT_FALSE(denied.contains("cli_ticket"));
+    const auto accepted = exchange_payload(R"({"version":1,"operation":"authenticate","purpose":"cli","username":"alice","password":"correct"})");
+    ASSERT_EQ(accepted.at("status"), "accepted");
+    const auto ticket = accepted.at("cli_ticket").get<std::string>();
+    const auto identity = sx::admin::CliTickets::instance().consume(ticket, ::geteuid());
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+    EXPECT_EQ(identity->generation, 9U);
+    EXPECT_FALSE(sx::admin::CliTickets::instance().consume(ticket, ::geteuid()));
+}

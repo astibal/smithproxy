@@ -8,6 +8,7 @@ struct CliSessionMetadata {
     std::string source;
     std::string broker;
     sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
+    std::uint64_t generation = 0;
 };
 
 class CliSession {

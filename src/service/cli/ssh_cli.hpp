@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <optional>
+#include <unistd.h>
 
 namespace sx::comm::stream {
 class SharedStats;
@@ -19,6 +20,9 @@ struct SshConfig {
     unsigned port_base = 2200;
     unsigned tenant_index = 0;
     std::string bind_interface;
+    std::string auth_socket_path;
+    uid_t auth_socket_uid = ::geteuid();
+    std::string cli_socket_path;
     // Runtime-only native resource; never serialized into settings.
     std::optional<std::string> host_key_pem;
     std::size_t max_sessions = 64;

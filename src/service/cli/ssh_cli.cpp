@@ -1,5 +1,6 @@
 #include <service/cli/ssh_cli.hpp>
 #include <service/cli/ssh_policy.hpp>
+#include <service/cli/auth_socket_client.hpp>
 #include <service/cli/cli_broker.hpp>
 
 #include <vars.hpp>
@@ -208,6 +209,10 @@ struct Session {
     ssh_server_callbacks_struct server_callbacks{};
     ssh_channel_callbacks_struct channel_callbacks{};
     OwnedFd core{-1, close_descriptor};
+    AuthSocketClient authentication;
+    ssh_message login_message = nullptr;
+    bool handoff_confirmed = false;
+    std::string handoff_reply;
 
     SshAdmission &admission;
     stream::SharedStats *stats;
@@ -244,6 +249,9 @@ struct Session {
             std::string peer, stream::SharedStats *counters)
         : admission(guard), stats(counters), config(options), path(comm), ip(std::move(peer)) {}
     ~Session() {
+        if(login_message) {
+            ssh_message_free(login_message);
+        }
         admission.release(ip);
         if(event_added) {
             ssh_event_remove_session(event, ssh);
@@ -265,34 +273,81 @@ struct Session {
     }
 
     static Session &self(void *data) { return *static_cast<Session *>(data); }
-    static int password(ssh_session, const char *user, const char *password, void *data) try {
-        auto &s = self(data);
-        const auto now = SshClock::now();
-        if(s.authenticated || s.admission.blocked(s.ip, now)) {
-            return SSH_AUTH_DENIED;
-        }
-        const auto valid = [](const char *value, std::size_t limit) {
-            if(!value) {
+    bool poll_authentication() {
+        if(!login_message) {
+            // In nonblocking mode messages are queued by the libssh event loop.
+            login_message = ssh_message_get(ssh);
+            if(!login_message) {
+                return true;
+            }
+            if(ssh_message_type(login_message) == SSH_REQUEST_SERVICE) {
+                const char* name = ssh_message_service_service(login_message);
+                const bool allowed = name && std::strcmp(name, "ssh-userauth") == 0;
+                const int result = allowed ? ssh_message_service_reply_success(login_message)
+                                           : ssh_message_reply_default(login_message);
+                ssh_message_free(login_message);
+                login_message = nullptr;
+                return allowed && result == SSH_OK;
+            }
+            const bool password_request = ssh_message_type(login_message) == SSH_REQUEST_AUTH &&
+                ssh_message_subtype(login_message) == SSH_AUTH_METHOD_PASSWORD;
+            if(!password_request || authenticated) {
+                ssh_message_reply_default(login_message);
+                ssh_message_free(login_message);
+                login_message = nullptr;
+                return true;
+            }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+            const char* user = ssh_message_auth_user(login_message);
+            const char* password = ssh_message_auth_password(login_message);
+#pragma GCC diagnostic pop
+            const auto valid = [](const char* value, std::size_t limit) {
+                const auto length = value ? ::strnlen(value, limit + 1) : 0;
+                return length > 0 && printable_login(std::string_view(value, length), limit);
+            };
+            const bool input_ok = valid(user, 128) && valid(password, 1024);
+            if(!input_ok || admission.blocked(ip, SshClock::now())) {
+                admission.fail(ip, SshClock::now());
+                return finish_authentication(false);
+            }
+            if(!authentication.start(config.auth_socket_path, user, password, config.auth_socket_uid)) {
+                return finish_authentication(false);
+            }
+            // Stop reading this peer while Core verifies the password. This
+            // bounds queued SSH requests without blocking other sessions.
+            if(ssh_event_remove_session(event, ssh) != SSH_OK) {
                 return false;
             }
-            const auto length = ::strnlen(value, limit + 1);
-            return printable_login(std::string_view(value, length), limit);
-        };
-        const bool input_ok = valid(user, 128) && valid(password, 1024);
-        if(!input_ok) {
-            s.admission.fail(s.ip, now);
-            ::syslog(LOG_NOTICE, "SSH CLI tenant=%u peer=%s: login rejected", s.config.tenant_index,
-                     s.ip.c_str());
-            return SSH_AUTH_DENIED;
+            event_added = false;
         }
 
-        s.authenticated = true;
-        return SSH_AUTH_SUCCESS;
-    } catch(...) {
-        auto &session = self(data);
-        session.dead = true;
-        ++stream::exception_counters(session.stats).ssh_authentication_failed;
-        return SSH_AUTH_DENIED;
+        const auto result = authentication.poll();
+        if(result == AuthSocketClient::State::pending) {
+            return true;
+        }
+        if(result == AuthSocketClient::State::rejected) {
+            admission.fail(ip, SshClock::now());
+        }
+        return finish_authentication(result == AuthSocketClient::State::accepted);
+    }
+
+    bool finish_authentication(bool accepted) {
+        if(!event_added) {
+            if(ssh_event_add_session(event, ssh) != SSH_OK) {
+                return false;
+            }
+            event_added = true;
+        }
+        const int result = accepted ? ssh_message_auth_reply_success(login_message, 0)
+                                    : ssh_message_reply_default(login_message);
+        ssh_message_free(login_message);
+        login_message = nullptr;
+        authenticated = accepted && result == SSH_OK;
+        if(authenticated && ssh_set_server_callbacks(ssh, &server_callbacks) != SSH_OK) {
+            return false;
+        }
+        return result == SSH_OK;
     }
 
     static int service(ssh_session, const char *name, void *) {
@@ -362,13 +417,12 @@ struct Session {
             return false;
         }
         server_callbacks.userdata = this;
-        server_callbacks.auth_password_function = password;
+
         server_callbacks.service_request_function = service;
         server_callbacks.channel_open_request_session_function = open_channel;
         ssh_callbacks_init(&server_callbacks);
-        if(ssh_set_server_callbacks(ssh, &server_callbacks) != SSH_OK) {
-            return false;
-        }
+        // Keep authentication messages queued until Core answers. Installing
+        // server callbacks here would make libssh reject unhandled auth messages.
         ssh_set_auth_methods(ssh, SSH_AUTH_METHOD_PASSWORD);
         const int result = ssh_handle_key_exchange(ssh);
         key_exchange_done = result == SSH_OK;
@@ -409,7 +463,9 @@ struct Session {
         if(result < 0 && !connecting) {
             return false;
         }
-        to_core = handshake(Transport::ssh);
+        to_core.assign(ssh_handoff_magic.data(), ssh_handoff_magic.size());
+        to_core += authentication.ticket;
+        authentication.reset();
         return true;
     }
 
@@ -588,6 +644,9 @@ struct Session {
         if(!ssh_is_connected(ssh)) {
             return false;
         }
+        if(!authenticated && !poll_authentication()) {
+            return false;
+        }
         if(!shell_requested) {
             return true;
         }
@@ -599,6 +658,27 @@ struct Session {
         }
         if(connecting) {
             return true;
+        }
+
+        if(!handoff_confirmed) {
+            if(now - started >= login_timeout || !write_core(now)) {
+                return false;
+            }
+            std::array<char, 8> reply{};
+            const auto count = ::recv(core.value, reply.data(),
+                ssh_handoff_ack.size() - handoff_reply.size(), MSG_DONTWAIT);
+            if(count > 0) {
+                handoff_reply.append(reply.data(), static_cast<std::size_t>(count));
+                if(ssh_handoff_ack.substr(0, handoff_reply.size()) != handoff_reply) {
+                    return false;
+                }
+                handoff_confirmed = handoff_reply == ssh_handoff_ack;
+            } else if(count == 0 || !retryable_io()) {
+                return false;
+            }
+            if(!handoff_confirmed) {
+                return true;
+            }
         }
 
         const bool channel_closed = ssh_channel_is_closed(channel);
@@ -695,7 +775,13 @@ int wait_for_activity(int listener, ssh_event event, bool idle) {
 void reap_sessions(Sessions &sessions) {
     const auto now = SshClock::now();
     for(auto it = sessions.begin(); it != sessions.end();) {
-        if(!(*it)->pump(now)) {
+        bool alive = false;
+        try {
+            alive = (*it)->pump(now);
+        } catch(...) {
+            ++stream::exception_counters((*it)->stats).ssh_authentication_failed;
+        }
+        if(!alive) {
             it = sessions.erase(it);
         } else {
             ++it;
@@ -712,7 +798,7 @@ int run_ssh_listener(const SshConfig &config, const std::string &comm_path,
     const bool limits_ok = config.max_sessions > 0 && config.max_sessions <= 1024 &&
                            config.max_sessions_per_ip > 0 &&
                            config.max_sessions_per_ip <= config.max_sessions;
-    if(!port_ok || !limits_ok || !config.host_key_pem || comm_path.empty()) {
+    if(!port_ok || !limits_ok || !config.host_key_pem || comm_path.empty() || config.auth_socket_path.empty()) {
         errno = EINVAL;
         return -1;
     }

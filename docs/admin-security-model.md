@@ -113,3 +113,23 @@ Accepted response:
 
 Other stable status values are `rejected`, `throttled`, `unavailable`, and
 `invalid_request`. A throttled response also carries `retry_after_seconds`.
+
+### SSH CLI handoff
+
+An optional `purpose: "cli"` on the authenticate request asks Core to issue
+an opaque CLI capability after successful authentication. Existing consumers
+that omit purpose receive the original response. `cli_ticket` is a 256-bit
+random value, valid for 30 seconds, bound to the kernel caller UID and the
+administrator generation observed before credential verification. The Core
+store is capped at 256 pending entries and consumes a capability only once.
+It is unrelated to enrollment tokens and cannot create an administrator.
+
+SSH presents this capability over the public CLI Unix socket. The public
+broker obtains the UID from `SO_PEERCRED`, while Core alone redeems the
+capability and checks the current generation. SSH waits for a Core
+acknowledgement before forwarding CLI traffic. Identity metadata alone never
+bypasses login, and passwords never enter the CLI byte stream. The terminal
+uses SSH mode without a second PAM prompt; enable-password behavior remains
+unchanged. Generation validation also runs before CLI commands and during
+idle checks. The SSH transport still has the documented libssh embedded-NUL
+C-string limitation; this patch does not claim to resolve it.

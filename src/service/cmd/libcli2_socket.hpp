@@ -17,6 +17,7 @@ struct Libcli2SocketOptions {
     std::function<std::string(const libcli2::Context&)> prompt;
     std::function<int(std::string_view, std::string_view)> authenticate;
     std::function<int(libcli2::Context&)> regular;
+    std::function<bool()> session_valid;
     bool privilege_after_auth = false;
     bool telnet = true;
 };

@@ -41,6 +41,7 @@ struct BrokerConfig {
 struct ExceptionCounters {
     std::atomic<std::uint64_t> session_storage_failed{0};
     std::atomic<std::uint64_t> session_worker_failed{0};
+    std::atomic<std::uint64_t> session_relay_failed{0};
     std::atomic<std::uint64_t> ssh_worker_start_failed{0};
     std::atomic<std::uint64_t> ssh_listener_failed{0};
     std::atomic<std::uint64_t> plain_listener_failed{0};
@@ -52,6 +53,7 @@ struct ExceptionCounters {
 struct ExceptionStats {
     std::uint64_t session_storage_failed = 0;
     std::uint64_t session_worker_failed = 0;
+    std::uint64_t session_relay_failed = 0;
     std::uint64_t ssh_worker_start_failed = 0;
     std::uint64_t ssh_listener_failed = 0;
     std::uint64_t plain_listener_failed = 0;
