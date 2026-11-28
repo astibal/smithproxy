@@ -296,7 +296,14 @@ TEST(CliTickets, CapacityIsBoundedAndExpiredTicketsAreReclaimed) {
 TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
     sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto password) {
         if(password != "correct") {
-            return sx::admin::LoginResult{sx::admin::LoginStatus::rejected};
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::rejected,
+                {},
+                {},
+                false,
+                0,
+                0,
+            };
         }
         return sx::admin::LoginResult{sx::admin::LoginStatus::accepted, "alice", "password", true, 0, 9};
     });
