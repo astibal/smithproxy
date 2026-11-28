@@ -386,6 +386,19 @@ TEST_F(ResourceWriteTest, RejectsWriteAfterExternalArchiveReplacement) {
     EXPECT_EQ(archive.installs, 0);
 }
 
+TEST_F(ResourceWriteTest, AcceptsUnchangedResourceWhileRestartIsPending) {
+    ASSERT_TRUE(write(board.revision_current(), hash(),
+                      "templates/replacement/en/page.html", std::string("page")).ok());
+    ASSERT_TRUE(archive.restart_needed);
+
+    const auto result = write(board.revision_current(), hash(),
+                              "templates/replacement/en/page.html", std::string("page"));
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.installs, 1);
+    EXPECT_TRUE(archive.restart_needed);
+}
+
 TEST_F(ResourceWriteTest, DoesNotAdoptFailedStorageWrite) {
     archive.install_ok = false;
     const auto result = write(board.revision_current(), hash(),

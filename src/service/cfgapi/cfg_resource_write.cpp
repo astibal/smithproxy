@@ -62,11 +62,6 @@ ResourceWriteResult CfgResourceWriter::transform(
     }
     const bool deferred_activation =
         activation == ResourceActivation::deferred_until_restart;
-    if(deferred_activation && context_.archive.restart_required()) {
-        config_log().war("configuration resource update rejected: restart is pending");
-        return {ResourceWriteStatus::write_failed, revision, {},
-                "startup archive changed and requires restart"};
-    }
     if(!context_.archive.available()) {
         config_log().war("configuration resource update rejected: native storage is unavailable");
         return {ResourceWriteStatus::native_unavailable, revision, {}, {}};
@@ -135,6 +130,11 @@ ResourceWriteResult CfgResourceWriter::transform(
             config_log().inf("configuration resource transform is unchanged: resource=%s",
                              resource.c_str());
             return {ResourceWriteStatus::written, revision, current_hash, {}};
+        }
+        if(deferred_activation && context_.archive.restart_required()) {
+            config_log().war("configuration resource update rejected: restart is pending");
+            return {ResourceWriteStatus::write_failed, revision, current_hash,
+                    "startup archive changed and requires restart"};
         }
 
         const auto operation_name = remove_resource ? "remove" : "upsert";
