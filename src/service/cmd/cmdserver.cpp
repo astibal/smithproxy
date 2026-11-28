@@ -149,7 +149,7 @@ bool accept_ssh_handoff(int client, CliSessionMetadata& metadata) {
             handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size),
         ntohl(uid));
     const bool current = identity &&
-        sx::webserver::HttpSessions::administrator_generation(identity->username) == identity->generation;
+        sx::admin::AdministratorGenerations::current(identity->username) == identity->generation;
     if(!current) {
         return false;
     }
@@ -193,7 +193,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.config_access = make_smithproxy_config_access(cli_id());
     options.prompt = prompt;
     options.session_valid = [user = metadata.authenticated_user, generation = metadata.generation] {
-        return user.empty() || sx::webserver::HttpSessions::administrator_generation(user) == generation;
+        return user.empty() || sx::admin::AdministratorGenerations::current(user) == generation;
     };
     options.regular = [valid = options.session_valid](libcli2::Context& context) {
         return valid() ? regular(context) : 1;

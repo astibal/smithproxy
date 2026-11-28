@@ -123,7 +123,7 @@ namespace sx::webserver {
         const auto& username = login.request->username;
         const auto& password = login.request->password;
         const auto administrator_generation =
-            HttpSessions::administrator_generation(username);
+            sx::admin::AdministratorGenerations::current(username);
         const auto source = authorized::client_address(connection);
         const auto authentication = sx::admin::authenticate(source, username, password);
         if(authentication.status == sx::admin::LoginStatus::throttled) {

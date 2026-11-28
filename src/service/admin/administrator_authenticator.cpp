@@ -1,4 +1,5 @@
 #include "administrator_authenticator.hpp"
+#include "administrator_generations.hpp"
 
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
@@ -27,7 +28,7 @@ LoginResult authenticate(
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
-    const auto generation = sx::webserver::HttpSessions::administrator_generation(username);
+    const auto generation = AdministratorGenerations::current(username);
 
     // Charge the attempt before any expensive password verifier or PAM work.
     auto& throttle = sx::webserver::LoginThrottle::instance();

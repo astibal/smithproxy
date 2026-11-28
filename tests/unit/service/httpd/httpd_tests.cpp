@@ -93,7 +93,7 @@ protected:
         HttpSessions::api_keys.clear();
         HttpSessions::admin_api_keys.clear();
         HttpSessions::archive_keys.clear();
-        HttpSessions::administrator_generations.clear();
+        sx::admin::AdministratorGenerations::reset();
         HttpSessions::extend_on_access = false;
     }
 
@@ -103,7 +103,7 @@ protected:
         HttpSessions::api_keys.clear();
         HttpSessions::admin_api_keys.clear();
         HttpSessions::archive_keys.clear();
-        HttpSessions::administrator_generations.clear();
+        sx::admin::AdministratorGenerations::reset();
         HttpSessions::extend_on_access = true;
     }
 };
@@ -286,9 +286,9 @@ TEST_F(HttpSessionsTest, RevokesOnlySessionsForSelectedManagedAdministrator) {
 
 TEST_F(HttpSessionsTest, RejectsManagedSessionPublishedAfterCredentialChange) {
     const auto authenticated_generation =
-        HttpSessions::administrator_generation("alice");
+        sx::admin::AdministratorGenerations::current("alice");
     EXPECT_EQ(authenticated_generation, 0U);
-    EXPECT_EQ(HttpSessions::administrator_changed("alice"), 1U);
+    EXPECT_EQ(sx::admin::AdministratorGenerations::advance("alice"), 1U);
 
     {
         auto lock = std::scoped_lock(HttpSessions::lock);

@@ -55,6 +55,7 @@
 #include <nlohmann/json.hpp>
 #include <main.hpp>
 #include <common/display.hpp>
+#include <service/admin/administrator_generations.hpp>
 
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
@@ -116,8 +117,6 @@ struct HttpSessions {
     // keys: a complete backup contains private keys and startup shell input.
     static inline std::set<std::string> archive_keys;
     static inline sessions_t access_keys;
-    static inline std::unordered_map<std::string, std::uint64_t>
-        administrator_generations;
     static inline uint32_t session_ttl = 3600;
     static inline bool extend_on_access = true;
     static inline bool loopback_only = true;
@@ -208,12 +207,6 @@ struct HttpSessions {
         return hex_print(rand_pool, 16);
     }
 
-    static std::uint64_t administrator_generation(std::string_view administrator) {
-        auto guard = std::scoped_lock(lock);
-        const auto found = administrator_generations.find(std::string(administrator));
-        return found == administrator_generations.end() ? 0U : found->second;
-    }
-
 private:
     static std::size_t revoke_administrator_sessions_locked(
         std::string_view administrator) {
@@ -240,13 +233,10 @@ public:
     // Advance the principal generation and revoke sessions already visible.
     // A login that authenticated before this change but publishes its session
     // afterwards still carries the prior generation and is rejected below.
-    static std::uint64_t administrator_changed(std::string_view administrator) {
+    static void administrator_changed(std::string_view administrator) {
+        static_cast<void>(sx::admin::AdministratorGenerations::advance(administrator));
         auto guard = std::scoped_lock(lock);
-        auto& generation = administrator_generations[std::string(administrator)];
-        ++generation;
-        if(generation == 0U) ++generation;
         revoke_administrator_sessions_locked(administrator);
-        return generation;
     }
 
     static bool managed_session_is_current(std::string const& auth_token) {
@@ -268,10 +258,8 @@ public:
             return false;
         }
 
-        const auto current = administrator_generations.find(*administrator);
-        const auto current_generation = current == administrator_generations.end()
-            ? 0U
-            : current->second;
+        const auto current_generation =
+            sx::admin::AdministratorGenerations::current(*administrator);
         const bool generation_matches =
             *stored_generation == std::to_string(current_generation);
         if(!generation_matches) access_keys.erase(session);
