@@ -109,6 +109,70 @@ TEST_F(AdminAuthSocketTest, ExchangesVersionedJsonWithoutExposingCredentials) {
     EXPECT_FALSE(std::filesystem::exists(socket_path_));
 }
 
+TEST_F(AdminAuthSocketTest, AddsValidatedSshPeerAddressToLocalSource) {
+    std::string observed_source;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [&](const std::string_view source, std::string_view, std::string_view) {
+            observed_source = source;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted, "alice", "password", true};
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "authenticate"},
+        {"purpose", "cli"},
+        {"username", "alice"},
+        {"password", "password"},
+        {"source", {{"transport", "ssh"}, {"remote_address", "192.0.2.15"}}},
+    });
+
+    EXPECT_EQ(response["status"], "accepted");
+    EXPECT_EQ(
+        observed_source,
+        "ssh:192.0.2.15|unix:uid=" + std::to_string(::geteuid()));
+}
+
+TEST_F(AdminAuthSocketTest, RejectsInvalidSshPeerAddressWithoutAuthentication) {
+    std::size_t authentication_calls = 0;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [&](std::string_view, std::string_view, std::string_view) {
+            ++authentication_calls;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted, "alice", "password", true};
+        });
+    ASSERT_TRUE(server.start());
+
+    const std::vector<nlohmann::json> invalid_sources = {
+        {{"transport", "http"}, {"remote_address", "192.0.2.15"}},
+        {{"transport", "ssh"}},
+        {{"transport", "ssh"}, {"remote_address", 15}},
+        {{"transport", "ssh"}, {"remote_address", "192.0.2.15"}, {"extra", true}},
+        {{"transport", "ssh"}, {"remote_address", "not-an-ip"}},
+        {{"transport", "ssh"}, {"remote_address", " 192.0.2.15"}},
+        {{"transport", "ssh"}, {"remote_address", "192.0.2.15:22"}},
+        {{"transport", "ssh"}, {"remote_address", "2001:db8::g"}},
+    };
+
+    for(const auto& source : invalid_sources) {
+        const auto response = exchange({
+            {"version", 1},
+            {"operation", "authenticate"},
+            {"purpose", "cli"},
+            {"username", "alice"},
+            {"password", "password"},
+            {"source", source},
+        });
+
+        EXPECT_EQ(response["status"], "invalid_request") << source.dump();
+    }
+
+    EXPECT_EQ(authentication_calls, 0U);
+}
+
 TEST_F(AdminAuthSocketTest, RejectsUnknownAndOversizedRequestsWithoutAuthentication) {
     std::size_t authentication_calls = 0;
     sx::admin::AuthSocket server(

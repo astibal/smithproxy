@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <sys/socket.h>
@@ -24,7 +25,12 @@ public:
     AuthSocketClient(const AuthSocketClient&) = delete;
     AuthSocketClient& operator=(const AuthSocketClient&) = delete;
 
-    bool start(const std::string& path, const char* username, const char* password, uid_t expected_uid) {
+    bool start(
+        const std::string& path,
+        const char* username,
+        const char* password,
+        uid_t expected_uid,
+        std::string_view remote_address = {}) {
         reset();
         sockaddr_un address{};
         const bool valid_path = !path.empty() && path.front() == '/' &&
@@ -53,6 +59,12 @@ public:
         }
         nlohmann::json document{{"version", 1}, {"operation", "authenticate"},
             {"purpose", "cli"}, {"username", username}, {"password", password}};
+        if(!remote_address.empty()) {
+            document["source"] = {
+                {"transport", "ssh"},
+                {"remote_address", remote_address},
+            };
+        }
         auto& secret = document["password"].get_ref<std::string&>();
         sx::crypto::Cleanse cleanse{secret};
         request_ = document.dump();

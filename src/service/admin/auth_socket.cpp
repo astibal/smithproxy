@@ -4,6 +4,8 @@
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 
+#include <arpa/inet.h>
+
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -13,6 +15,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -32,6 +35,39 @@ struct Secret {
 
 std::string peer_source(const struct ucred& peer) {
     return "unix:uid=" + std::to_string(peer.uid);
+}
+
+std::optional<std::string> authentication_source(
+    const nlohmann::json& request,
+    const struct ucred& peer) {
+    const auto local = peer_source(peer);
+    if(!request.contains("source")) {
+        return local;
+    }
+
+    const auto& source = request["source"];
+    const bool is_object = source.is_object();
+    const bool has_only_known_fields = is_object && source.size() == 2U;
+    const bool has_transport = is_object && source.contains("transport") &&
+        source["transport"].is_string();
+    const bool is_ssh_source = has_transport && source["transport"] == "ssh";
+    const bool has_remote_address = is_object && source.contains("remote_address") &&
+        source["remote_address"].is_string();
+    const bool valid_shape = has_only_known_fields && is_ssh_source && has_remote_address;
+    if(!valid_shape) {
+        return std::nullopt;
+    }
+
+    const auto remote_address = source["remote_address"].get<std::string>();
+    in_addr ipv4 {};
+    in6_addr ipv6 {};
+    const bool valid_ip = ::inet_pton(AF_INET, remote_address.c_str(), &ipv4) == 1 ||
+        ::inet_pton(AF_INET6, remote_address.c_str(), &ipv6) == 1;
+    if(!valid_ip) {
+        return std::nullopt;
+    }
+
+    return "ssh:" + remote_address + "|" + local;
 }
 
 nlohmann::json response_for(const sx::admin::LoginResult& result) {
@@ -250,8 +286,8 @@ void AuthSocket::serve() noexcept {
 }
 
 void AuthSocket::serve_client(const int descriptor) noexcept {
-    // Peer credentials bind throttling and audit identity to the local UID;
-    // no caller-controlled source string crosses this transport boundary.
+    // Kernel peer credentials remain authoritative. Optional remote transport
+    // metadata is syntax-validated and only augments the audit/throttle source.
     const bool receive_timeout_set = ::setsockopt(
         descriptor, SOL_SOCKET, SO_RCVTIMEO,
         &client_timeout, sizeof(client_timeout)) == 0;
@@ -303,11 +339,12 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
 
                 parsed_password.clear();
 
+                const auto source = authentication_source(request, peer);
                 const bool valid_lengths = !username.empty() && username.size() <= 255U &&
                     !password.value.empty() && password.value.size() <= 1024U;
-                if(valid_lengths) {
+                if(valid_lengths && source) {
                     valid_request = true;
-                    const auto result = authenticate_(peer_source(peer), username, password.value);
+                    const auto result = authenticate_(*source, username, password.value);
                     response = response_for(result);
                     const bool cli_requested = request.value("purpose", std::string{}) == "cli";
                     if(cli_requested && result.status == LoginStatus::accepted) {

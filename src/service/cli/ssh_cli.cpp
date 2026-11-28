@@ -311,7 +311,8 @@ struct Session {
                 admission.fail(ip, SshClock::now());
                 return finish_authentication(false);
             }
-            if(!authentication.start(config.auth_socket_path, user, password, config.auth_socket_uid)) {
+            if(!authentication.start(
+                   config.auth_socket_path, user, password, config.auth_socket_uid, ip)) {
                 return finish_authentication(false);
             }
             // Stop reading this peer while Core verifies the password. This
