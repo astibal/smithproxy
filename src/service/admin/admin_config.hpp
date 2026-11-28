@@ -61,6 +61,9 @@ public:
     // Removes one administrator and reports whether the name existed.
     bool remove(std::string_view name);
 
+    // Replaces the Core-owned local administrator authentication transport.
+    void set_authentication(AuthenticationPolicy authentication);
+
 private:
     AuthenticationPolicy authentication_;
     std::vector<Administrator> administrators_;

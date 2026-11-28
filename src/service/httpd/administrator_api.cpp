@@ -238,6 +238,12 @@ Http_JsonResponseParams administrator_collection(
             {"revision", revision.current_id},
             {"content_hash", archive.content_hash},
             {"restart_required", CfgFactory::get()->startup_archive_pending()},
+            {"authentication", {
+                {"socket_enabled", config.authentication().socket_enabled},
+                {"socket_path", config.authentication().socket_path
+                    ? nlohmann::json(config.authentication().socket_path->string())
+                    : nlohmann::json(nullptr)},
+            }},
             {"administrators", std::move(administrators)},
         };
         return response;
@@ -245,6 +251,48 @@ Http_JsonResponseParams administrator_collection(
     catch(const std::exception& error) {
         return error_response("administrator_config_unavailable", error.what(),
                               MHD_HTTP_CONFLICT);
+    }
+}
+
+Http_JsonResponseParams administrator_authentication(
+    MHD_Connection* connection, const std::string&, const std::string& request) {
+    const auto expected = preconditions(connection);
+    if(!expected) {
+        return error_response(
+            "missing_administrator_precondition",
+            "administrator changes require expected revision and archive SHA-256 headers",
+            MHD_HTTP_BAD_REQUEST);
+    }
+
+    try {
+        auto decoded = parse_administrator_authentication_request(
+            nlohmann::json::parse(request));
+        if(!decoded.request) {
+            return invalid_json_request(std::move(decoded.error));
+        }
+
+        sx::admin::AuthenticationPolicy authentication;
+        authentication.socket_enabled = decoded.request->socket_enabled;
+        if(decoded.request->socket_path) {
+            authentication.socket_path = *decoded.request->socket_path;
+        }
+        const auto result = CfgFactory::set_administrator_authentication(
+            expected->revision, expected->archive_hash, std::move(authentication));
+        auto response = change_response(result, "authentication_changed", {});
+        response.response.erase("administrator");
+        if(result.ok()) {
+            const auto actor = authorized::current_actor();
+            Log::get()->events().insert(
+                NOT, "administrator authentication transport changed by %s via %s "
+                     "from %s changed=%s",
+                actor.principal.c_str(), actor.authentication_method.c_str(),
+                authorized::client_address(connection).c_str(),
+                result.changed ? "true" : "false");
+        }
+        return response;
+    }
+    catch(const nlohmann::json::exception&) {
+        return invalid_json_request("request body must be valid JSON");
     }
 }
 

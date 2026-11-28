@@ -305,6 +305,19 @@ sx::admin::ChangeResult CfgFactory::remove_administrator(
         std::move(expected_revision), std::move(expected_archive_hash), name);
 }
 
+sx::admin::ChangeResult CfgFactory::set_administrator_authentication(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    sx::admin::AuthenticationPolicy authentication) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_authentication(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        std::move(authentication));
+}
+
 bool CfgFactory::ct_requested() const {
     return std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
         [](const auto& entry) {

@@ -69,6 +69,9 @@ public:
     ChangeResult remove(std::string expected_revision,
                         std::string expected_archive_hash,
                         std::string_view name);
+    ChangeResult set_authentication(std::string expected_revision,
+                                    std::string expected_archive_hash,
+                                    AuthenticationPolicy authentication);
 
 private:
     using Change = std::function<ChangeStatus(Admins&)>;
@@ -77,7 +80,9 @@ private:
     // configuration gate. Rejected changes never publish a new archive.
     ChangeResult apply_change(std::string expected_revision,
                               std::string expected_archive_hash,
-                              Change change);
+                              Change change,
+                              sx::cfg::ResourceActivation activation =
+                                  sx::cfg::ResourceActivation::immediate);
     // Converts optional raw resource content to the typed model, applies the
     // requested change and returns serialized replacement content on success.
     static sx::cfg::ResourceTransformResult apply_to_content(
@@ -92,6 +97,8 @@ private:
         Admins& admins, std::string_view name, bool enabled);
     static ChangeStatus erase_administrator(
         Admins& admins, std::string_view name);
+    static ChangeStatus replace_authentication(
+        Admins& admins, AuthenticationPolicy authentication);
     static Admins parse(std::optional<std::string> content);
     static std::size_t enabled_count(const Admins& admins) noexcept;
 

@@ -173,6 +173,10 @@ const AuthenticationPolicy& Admins::authentication() const noexcept {
     return authentication_;
 }
 
+void Admins::set_authentication(AuthenticationPolicy authentication) {
+    authentication_ = std::move(authentication);
+}
+
 const Administrator* Admins::find(std::string_view name) const noexcept {
     const auto found = std::find_if(
         administrators_.begin(), administrators_.end(),

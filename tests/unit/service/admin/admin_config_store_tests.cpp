@@ -129,6 +129,38 @@ TEST_F(AdminConfigStoreTest, IdenticalStateChangeDoesNotPublishOrRequireRestart)
     EXPECT_FALSE(archive.restart_needed);
 }
 
+TEST_F(AdminConfigStoreTest, AuthenticationTransportRequiresRestart) {
+    sx::admin::AuthenticationPolicy authentication;
+    authentication.socket_enabled = false;
+    authentication.socket_path = "/run/smithproxy/alternate-admin-auth.sock";
+
+    const auto result = store().set_authentication(
+        board.revision_current(), hash(), authentication);
+
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.changed);
+    EXPECT_TRUE(archive.restart_needed);
+    EXPECT_EQ(archive.writes, 1);
+    const auto config = store().read();
+    EXPECT_FALSE(config.authentication().socket_enabled);
+    ASSERT_TRUE(config.authentication().socket_path);
+    EXPECT_EQ(config.authentication().socket_path->string(),
+              "/run/smithproxy/alternate-admin-auth.sock");
+}
+
+TEST_F(AdminConfigStoreTest, IdenticalAuthenticationTransportDoesNotPublish) {
+    const sx::admin::AuthenticationPolicy authentication;
+    ASSERT_TRUE(store().set_authentication(
+        board.revision_current(), hash(), authentication).ok());
+
+    const auto result = store().set_authentication(
+        board.revision_current(), hash(), authentication);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_FALSE(result.changed);
+    EXPECT_EQ(archive.writes, 1);
+}
+
 TEST_F(AdminConfigStoreTest, PreservesAtLeastOneEnabledAdministrator) {
     ASSERT_TRUE(store().create(board.revision_current(), hash(), "alice", "alice password").ok());
     ASSERT_TRUE(store().create(board.revision_current(), hash(), "bob", "bob password").ok());

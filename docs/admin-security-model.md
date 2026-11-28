@@ -93,8 +93,8 @@ managed-admin/PAM ordering and throttling as HTTP login, bounds message size
 and receive/send time, never returns or logs passwords, and fails closed.
 
 The default path is `/run/smithproxy/admin-auth.sock`, with mode `0660` inside
-the Core-owned runtime directory. `gui.smithproxy.administrator_auth_socket`
-and `administrator_auth_socket_enabled` configure it; the
+the Core-owned runtime directory. `admin.authentication.socket_path` and
+`socket_enabled` configure it through the typed Admin API; the
 `SMITHPROXY_ADMIN_AUTH_SOCKET` environment variable is a one-time startup
 override and an empty value disables publication.
 Non-primary tenants default to `/run/smithproxy/tenant-N/admin-auth.sock`.

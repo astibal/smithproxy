@@ -157,10 +157,23 @@ ChangeResult ConfigStore::remove(
         });
 }
 
+ChangeResult ConfigStore::set_authentication(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    AuthenticationPolicy authentication) {
+    return apply_change(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        [authentication = std::move(authentication)](Admins& admins) mutable {
+            return replace_authentication(admins, std::move(authentication));
+        },
+        sx::cfg::ResourceActivation::deferred_until_restart);
+}
+
 ChangeResult ConfigStore::apply_change(
     std::string expected_revision,
     std::string expected_archive_hash,
-    Change change) {
+    Change change,
+    const sx::cfg::ResourceActivation activation) {
     const auto previous_archive_hash = expected_archive_hash;
     ChangeStatus change_status = ChangeStatus::persistence_error;
     // CfgResourceWriter owns revision checks, the cross-writer gate and atomic
@@ -176,7 +189,7 @@ ChangeResult ConfigStore::apply_change(
                 content, change, change_status);
         },
         false,
-        sx::cfg::ResourceActivation::immediate);
+        activation);
 
     if(!persistence.ok() && change_status == ChangeStatus::written) {
         change_status = ChangeStatus::persistence_error;
@@ -282,6 +295,18 @@ ChangeStatus ConfigStore::erase_administrator(
     }
 
     admins.remove(name);
+    return ChangeStatus::written;
+}
+
+ChangeStatus ConfigStore::replace_authentication(
+    Admins& admins, AuthenticationPolicy authentication) {
+    const auto& current = admins.authentication();
+    const bool unchanged =
+        current.socket_enabled == authentication.socket_enabled &&
+        current.socket_path == authentication.socket_path;
+    if(!unchanged) {
+        admins.set_authentication(std::move(authentication));
+    }
     return ChangeStatus::written;
 }
 

@@ -278,6 +278,10 @@ public:
         std::string expected_revision,
         std::string expected_archive_hash,
         std::string_view name);
+    static sx::admin::ChangeResult set_administrator_authentication(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        sx::admin::AuthenticationPolicy authentication);
     static sx::cfg::tx::Transaction::CreateResult make_transaction(std::string owner) {
         auto factory = get();
         return sx::cfg::tx::Transaction::create(
