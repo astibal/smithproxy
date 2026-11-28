@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import socket
 import ssl
 import subprocess
@@ -19,6 +20,10 @@ import time
 TLS_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "tls"
 sys.path.insert(0, str(TLS_HELPERS))
 from starttls_socks_integration import Address, free_port, make_config, socks_connect
+
+CLI_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "cli"
+sys.path.insert(0, str(CLI_HELPERS))
+from libcli2_process_e2e import Cli, wait_for_port
 
 
 class HoldingTlsOrigin:
@@ -59,7 +64,8 @@ class HoldingTlsOrigin:
     def close(self):
         self.release.set()
         self.listener.close()
-        self.thread.join(timeout=5)
+        if self.thread.ident is not None:
+            self.thread.join(timeout=5)
 
 
 def api_request(port, method, path, body=None, headers=None):
@@ -74,6 +80,20 @@ def api_request(port, method, path, body=None, headers=None):
         return response.status, response.getheaders(), response.read()
     finally:
         connection.close()
+
+
+def admin_auth_request(path, username, password):
+    request = json.dumps({
+        "version": 1,
+        "operation": "authenticate",
+        "username": username,
+        "password": password,
+    }).encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(5)
+        connection.connect(path)
+        connection.sendall(request)
+        return json.loads(connection.recv(4096))
 
 
 def wait_for_api(process, port, timeout=15):
@@ -106,6 +126,12 @@ def run(args):
                     socks_port, cli_port)
 
         api_key = "smithproxy-integration-api-key"
+        administrator_api_key = "smithproxy-integration-administrator-key"
+        archive_api_key = "smithproxy-integration-archive-key-00000000000000000000000000000000"
+        administrator_key_file = runtime / "administrator-api.key"
+        administrator_key_file.write_text(administrator_api_key)
+        administrator_key_file.chmod(0o600)
+        administrator_auth_socket = runtime / "administrator-auth.sock"
         api_settings = f'''accept_api = TRUE;
     http_api = {{
         keys = [ "{api_key}" ];
@@ -142,7 +168,10 @@ def run(args):
             [str(executable), "--config-file", str(config), "--diagnose"],
             cwd=source,
             env={**os.environ,
-                 "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},
+                 "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),
+                 "SMITHPROXY_ADMIN_API_KEY_FILE": str(administrator_key_file),
+                 "SMITHPROXY_ADMIN_AUTH_SOCKET": str(administrator_auth_socket),
+                 "SMITHPROXY_ARCHIVE_API_KEY": archive_api_key},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -150,11 +179,14 @@ def run(args):
         output = ""
         proxied = None
         origin_peer = None
+        cli = None
         tls_origin = HoldingTlsOrigin(source / "etc/certs/default/srv-cert.pem",
                                       source / "etc/certs/default/srv-key.pem")
         tls_client = None
         try:
             wait_for_api(process, api_port)
+            wait_for_port(process, cli_port)
+            cli = Cli(cli_port)
 
             status, _, payload = api_request(api_port, "GET", "/api/status/ping")
             assert status == 200
@@ -176,7 +208,9 @@ def run(args):
                 assert ngtcp2["linkage"] == "disabled"
 
             status, headers, payload = api_request(
-                api_port, "GET", f"/api/authorize?key={api_key}")
+                api_port, "POST", "/api/authorize",
+                body=json.dumps({"access_key": api_key}),
+                headers={"Content-Type": "application/json"})
             assert status == 200
             authorization = json.loads(payload)
             assert authorization["auth_token"] and authorization["csrf_token"]
@@ -197,6 +231,39 @@ def run(args):
                 "Cookie": "; ".join(value.split(";", 1)[0] for value in cookie_values),
                 "csrf_token": authorization["csrf_token"],
             }
+
+            status, archive_headers_raw, payload = api_request(
+                api_port, "POST", "/api/authorize",
+                body=json.dumps({"access_key": archive_api_key}),
+                headers={"Content-Type": "application/json"})
+            assert status == 200, (status, payload)
+            archive_authorization = json.loads(payload)
+            archive_cookies = [
+                value for name, value in archive_headers_raw
+                if name.lower() == "set-cookie"
+            ]
+            archive_headers = {
+                "Content-Type": "application/json",
+                "Cookie": "; ".join(
+                    value.split(";", 1)[0] for value in archive_cookies),
+                "csrf_token": archive_authorization["csrf_token"],
+            }
+            status, _, payload = api_request(
+                api_port, "GET", "/api/session", headers=archive_headers)
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["capabilities"] == {
+                "standard": False,
+                "administrator": False,
+                "archive": True,
+            }
+            status, _, payload = api_request(
+                api_port, "GET", "/api/diag/ssl/cache/stats",
+                headers=archive_headers)
+            assert status == 401, (status, payload)
+            status, _, payload = api_request(
+                api_port, "GET", "/api/admin/administrators",
+                headers={"X-API-Key": archive_api_key})
+            assert status == 401, (status, payload)
 
             status, _, payload = api_request(api_port, "GET", "/cacert")
             assert status == 200 and b"BEGIN CERTIFICATE" in payload
@@ -402,9 +469,296 @@ def run(args):
             assert status == 200
             assert json.loads(payload)["error"] == "unknown parameters"
 
-            status, _, payload = api_request(api_port, "GET", "/api/authorize?key=wrong")
+            status, headers, payload = api_request(
+                api_port, "GET", "/api/authorize?key=must-not-be-consumed")
+            assert status == 405, (status, payload)
+            assert any(name.lower() == "allow" and value == "POST"
+                       for name, value in headers)
+            assert "use POST" in json.loads(payload)["error"]
+
+            unavailable = cli.command_failed(
+                "execute admin enrollment issue integration-admin")
+            assert "save config" in unavailable
+            cli.command_ok("save config")
+            status, _, payload = api_request(
+                api_port, "GET", "/api/config/archive/download",
+                headers={"X-API-Key": archive_api_key})
+            assert status == 200 and payload, (status, payload)
+            enrollment_output = cli.command_ok(
+                "execute admin enrollment issue integration-admin")
+            enrollment_tokens = re.findall(r"\b[0-9a-f]{64}\b", enrollment_output)
+            assert len(enrollment_tokens) == 1, enrollment_output
+            enrollment_token = enrollment_tokens[0]
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/admin/administrators",
+                headers={"X-API-Key": administrator_api_key})
+            assert status == 200, (status, payload)
+            administrator_state = json.loads(payload)
+            assert administrator_state["state"] == "ready"
+            assert administrator_state["administrators"] == []
+            assert administrator_state["revision"]
+            assert administrator_state["content_hash"]
+
+            administrator_password = "integration-administrator-password"
+            enrollment_request = json.dumps({
+                "enrollment_token": enrollment_token,
+                "password": administrator_password,
+            })
+            status, _, payload = api_request(
+                api_port, "POST", "/api/admin/enrollment/consume",
+                body=enrollment_request,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Smithproxy-Expected-Revision": administrator_state["revision"],
+                    "X-Smithproxy-Archive-SHA256": administrator_state["content_hash"],
+                })
+            assert status == 200, (status, payload)
+            enrollment = json.loads(payload)
+            assert enrollment["state"] == "enrolled"
+            assert enrollment["administrator"] == "integration-admin"
+            assert enrollment["changed"] is True
+
+            local_authentication = admin_auth_request(
+                str(administrator_auth_socket),
+                "integration-admin",
+                administrator_password)
+            assert local_authentication == {
+                "version": 1,
+                "status": "accepted",
+                "identity": "integration-admin",
+                "authentication_method": "password",
+            }
+            rejected_authentication = admin_auth_request(
+                str(administrator_auth_socket),
+                "integration-admin",
+                "incorrect-password")
+            assert rejected_authentication == {
+                "version": 1,
+                "status": "rejected",
+            }
+
+            status, login_headers, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-admin&password=" + administrator_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 200, (status, payload)
+            login = json.loads(payload)
+            assert login["csrf_token"]
+            administrator_cookies = [
+                value for name, value in login_headers
+                if name.lower() == "set-cookie"
+            ]
+            assert len(administrator_cookies) == 2
+            managed_headers = {
+                "Content-Type": "application/json",
+                "Cookie": "; ".join(
+                    value.split(";", 1)[0] for value in administrator_cookies),
+                "csrf_token": login["csrf_token"],
+            }
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/admin/administrators",
+                headers=managed_headers)
+            assert status == 200, (status, payload)
+            inventory = json.loads(payload)
+            assert inventory["administrators"] == [
+                {"name": "integration-admin", "enabled": True},
+            ]
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/config/archive/resource?path=admin.cfg",
+                headers={"X-API-Key": archive_api_key})
+            assert status == 404, (status, payload)
+            protected_headers = {
+                **archive_headers,
+                "X-Smithproxy-Expected-Revision": inventory["revision"],
+                "X-Smithproxy-Archive-SHA256": inventory["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "DELETE", "/api/config/archive/resource?path=admin.cfg",
+                body="", headers=protected_headers)
+            assert status == 422, (status, payload)
+            assert json.loads(payload)["error"]["code"] == "invalid_resource"
+
+            peer_password = "integration-peer-original-password"
+            create_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": inventory["revision"],
+                "X-Smithproxy-Archive-SHA256": inventory["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "POST", "/api/admin/administrators",
+                body=json.dumps({"name": "integration-peer", "password": peer_password}),
+                headers=create_headers)
+            assert status == 200, (status, payload)
+            peer_state = json.loads(payload)
+            assert peer_state["state"] == "created"
+            assert peer_state["changed"] is True
+
+            self_lockout_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": peer_state["revision"],
+                "X-Smithproxy-Archive-SHA256": peer_state["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "PATCH", "/api/admin/administrators/enabled",
+                body=json.dumps({"name": "integration-admin", "enabled": False}),
+                headers=self_lockout_headers)
+            assert status == 409, (status, payload)
+            assert json.loads(payload)["error"]["code"] == "active_administrator"
+
+            status, _, payload = api_request(
+                api_port, "DELETE", "/api/admin/administrators",
+                body=json.dumps({"name": "integration-admin"}),
+                headers=self_lockout_headers)
+            assert status == 409, (status, payload)
+            assert json.loads(payload)["error"]["code"] == "active_administrator"
+
+            disable_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": peer_state["revision"],
+                "X-Smithproxy-Archive-SHA256": peer_state["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "PATCH", "/api/admin/administrators/enabled",
+                body=json.dumps({"name": "integration-peer", "enabled": False}),
+                headers=disable_headers)
+            assert status == 200, (status, payload)
+            peer_state = json.loads(payload)
+            assert peer_state["state"] == "enabled_changed"
+            assert peer_state["changed"] is True
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-peer&password=" + peer_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 401, (status, payload)
+
+            enable_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": peer_state["revision"],
+                "X-Smithproxy-Archive-SHA256": peer_state["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "PATCH", "/api/admin/administrators/enabled",
+                body=json.dumps({"name": "integration-peer", "enabled": True}),
+                headers=enable_headers)
+            assert status == 200, (status, payload)
+            peer_state = json.loads(payload)
+            assert peer_state["changed"] is True
+
+            peer_password = "integration-peer-replacement-password"
+            password_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": peer_state["revision"],
+                "X-Smithproxy-Archive-SHA256": peer_state["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "PUT", "/api/admin/administrators/password",
+                body=json.dumps({"name": "integration-peer", "password": peer_password}),
+                headers=password_headers)
+            assert status == 200, (status, payload)
+            peer_state = json.loads(payload)
+            assert peer_state["state"] == "password_changed"
+            assert peer_state["changed"] is True
+
+            status, peer_login_headers, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-peer&password=" + peer_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 200, (status, payload)
+            peer_login = json.loads(payload)
+            peer_cookies = [
+                value for name, value in peer_login_headers
+                if name.lower() == "set-cookie"
+            ]
+            assert len(peer_cookies) == 2
+            peer_headers = {
+                "Content-Type": "application/json",
+                "Cookie": "; ".join(
+                    value.split(";", 1)[0] for value in peer_cookies),
+                "csrf_token": peer_login["csrf_token"],
+            }
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/admin/administrators",
+                headers=peer_headers)
+            assert status == 200, (status, payload)
+            unchanged_inventory = json.loads(payload)
+            unchanged_headers = {
+                **peer_headers,
+                "X-Smithproxy-Expected-Revision": unchanged_inventory["revision"],
+                "X-Smithproxy-Archive-SHA256": unchanged_inventory["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "PATCH", "/api/admin/administrators/enabled",
+                body=json.dumps({"name": "integration-peer", "enabled": True}),
+                headers=unchanged_headers)
+            assert status == 200, (status, payload)
+            unchanged = json.loads(payload)
+            assert unchanged["state"] == "enabled_changed"
+            assert unchanged["changed"] is False
+            assert unchanged["content_hash"] == unchanged_inventory["content_hash"]
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/session", headers=peer_headers)
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["principal"] == "integration-peer"
+
+            remove_headers = {
+                **managed_headers,
+                "X-Smithproxy-Expected-Revision": peer_state["revision"],
+                "X-Smithproxy-Archive-SHA256": peer_state["content_hash"],
+            }
+            status, _, payload = api_request(
+                api_port, "DELETE", "/api/admin/administrators",
+                body=json.dumps({"name": "integration-peer"}),
+                headers=remove_headers)
+            assert status == 200, (status, payload)
+            removed = json.loads(payload)
+            assert removed["state"] == "removed"
+            assert removed["changed"] is True
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-peer&password=" + peer_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 401, (status, payload)
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/admin/enrollment/consume",
+                body=enrollment_request,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Smithproxy-Expected-Revision": enrollment["revision"],
+                    "X-Smithproxy-Archive-SHA256": enrollment["content_hash"],
+                })
             assert status == 403, (status, payload)
-            assert json.loads(payload) == {"error": "access denied"}
+            assert json.loads(payload)["error"]["code"] == "invalid_enrollment_token"
+
+            invalid_enrollment_request = json.dumps({
+                "enrollment_token": "0" * 64,
+                "password": "not-a-real-administrator-password",
+            })
+            status, _, payload = api_request(
+                api_port, "POST", "/api/admin/enrollment/consume",
+                body=invalid_enrollment_request,
+                headers={"Content-Type": "application/json"})
+            assert status == 400, (status, payload)
+            assert (json.loads(payload)["error"]["code"] ==
+                    "missing_administrator_precondition")
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/admin/enrollment/consume",
+                body=invalid_enrollment_request,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Smithproxy-Expected-Revision": "not-a-revision",
+                    "X-Smithproxy-Archive-SHA256": "0" * 64,
+                })
+            assert status == 403, (status, payload)
+            assert json.loads(payload)["error"]["code"] == "invalid_enrollment_token"
 
             for body in ("", "not-json", json.dumps({"access_key": "wrong"})):
                 status, _, payload = api_request(
@@ -420,6 +774,8 @@ def run(args):
             assert json.loads(payload) == {"error": "access denied"}
             print("HTTP API control plane: PASS")
         finally:
+            if cli is not None:
+                cli.sock.close()
             if proxied is not None:
                 proxied.close()
             if origin_peer is not None:

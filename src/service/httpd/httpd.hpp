@@ -40,18 +40,15 @@
 #ifndef HTTPD_HPP_
 #define HTTPD_HPP_
 
-#include <algorithm>
-#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
-#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #include <ext/lmhpp/include/lmhttpd.hpp>
@@ -119,6 +116,8 @@ struct HttpSessions {
     // keys: a complete backup contains private keys and startup shell input.
     static inline std::set<std::string> archive_keys;
     static inline sessions_t access_keys;
+    static inline std::unordered_map<std::string, std::uint64_t>
+        administrator_generations;
     static inline uint32_t session_ttl = 3600;
     static inline bool extend_on_access = true;
     static inline bool loopback_only = true;
@@ -142,6 +141,23 @@ struct HttpSessions {
 
     constexpr static const char* ATT_AUTH_TOKEN = "auth_token";
     constexpr static const char* ATT_CSRF_TOKEN = "csrf_token";
+    constexpr static const char* ATT_PRINCIPAL = "principal";
+    constexpr static const char* ATT_AUTHENTICATION_METHOD = "authentication_method";
+    constexpr static const char* ATT_STANDARD_ACCESS = "standard_access";
+    constexpr static const char* ATT_ADMINISTRATOR_ACCESS = "administrator_access";
+    constexpr static const char* ATT_ARCHIVE_ACCESS = "archive_access";
+    constexpr static const char* ATT_ADMINISTRATOR_NAME = "administrator_name";
+    constexpr static const char* ATT_ADMINISTRATOR_GENERATION = "administrator_generation";
+
+    struct AccessCapabilities {
+        bool standard {false};
+        bool administrator {false};
+        bool archive {false};
+
+        [[nodiscard]] bool any() const noexcept {
+            return standard || administrator || archive;
+        }
+    };
 
     static std::string table_value(std::string const& key, std::string const& varname, bool create=false) {
         auto lc_ = std::scoped_lock(lock);
@@ -192,6 +208,76 @@ struct HttpSessions {
         return hex_print(rand_pool, 16);
     }
 
+    static std::uint64_t administrator_generation(std::string_view administrator) {
+        auto guard = std::scoped_lock(lock);
+        const auto found = administrator_generations.find(std::string(administrator));
+        return found == administrator_generations.end() ? 0U : found->second;
+    }
+
+private:
+    static std::size_t revoke_administrator_sessions_locked(
+        std::string_view administrator) {
+        std::size_t revoked = 0;
+        for(auto session = access_keys.begin(); session != access_keys.end();) {
+            const auto identity = session->second.find(ATT_ADMINISTRATOR_NAME);
+            const auto stored_identity = identity == session->second.end()
+                ? std::optional<std::string>{}
+                : identity->second.stored_optional();
+            const bool belongs_to_administrator =
+                stored_identity && *stored_identity == administrator;
+            if(belongs_to_administrator) {
+                session = access_keys.erase(session);
+                ++revoked;
+            }
+            else {
+                ++session;
+            }
+        }
+        return revoked;
+    }
+
+public:
+    // Advance the principal generation and revoke sessions already visible.
+    // A login that authenticated before this change but publishes its session
+    // afterwards still carries the prior generation and is rejected below.
+    static std::uint64_t administrator_changed(std::string_view administrator) {
+        auto guard = std::scoped_lock(lock);
+        auto& generation = administrator_generations[std::string(administrator)];
+        ++generation;
+        if(generation == 0U) ++generation;
+        revoke_administrator_sessions_locked(administrator);
+        return generation;
+    }
+
+    static bool managed_session_is_current(std::string const& auth_token) {
+        // Generation comparison closes the login/change race: a session
+        // published after its administrator changed is stale immediately.
+        auto guard = std::scoped_lock(lock);
+        const auto session = access_keys.find(auth_token);
+        if(session == access_keys.end()) return false;
+
+        const auto identity = session->second.find(ATT_ADMINISTRATOR_NAME);
+        if(identity == session->second.end()) return true;
+        const auto administrator = identity->second.optional();
+        const auto generation = session->second.find(ATT_ADMINISTRATOR_GENERATION);
+        const auto stored_generation = generation == session->second.end()
+            ? std::optional<std::string>{}
+            : generation->second.optional();
+        if(!administrator || !stored_generation) {
+            access_keys.erase(session);
+            return false;
+        }
+
+        const auto current = administrator_generations.find(*administrator);
+        const auto current_generation = current == administrator_generations.end()
+            ? 0U
+            : current->second;
+        const bool generation_matches =
+            *stored_generation == std::to_string(current_generation);
+        if(!generation_matches) access_keys.erase(session);
+        return generation_matches;
+    }
+
     static bool validate_tokens(std::string const& auth_token, std::string const& csrf_token) {
 
         // don't report valid access if tokens are empty and there are none also in the database
@@ -199,15 +285,53 @@ struct HttpSessions {
 
         auto db_csrf_token = table_value(auth_token, "csrf_token");
         if(db_csrf_token.empty() or db_csrf_token.size() != csrf_token.size()) return false;
-        return CRYPTO_memcmp(csrf_token.data(), db_csrf_token.data(), csrf_token.size()) == 0;
+        const bool csrf_matches =
+            CRYPTO_memcmp(csrf_token.data(), db_csrf_token.data(), csrf_token.size()) == 0;
+        const bool managed_session_current =
+            csrf_matches && managed_session_is_current(auth_token);
+        if(managed_session_current) {
+            // Keep identity metadata aligned with an actively extended session
+            // even while it only uses standard API endpoints.
+            table_value(auth_token, ATT_PRINCIPAL);
+            table_value(auth_token, ATT_AUTHENTICATION_METHOD);
+            table_value(auth_token, ATT_ADMINISTRATOR_NAME);
+            table_value(auth_token, ATT_ADMINISTRATOR_GENERATION);
+        }
+        return managed_session_current;
     }
 
-    // Validate the ordinary session pair before consulting the stronger
+    // Validate the session pair before consulting its independent archive
     // capability. Invalid CSRF must not refresh archive authorization.
     static bool validate_archive_tokens(
         std::string const& auth_token, std::string const& csrf_token) {
         return validate_tokens(auth_token, csrf_token) &&
-               table_value(auth_token, "archive_access") == "1";
+               table_value(auth_token, ATT_ARCHIVE_ACCESS) == "1";
+    }
+
+    static bool validate_admin_tokens(
+        std::string const& auth_token, std::string const& csrf_token) {
+        return validate_tokens(auth_token, csrf_token) &&
+               table_value(auth_token, ATT_ADMINISTRATOR_ACCESS) == "1";
+    }
+
+    static bool validate_standard_tokens(
+        std::string const& auth_token, std::string const& csrf_token) {
+        return validate_tokens(auth_token, csrf_token) &&
+               table_value(auth_token, ATT_STANDARD_ACCESS) == "1";
+    }
+
+    // Persistent administrator sessions carry their identity so a password
+    // change, disable, or removal can revoke exactly that principal. PAM and
+    // boot-key sessions intentionally have no managed administrator identity.
+    static std::size_t revoke_administrator_sessions(std::string_view administrator) {
+        auto guard = std::scoped_lock(lock);
+        return revoke_administrator_sessions_locked(administrator);
+    }
+
+    static bool revoke_session(std::string_view auth_token) {
+        if(auth_token.empty()) return false;
+        auto guard = std::scoped_lock(lock);
+        return access_keys.erase(std::string(auth_token)) != 0;
     }
 
     static bool has_api_key(std::string const& key) {
@@ -216,21 +340,35 @@ struct HttpSessions {
     }
 
     static bool has_archive_key(std::string const& key) {
-        auto lc_ = std::scoped_lock(lock);
-        return archive_keys.find(key) != archive_keys.end();
+        return key_capabilities(key).archive;
     }
 
-    // Archive credentials are a strict superset of ordinary API access.
-    static bool has_access_key(std::string const& key) {
-        auto lc_ = std::scoped_lock(lock);
-        return api_keys.find(key) != api_keys.end() ||
-               admin_api_keys.find(key) != admin_api_keys.end() ||
-               archive_keys.find(key) != archive_keys.end();
+    static bool has_admin_key(std::string const& key) {
+        return key_capabilities(key).administrator;
+    }
+
+    static bool has_standard_key(std::string const& key) {
+        return key_capabilities(key).standard;
+    }
+
+    static AccessCapabilities key_capabilities(std::string const& key) {
+        // Capability sets deliberately do not form one implicit super-key:
+        // ordinary, administrator and archive access remain independently held.
+        auto guard = std::scoped_lock(lock);
+        const bool ordinary_key = api_keys.find(key) != api_keys.end();
+        const bool administrator_key =
+            admin_api_keys.find(key) != admin_api_keys.end();
+        const bool archive_key = archive_keys.find(key) != archive_keys.end();
+        return {ordinary_key || administrator_key, administrator_key, archive_key};
+    }
+
+    static bool has_any_key(std::string const& key) {
+        return key_capabilities(key).any();
     }
 
     static bool has_api_keys() {
-        auto lc_ = std::scoped_lock(lock);
-        return !api_keys.empty() || !admin_api_keys.empty() || !archive_keys.empty();
+        auto guard = std::scoped_lock(lock);
+        return !api_keys.empty();
     }
 
     static bool api_header_allowed() {
@@ -275,6 +413,13 @@ struct HttpSessions {
         admin_api_keys.emplace(std::move(key));
     }
 
+    // Replaces the complete Core-owned GUI credential generation. Existing
+    // authenticated sessions remain bounded by their normal session lifetime.
+    static void replace_admin_api_keys(std::set<std::string> keys) {
+        auto lc_ = std::scoped_lock(lock);
+        admin_api_keys = std::move(keys);
+    }
+
     // Load the high-impact backup capability outside the archive it protects.
     // Removing the environment value avoids passing it to tools or child
     // processes started later in the daemon lifetime.
@@ -287,50 +432,6 @@ struct HttpSessions {
         // short deployment values before they become a root-adjacent secret.
         if(key.size() < 32 || key.size() > 256) return false;
         add_archive_key(key);
-        return true;
-    }
-
-    // Loads a boot-scoped management API credential from a protected file.
-    // The capability grants standard typed API access, never raw archive writes.
-    static bool load_admin_api_key_file_from_environment() {
-        const char* value = std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE");
-        if(!value) return false;
-        const std::string path(value);
-        ::unsetenv("SMITHPROXY_ADMIN_API_KEY_FILE");
-        if(path.empty()) return false;
-
-        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if(descriptor < 0) return false;
-        struct stat metadata {};
-        const bool metadata_ok = ::fstat(descriptor, &metadata) == 0;
-        const bool trusted_owner = metadata_ok && metadata.st_uid == ::geteuid();
-        const bool safe_mode = metadata_ok && (metadata.st_mode & 0077) == 0;
-        const bool safe_size = metadata_ok && metadata.st_size >= 32 && metadata.st_size <= 258;
-        if(!metadata_ok || !S_ISREG(metadata.st_mode) || !trusted_owner || !safe_mode || !safe_size) {
-            ::close(descriptor);
-            return false;
-        }
-
-        std::string key(static_cast<std::size_t>(metadata.st_size), '\0');
-        std::size_t offset = 0;
-        while(offset < key.size()) {
-            const auto count = ::read(descriptor, key.data() + offset, key.size() - offset);
-            const bool interrupted = count < 0 && errno == EINTR;
-            if(interrupted) continue;
-            const bool incomplete_read = count <= 0;
-            if(incomplete_read) {
-                ::close(descriptor);
-                return false;
-            }
-            offset += static_cast<std::size_t>(count);
-        }
-        ::close(descriptor);
-        while(!key.empty() && (key.back() == '\n' || key.back() == '\r')) key.pop_back();
-        const bool safe_characters = std::all_of(key.begin(), key.end(), [](const unsigned char byte) {
-            return byte >= 0x20U && byte != 0x7fU;
-        });
-        if(key.size() < 32U || key.size() > 256U || !safe_characters) return false;
-        add_admin_api_key(std::move(key));
         return true;
     }
 
@@ -360,7 +461,10 @@ struct HttpSessions {
     }
 };
 
-std::thread* create_httpd_thread(unsigned short port, int listener_fd = -1);
+std::thread* create_httpd_thread(
+    unsigned short port,
+    int listener_fd = -1,
+    bool gui_enabled = true);
 
 // One HTTP response may carry either structured JSON or exact binary bytes.
 // Keeping both forms in the common envelope lets authentication and routing
@@ -410,8 +514,9 @@ public:
 
         auto* body = static_cast<lmh::ConnectionState*>(*ptr);
 
-        if (not body) {
-            if(meth_str == "POST") {
+        if(not body) {
+            const bool accepts_request_body = lmh::request_method_accepts_body(meth_str);
+            if(accepts_request_body) {
                 lmh::ResponseParams ret;
                 ret.response_code = MHD_YES;
                 if(not *ptr) *ptr = new lmh::ConnectionState(*this);

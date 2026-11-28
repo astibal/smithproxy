@@ -2,19 +2,21 @@
 
 #include <service/httpd/httpd.hpp>
 #include <service/httpd/admin_enrollment.hpp>
+#include <service/httpd/handlers/handlers.hpp>
+#include <service/httpd/login_throttle.hpp>
 #include <service/httpd/wh/webhook_lease.hpp>
 
 #include <algorithm>
 #include <cerrno>
 #include <filesystem>
 #include <fcntl.h>
-#include <fstream>
 #include <set>
 #include <sys/socket.h>
 
 namespace {
 
 using sx::webserver::HttpSessions;
+using sx::webserver::LoginThrottle;
 using sx::webserver::TimedOptional;
 using sx::webserver::WebhookOverrideLease;
 
@@ -91,6 +93,7 @@ protected:
         HttpSessions::api_keys.clear();
         HttpSessions::admin_api_keys.clear();
         HttpSessions::archive_keys.clear();
+        HttpSessions::administrator_generations.clear();
         HttpSessions::extend_on_access = false;
     }
 
@@ -100,6 +103,7 @@ protected:
         HttpSessions::api_keys.clear();
         HttpSessions::admin_api_keys.clear();
         HttpSessions::archive_keys.clear();
+        HttpSessions::administrator_generations.clear();
         HttpSessions::extend_on_access = true;
     }
 };
@@ -144,16 +148,73 @@ TEST_F(HttpSessionsTest, InvalidCsrfDoesNotDestroyOtherwiseValidSession) {
     EXPECT_TRUE(HttpSessions::validate_tokens("auth", "token"));
 }
 
-TEST_F(HttpSessionsTest, ArchiveKeysAreExplicitPrivilegedAccessKeys) {
-    HttpSessions::replace_api_keys({"ordinary"});
-    HttpSessions::replace_archive_keys({"backup-admin"});
+TEST(HttpAuthorizationTest, EveryUnsafeMethodRequiresCsrfHeader) {
+    using sx::webserver::authorized::request_requires_csrf_header;
 
-    EXPECT_TRUE(HttpSessions::has_access_key("ordinary"));
+    EXPECT_FALSE(request_requires_csrf_header("GET"));
+    EXPECT_FALSE(request_requires_csrf_header("HEAD"));
+    EXPECT_FALSE(request_requires_csrf_header("OPTIONS"));
+    EXPECT_TRUE(request_requires_csrf_header("POST"));
+    EXPECT_TRUE(request_requires_csrf_header("PUT"));
+    EXPECT_TRUE(request_requires_csrf_header("PATCH"));
+    EXPECT_TRUE(request_requires_csrf_header("DELETE"));
+    EXPECT_TRUE(request_requires_csrf_header("CONNECT"));
+}
+
+TEST(HttpResponderTest, RecognizesEverySupportedBodyBearingMethod) {
+    using lmh::request_method_accepts_body;
+
+    EXPECT_FALSE(request_method_accepts_body("GET"));
+    EXPECT_FALSE(request_method_accepts_body("HEAD"));
+    EXPECT_FALSE(request_method_accepts_body("OPTIONS"));
+    EXPECT_TRUE(request_method_accepts_body("POST"));
+    EXPECT_TRUE(request_method_accepts_body("PUT"));
+    EXPECT_TRUE(request_method_accepts_body("PATCH"));
+    EXPECT_TRUE(request_method_accepts_body("DELETE"));
+    EXPECT_FALSE(request_method_accepts_body("CONNECT"));
+}
+
+TEST_F(HttpSessionsTest, ApiKeyCapabilitiesRemainIndependent) {
+    HttpSessions::replace_api_keys({"ordinary"});
+    HttpSessions::replace_admin_api_keys({"management"});
+    HttpSessions::replace_archive_keys({"backup"});
+
+    EXPECT_TRUE(HttpSessions::has_standard_key("ordinary"));
+    EXPECT_FALSE(HttpSessions::has_admin_key("ordinary"));
     EXPECT_FALSE(HttpSessions::has_archive_key("ordinary"));
-    EXPECT_TRUE(HttpSessions::has_access_key("backup-admin"));
-    EXPECT_TRUE(HttpSessions::has_archive_key("backup-admin"));
+
+    EXPECT_TRUE(HttpSessions::has_standard_key("management"));
+    EXPECT_TRUE(HttpSessions::has_admin_key("management"));
+    EXPECT_FALSE(HttpSessions::has_archive_key("management"));
+
+    EXPECT_FALSE(HttpSessions::has_standard_key("backup"));
+    EXPECT_FALSE(HttpSessions::has_admin_key("backup"));
+    EXPECT_TRUE(HttpSessions::has_archive_key("backup"));
+    EXPECT_TRUE(HttpSessions::has_any_key("backup"));
     EXPECT_EQ(HttpSessions::archive_keys_snapshot(),
-              (std::set<std::string>{"backup-admin"}));
+              (std::set<std::string>{"backup"}));
+}
+
+TEST_F(HttpSessionsTest, StandardSessionCapabilityIsExplicit) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& ordinary = HttpSessions::access_keys["ordinary"];
+        ordinary["csrf_token"] = TimedOptional<std::string>("ordinary-csrf", 60);
+        ordinary[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& archive = HttpSessions::access_keys["archive"];
+        archive["csrf_token"] = TimedOptional<std::string>("archive-csrf", 60);
+        archive[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+        archive[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_TRUE(HttpSessions::validate_standard_tokens("ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_archive_tokens("ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_standard_tokens("archive", "archive-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_archive_tokens("archive", "archive-csrf"));
 }
 
 TEST_F(HttpSessionsTest, ArchiveCapabilityRequiresValidCsrfAndExplicitGrant) {
@@ -177,6 +238,145 @@ TEST_F(HttpSessionsTest, ArchiveCapabilityRequiresValidCsrfAndExplicitGrant) {
         "archive", "archive-csrf"));
 }
 
+TEST_F(HttpSessionsTest, AdministratorCapabilityIsIndependentFromOrdinaryAccess) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["ordinary"]["csrf_token"] =
+            TimedOptional<std::string>("ordinary-csrf", 60);
+        HttpSessions::access_keys["ordinary"]["administrator_access"] =
+            TimedOptional<std::string>("0", 60);
+        HttpSessions::access_keys["administrator"]["csrf_token"] =
+            TimedOptional<std::string>("administrator-csrf", 60);
+        HttpSessions::access_keys["administrator"]["administrator_access"] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_FALSE(HttpSessions::validate_admin_tokens(
+        "ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_admin_tokens(
+        "administrator", "wrong-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_admin_tokens(
+        "administrator", "administrator-csrf"));
+}
+
+TEST_F(HttpSessionsTest, RevokesOnlySessionsForSelectedManagedAdministrator) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["alice-one"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        HttpSessions::access_keys["alice-two"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        HttpSessions::access_keys["bob"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("bob", 60);
+        HttpSessions::access_keys["pam-or-boot"]["administrator_access"] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_EQ(HttpSessions::revoke_administrator_sessions("alice"), 2U);
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    EXPECT_EQ(HttpSessions::access_keys.find("alice-one"),
+              HttpSessions::access_keys.end());
+    EXPECT_EQ(HttpSessions::access_keys.find("alice-two"),
+              HttpSessions::access_keys.end());
+    EXPECT_NE(HttpSessions::access_keys.find("bob"), HttpSessions::access_keys.end());
+    EXPECT_NE(HttpSessions::access_keys.find("pam-or-boot"),
+              HttpSessions::access_keys.end());
+}
+
+TEST_F(HttpSessionsTest, RejectsManagedSessionPublishedAfterCredentialChange) {
+    const auto authenticated_generation =
+        HttpSessions::administrator_generation("alice");
+    EXPECT_EQ(authenticated_generation, 0U);
+    EXPECT_EQ(HttpSessions::administrator_changed("alice"), 1U);
+
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& stale = HttpSessions::access_keys["late-alice"];
+        stale["csrf_token"] = TimedOptional<std::string>("alice-csrf", 60);
+        stale[HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        stale[HttpSessions::ATT_ADMINISTRATOR_GENERATION] =
+            TimedOptional<std::string>(std::to_string(authenticated_generation), 60);
+
+        auto& current = HttpSessions::access_keys["current-alice"];
+        current["csrf_token"] = TimedOptional<std::string>("current-csrf", 60);
+        current[HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        current[HttpSessions::ATT_ADMINISTRATOR_GENERATION] =
+            TimedOptional<std::string>("1", 60);
+
+        HttpSessions::access_keys["boot-key"]["csrf_token"] =
+            TimedOptional<std::string>("boot-csrf", 60);
+    }
+
+    EXPECT_FALSE(HttpSessions::validate_tokens("late-alice", "alice-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_tokens("current-alice", "current-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_tokens("boot-key", "boot-csrf"));
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    EXPECT_EQ(HttpSessions::access_keys.find("late-alice"),
+              HttpSessions::access_keys.end());
+}
+
+TEST_F(HttpSessionsTest, CarriesAuthenticatedActorOnlyInsideResponderScope) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& session = HttpSessions::access_keys["managed-session"];
+        session[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("alice", 60);
+        session[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("password", 60);
+    }
+
+    const auto actor = sx::webserver::authorized::session_actor("managed-session");
+    EXPECT_EQ(actor.principal, "alice");
+    EXPECT_EQ(actor.authentication_method, "password");
+    EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "<unknown>");
+
+    {
+        const sx::webserver::authorized::ActorScope scope(actor);
+        EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "alice");
+        EXPECT_EQ(
+            sx::webserver::authorized::current_actor().authentication_method,
+            "password");
+        {
+            const sx::webserver::authorized::ActorScope nested(
+                sx::webserver::authorized::api_key_actor());
+            EXPECT_EQ(
+                sx::webserver::authorized::current_actor().principal,
+                "api-key");
+        }
+        EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "alice");
+    }
+    EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "<unknown>");
+}
+
+TEST_F(HttpSessionsTest, DescribesCredentialSessionsWithoutLoggingTheirSecret) {
+    const auto session = sx::webserver::authorized::session_actor("missing-secret");
+    EXPECT_EQ(session.principal, "authenticated-session");
+    EXPECT_EQ(session.authentication_method, "session");
+
+    const auto api_key = sx::webserver::authorized::api_key_actor();
+    EXPECT_EQ(api_key.principal, "api-key");
+    EXPECT_EQ(api_key.authentication_method, "api_key");
+}
+
+TEST_F(HttpSessionsTest, RevokesOneExplicitSessionWithoutTouchingOthers) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["current"]["csrf_token"] =
+            TimedOptional<std::string>("current-csrf", 60);
+        HttpSessions::access_keys["other"]["csrf_token"] =
+            TimedOptional<std::string>("other-csrf", 60);
+    }
+
+    EXPECT_TRUE(HttpSessions::revoke_session("current"));
+    EXPECT_FALSE(HttpSessions::revoke_session("current"));
+    EXPECT_FALSE(HttpSessions::revoke_session(""));
+    EXPECT_TRUE(HttpSessions::validate_tokens("other", "other-csrf"));
+}
+
 TEST_F(HttpSessionsTest, ArchiveKeyLoadsOnceFromEnvironmentAndIsRemoved) {
     const std::string secret(32, 'a');
     ASSERT_EQ(::setenv("SMITHPROXY_ARCHIVE_API_KEY", secret.c_str(), 1), 0);
@@ -184,7 +384,8 @@ TEST_F(HttpSessionsTest, ArchiveKeyLoadsOnceFromEnvironmentAndIsRemoved) {
     EXPECT_TRUE(HttpSessions::load_archive_key_from_environment());
     EXPECT_EQ(::getenv("SMITHPROXY_ARCHIVE_API_KEY"), nullptr);
     EXPECT_TRUE(HttpSessions::has_archive_key(secret));
-    EXPECT_TRUE(HttpSessions::has_access_key(secret));
+    EXPECT_FALSE(HttpSessions::has_standard_key(secret));
+    EXPECT_FALSE(HttpSessions::has_admin_key(secret));
 }
 
 TEST_F(HttpSessionsTest, ShortArchiveEnvironmentKeyIsRejectedAndRemoved) {
@@ -195,62 +396,6 @@ TEST_F(HttpSessionsTest, ShortArchiveEnvironmentKeyIsRejectedAndRemoved) {
     EXPECT_TRUE(HttpSessions::archive_keys_snapshot().empty());
 }
 
-TEST_F(HttpSessionsTest, AdminBootKeyLoadsFromProtectedRuntimeFile) {
-    const auto directory = std::filesystem::temp_directory_path() / "smithproxy-admin-api-key-test";
-    const auto path = directory / "api-token";
-    std::filesystem::remove_all(directory);
-    std::filesystem::create_directories(directory);
-    const std::string secret(48, 'g');
-    {
-        std::ofstream output(path);
-        output << secret << '\n';
-    }
-    std::filesystem::permissions(
-        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::replace);
-    HttpSessions::replace_archive_keys({"operator-archive-key"});
-    ASSERT_EQ(::setenv("SMITHPROXY_ADMIN_API_KEY_FILE", path.c_str(), 1), 0);
-
-    EXPECT_TRUE(HttpSessions::load_admin_api_key_file_from_environment());
-    EXPECT_EQ(::getenv("SMITHPROXY_ADMIN_API_KEY_FILE"), nullptr);
-    EXPECT_FALSE(HttpSessions::has_archive_key(secret));
-    EXPECT_TRUE(HttpSessions::has_access_key(secret));
-    EXPECT_TRUE(HttpSessions::has_archive_key("operator-archive-key"));
-    // Boot keys are runtime capabilities and must never enter persisted API-key snapshots.
-    EXPECT_TRUE(HttpSessions::api_keys_snapshot().empty());
-    std::filesystem::remove_all(directory);
-}
-
-TEST_F(HttpSessionsTest, AdminBootKeyRejectsUnsafeRuntimeFile) {
-    const auto directory = std::filesystem::temp_directory_path() / "smithproxy-admin-api-key-unsafe-test";
-    const auto path = directory / "api-token";
-    std::filesystem::remove_all(directory);
-    std::filesystem::create_directories(directory);
-    {
-        std::ofstream output(path);
-        output << std::string(48, 'g');
-    }
-    std::filesystem::permissions(
-        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
-            std::filesystem::perms::group_read,
-        std::filesystem::perm_options::replace);
-    ASSERT_EQ(::setenv("SMITHPROXY_ADMIN_API_KEY_FILE", path.c_str(), 1), 0);
-
-    EXPECT_FALSE(HttpSessions::load_admin_api_key_file_from_environment());
-    EXPECT_EQ(::getenv("SMITHPROXY_ADMIN_API_KEY_FILE"), nullptr);
-    EXPECT_TRUE(HttpSessions::archive_keys_snapshot().empty());
-
-    const auto symlink = directory / "api-token-link";
-    std::filesystem::permissions(
-        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::replace);
-    std::filesystem::create_symlink(path, symlink);
-    ASSERT_EQ(::setenv("SMITHPROXY_ADMIN_API_KEY_FILE", symlink.c_str(), 1), 0);
-    EXPECT_FALSE(HttpSessions::load_admin_api_key_file_from_environment());
-    EXPECT_TRUE(HttpSessions::archive_keys_snapshot().empty());
-    std::filesystem::remove_all(directory);
-}
-
 TEST_F(HttpSessionsTest, GeneratedTokensAreNonEmptyAndIndependent) {
     auto const auth = HttpSessions::generate_auth_token();
     auto const csrf = HttpSessions::generate_csrf_token();
@@ -258,6 +403,93 @@ TEST_F(HttpSessionsTest, GeneratedTokensAreNonEmptyAndIndependent) {
     EXPECT_EQ(auth.size(), 32U);
     EXPECT_EQ(csrf.size(), 32U);
     EXPECT_NE(auth, csrf);
+}
+
+class LoginThrottleTest : public testing::Test {
+protected:
+    void SetUp() override { LoginThrottle::instance().clear(); }
+    void TearDown() override { LoginThrottle::instance().clear(); }
+};
+
+TEST_F(LoginThrottleTest, LimitsOnePrincipalAndResetsAfterTheWindow) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.1", "alice", 1000).allowed);
+    }
+
+    const auto denied = throttle.permit("192.0.2.1", "alice", 1000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
+    EXPECT_TRUE(throttle.permit("192.0.2.1", "alice", 1060).allowed);
+}
+
+TEST_F(LoginThrottleTest, DoesNotLockAPrincipalOutFromAnotherSource) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.10", "alice", 1500).allowed);
+    }
+
+    EXPECT_FALSE(throttle.permit("192.0.2.10", "alice", 1500).allowed);
+    EXPECT_TRUE(throttle.permit("192.0.2.11", "alice", 1500).allowed);
+}
+
+TEST_F(LoginThrottleTest, LimitsRotatingPrincipalsFromOneSource) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::source_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit(
+            "192.0.2.2", "user-" + std::to_string(attempt), 2000).allowed);
+    }
+
+    const auto denied = throttle.permit("192.0.2.2", "another-user", 2000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
+}
+
+TEST_F(LoginThrottleTest, SuccessfulPrincipalDoesNotResetSourceCpuBudget) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.3", "alice", 3000).allowed);
+    }
+    throttle.record_success("192.0.2.3", "alice");
+
+    EXPECT_TRUE(throttle.permit("192.0.2.3", "alice", 3000).allowed);
+    const auto counts = throttle.entry_counts(3000);
+    EXPECT_EQ(counts.first, 1U);
+    EXPECT_EQ(counts.second, 1U);
+}
+
+TEST_F(LoginThrottleTest, BoundsRuntimeStateUnderHostileIdentifiers) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t index = 0; index < LoginThrottle::capacity + 50U; ++index) {
+        throttle.permit(
+            "source-" + std::to_string(index),
+            "principal-" + std::to_string(index), 4000);
+    }
+
+    const auto counts = throttle.entry_counts(4000);
+    EXPECT_EQ(counts.first, LoginThrottle::capacity);
+    EXPECT_EQ(counts.second, LoginThrottle::capacity);
+}
+
+TEST_F(LoginThrottleTest, CollapsesOversizedSourceIdentifiersIntoOneBudget) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::source_attempt_limit;
+        ++attempt) {
+        auto source = std::string(LoginThrottle::maximum_source_key_bytes + 1U, 'a');
+        source += std::to_string(attempt);
+        EXPECT_TRUE(throttle.permit(
+            source, "principal-" + std::to_string(attempt), 5000).allowed);
+    }
+
+    const auto denied = throttle.permit(
+        std::string(LoginThrottle::maximum_source_key_bytes + 2U, 'b'),
+        "another-principal", 5000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
 }
 
 class AdminEnrollmentStoreTest : public testing::Test {
@@ -277,6 +509,37 @@ TEST_F(AdminEnrollmentStoreTest, IssuesAndConsumesOneCapabilityExactlyOnce) {
     EXPECT_EQ(store.consume(issued->token, 1059), "security-admin");
     EXPECT_FALSE(store.consume(issued->token, 1059));
     EXPECT_EQ(store.size(1059), 0U);
+}
+
+TEST_F(AdminEnrollmentStoreTest, ReservationBlocksReuseAndRollsBackWithoutCommit) {
+    auto& store = sx::webserver::AdminEnrollmentStore::instance();
+    const auto issued = store.issue("security-admin", 1000, 60);
+    ASSERT_TRUE(issued);
+
+    {
+        auto reservation = store.reserve(issued->token, 1001);
+        ASSERT_TRUE(reservation);
+        EXPECT_EQ(reservation->administrator(), "security-admin");
+        EXPECT_FALSE(store.reserve(issued->token, 1001));
+    }
+
+    auto retry = store.reserve(issued->token, 1002);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE(retry->commit());
+    EXPECT_FALSE(store.reserve(issued->token, 1002));
+}
+
+TEST_F(AdminEnrollmentStoreTest, ClearInvalidatesOutstandingReservation) {
+    auto& store = sx::webserver::AdminEnrollmentStore::instance();
+    const auto issued = store.issue("security-admin", 1000, 60);
+    ASSERT_TRUE(issued);
+    auto reservation = store.reserve(issued->token, 1001);
+    ASSERT_TRUE(reservation);
+
+    store.clear();
+
+    EXPECT_FALSE(reservation->commit());
+    EXPECT_EQ(store.size(1001), 0U);
 }
 
 TEST_F(AdminEnrollmentStoreTest, RejectsInvalidNamesMalformedTokensAndExpiry) {

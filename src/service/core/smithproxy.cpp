@@ -149,7 +149,9 @@ void SmithProxy::create_api_thread() {
         return;
     }
     api_thread = std::shared_ptr<std::thread>(sx::webserver::create_httpd_thread(
-        sx::webserver::HttpSessions::api_port + tenant_index(), listener));
+        sx::webserver::HttpSessions::api_port + tenant_index(),
+        listener,
+        CfgFactory::get()->gui_enabled));
     if(api_thread) {
         pthread_setname_np( api_thread->native_handle(),
                             string_format("sxy_api_%d",tenant_index()).c_str());
@@ -1250,7 +1252,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
             //init crashlog file with dafe default
             this_daemon->set_crashlog("/tmp/smithproxy_crash.log");
 
-            if(load_if_exists(CfgFactory::cfg_root()["settings"], "log_file",CfgFactory::get()->log_file_base)) {
+            const bool log_file_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "log_file",
+                CfgFactory::get()->log_file_base);
+
+            if(log_file_loaded) {
 
                 CfgFactory::get()->log_file = CfgFactory::get()->log_file_base;
 
@@ -1278,7 +1285,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
                 }
             }
             //
-            if(load_if_exists(CfgFactory::cfg_root()["settings"], "sslkeylog_file", CfgFactory::get()->sslkeylog_file_base)) {
+            const bool key_log_file_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "sslkeylog_file",
+                CfgFactory::get()->sslkeylog_file_base);
+
+            if(key_log_file_loaded) {
 
                 CfgFactory::get()->sslkeylog_file = CfgFactory::get()->sslkeylog_file_base;
 
@@ -1311,7 +1323,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
                 }
             }
 
-            if(load_if_exists(CfgFactory::cfg_root()["settings"],"log_console", CfgFactory::get()->log_console)) {
+            const bool console_log_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "log_console",
+                CfgFactory::get()->log_console);
+
+            if(console_log_loaded) {
                 Log::get()->dup2_cout(CfgFactory::get()->log_console);
             }
         }

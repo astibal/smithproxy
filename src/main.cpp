@@ -58,6 +58,7 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <ostream>
@@ -80,8 +81,9 @@
 
 #include <libconfig.h++>
 
-#include <service/cfgapi/cfgapi.hpp>
+#include <service/auth/external_authentication.hpp>
 #include <service/cfgapi/cfg_pack.hpp>
+#include <service/cfgapi/cfgapi.hpp>
 #include <utils/tenants.hpp>
 #include <service/daemon.hpp>
 #include <service/privileged_file.hpp>
@@ -107,31 +109,43 @@ std::atomic<bool> gre_broker_failed{false};
 std::atomic<bool> cli_broker_failed{false};
 std::atomic<bool> api_broker_failed{false};
 
+struct ProcessIdentity {
+    uid_t uid{};
+    gid_t gid{};
+};
+
+// Resolve the account that will own and be allowed to use local runtime sockets.
+std::optional<ProcessIdentity> lookup_process_identity(const std::string& user) {
+    long buffer_size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if(buffer_size < 0) buffer_size = 16384;
+
+    std::vector<char> buffer(static_cast<size_t>(buffer_size));
+    passwd entry {};
+    passwd* result = nullptr;
+    const int lookup_result = getpwnam_r(
+        user.c_str(), &entry, buffer.data(), buffer.size(), &result);
+    if(lookup_result != 0 || result == nullptr) {
+        errno = lookup_result != 0 ? lookup_result : ENOENT;
+        return std::nullopt;
+    }
+    return ProcessIdentity{entry.pw_uid, entry.pw_gid};
+}
+
 int drop_process_identity(const std::string& run_as) {
     if(geteuid() != 0) {
         errno = EPERM;
         return -1;
     }
 
-    long buffer_size = sysconf(_SC_GETPW_R_SIZE_MAX);
-    if(buffer_size < 0) {
-        buffer_size = 16384;
-    }
-    std::vector<char> buffer(static_cast<size_t>(buffer_size));
-    passwd entry{};
-    passwd* result = nullptr;
-    const int lookup_rc = getpwnam_r(run_as.c_str(), &entry, buffer.data(), buffer.size(), &result);
-    if(lookup_rc != 0 || result == nullptr) {
-        errno = lookup_rc != 0 ? lookup_rc : ENOENT;
-        return -1;
-    }
-    if(entry.pw_uid == 0) {
+    const auto identity = lookup_process_identity(run_as);
+    if(!identity) return -1;
+    if(identity->uid == 0) {
         errno = EINVAL;
         return -1;
     }
 
     try {
-        CfgFactory::get()->transfer_runtime_owner(entry.pw_uid, entry.pw_gid);
+        CfgFactory::get()->transfer_runtime_owner(identity->uid, identity->gid);
     }
     catch(const std::exception& error) {
         DaemonFactory::instance()->get_log().fat(
@@ -140,17 +154,37 @@ int drop_process_identity(const std::string& run_as) {
         return -1;
     }
 
-    if(initgroups(entry.pw_name, entry.pw_gid) != 0 ||
-       setgid(entry.pw_gid) != 0 ||
-       setuid(entry.pw_uid) != 0) {
+    if(initgroups(run_as.c_str(), identity->gid) != 0 ||
+       setgid(identity->gid) != 0 ||
+       setuid(identity->uid) != 0) {
         return -1;
     }
-    if(geteuid() != entry.pw_uid || getegid() != entry.pw_gid) {
+    if(geteuid() != identity->uid || getegid() != identity->gid) {
         errno = EPERM;
         return -1;
     }
 
     return 0;
+}
+
+// Keep the standard deployment path stable while isolating tenants and
+// parallel instances that explicitly select a different CLI port.
+std::string cli_socket_path(const unsigned int tenant_index, const int cli_port) {
+    const std::string prefix = ::geteuid() == 0
+        ? "/run/smithproxy-cli"
+        : "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
+    if(tenant_index != 0U) {
+        return prefix + "-tenant-" + std::to_string(tenant_index) + ".sock";
+    }
+    if(cli_port == 50000) return prefix + ".sock";
+    return prefix + "-port-" + std::to_string(cli_port) + ".sock";
+}
+
+// Reject paths that cannot be represented safely by a filesystem Unix socket.
+bool valid_cli_socket_path(const std::string& path) {
+    return !path.empty() && path.front() == '/' &&
+        path.size() < sizeof(sockaddr_un::sun_path) &&
+        path.find_first_of("\r\n") == std::string::npos;
 }
 
 std::optional<std::string> resolve_run_as(const std::optional<std::string>& command_line_user) {
@@ -162,7 +196,10 @@ std::optional<std::string> resolve_run_as(const std::optional<std::string>& comm
     return std::nullopt;
 }
 
-int prepare_cli_transport(const std::optional<std::string>& external_path) {
+int prepare_cli_transport(const std::optional<std::string>& external_path,
+                          const std::optional<std::string>& run_as,
+                          const std::optional<std::string>& public_socket,
+                          const bool console_enabled) {
     if(external_path) {
         return sx::comm::cli::prepare_external_ingress(*external_path);
     }
@@ -174,6 +211,22 @@ int prepare_cli_transport(const std::optional<std::string>& external_path) {
     plain.listen_port = static_cast<std::uint16_t>(config->cli_port);
     plain.listen_address = config->cli_address;
     plain.bind_interface = config->cli_bind_interface;
+
+    const auto identity = run_as
+        ? lookup_process_identity(*run_as)
+        : std::optional<ProcessIdentity>{ProcessIdentity{::geteuid(), ::getegid()}};
+    if(!identity) {
+        DaemonFactory::instance()->get_log().fat(
+            "cannot resolve CLI broker identity: %s", string_error().c_str());
+        return -1;
+    }
+
+    plain.unix_socket_path = public_socket.value_or(
+        cli_socket_path(config->tenant_index, config->cli_port));
+    plain.allowed_unix_uids = {0, identity->uid};
+    plain.unix_socket_owner = identity->uid;
+    plain.unix_socket_group = identity->gid;
+    plain.tcp_enabled = console_enabled;
 
     if(!config->cli_ssh_enabled) {
         return sx::comm::cli::start_internal_broker(std::move(plain));
@@ -215,7 +268,9 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                                  const std::optional<std::string>& comm_cli,
                                  const std::optional<std::string>& comm_api,
                                  const std::optional<std::string>& comm_webhook,
-                                 const std::optional<std::string>& comm_sift) {
+                                 const std::optional<std::string>& comm_sift,
+                                 const std::optional<std::string>& public_cli_socket,
+                                 const bool console_enabled) {
     auto const& log = DaemonFactory::instance()->get_log();
 
     if(sx::privsep::files::start_local_helper({config_file, daemon.pid_file}) != 0) {
@@ -243,7 +298,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    const int cli_result = prepare_cli_transport(comm_cli);
+    const int cli_result = prepare_cli_transport(comm_cli, run_as, public_cli_socket, console_enabled);
     if(cli_result != 0) {
         _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
@@ -251,7 +306,10 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    if(CfgFactory::get()->accept_api && sx::webserver::HttpSessions::has_api_keys()) {
+    // The broker must remain available for a credential that Core creates or
+    // rotates after startup. Until a key is published every request still
+    // fails authentication in HttpSessions.
+    if(CfgFactory::get()->http_api_enabled()) {
         const std::string api_address = sx::webserver::HttpSessions::loopback_only
             ? "127.0.0.1"
             : (sx::webserver::HttpSessions::bind_address.empty()
@@ -479,6 +537,8 @@ void print_stats() {
 
 void do_cleanup() {
 
+    sx::auth::stop_external_authentication();
+
     // this proven to be better idea than cleanup after exit() call
     CfgFactory::get()->cleanup();
 
@@ -640,6 +700,11 @@ void print_help() {
     std::cerr << "    --config-file, -c <filename> :  specify/override configuration file" << std::endl;
     std::cerr << "    --config-check-only, -o      :  perform configuration file check" << std::endl;
     std::cerr << "    --no-pidfile                 :  disable PID file management (for service managers)" << std::endl;
+    std::cerr << "    --no-gui                     :  disable GUI credentials and administrator entry points" << std::endl;
+    std::cerr << "    --no-api                     :  disable the complete HTTP API listener" << std::endl;
+    std::cerr << "    --console                    :  enable the legacy plaintext TCP console" << std::endl;
+    std::cerr << "    --no-console                 :  disable the legacy plaintext TCP console" << std::endl;
+    std::cerr << "    --cli-socket <path>          :  override the public CLI Unix socket path" << std::endl;
     std::cerr << "    --run-as <user>              :  drop core identity after starting privileged helper" << std::endl;
     std::cerr << "    --comm-gre <path>            :  use an external GRE comm broker" << std::endl;
     std::cerr << "    --comm-cli <path>            :  use an external CLI comm broker" << std::endl;
@@ -678,10 +743,6 @@ int main(int argc, char *argv[]) {
         std::getenv("SMITHPROXY_ARCHIVE_API_KEY") != nullptr;
     const bool archive_api_enabled =
         sx::webserver::HttpSessions::load_archive_key_from_environment();
-    const bool admin_api_requested =
-        std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE") != nullptr;
-    const bool admin_api_enabled =
-        sx::webserver::HttpSessions::load_admin_api_key_file_from_environment();
 
 #ifdef MEMPOOL_ALL
     if( CRYPTO_set_mem_functions(mempool_alloc, mempool_realloc, mempool_free) == 0) {
@@ -703,6 +764,11 @@ int main(int argc, char *argv[]) {
     constexpr int option_comm_sift = 1005;
     constexpr int option_no_pidfile = 1006;
     constexpr int option_comm_auth = 1007;
+    constexpr int option_no_gui = 1008;
+    constexpr int option_no_api = 1009;
+    constexpr int option_console = 1010;
+    constexpr int option_no_console = 1011;
+    constexpr int option_cli_socket = 1012;
     static struct option long_options[] =
             {
                     /* These options set a flag. */
@@ -723,6 +789,11 @@ int main(int argc, char *argv[]) {
                     {"comm-webhook", required_argument, nullptr, option_comm_webhook},
                     {"comm-sift", required_argument, nullptr, option_comm_sift},
                     {"comm-auth", required_argument, nullptr, option_comm_auth},
+                    {"no-gui", no_argument, nullptr, option_no_gui},
+                    {"no-api", no_argument, nullptr, option_no_api},
+                    {"console", no_argument, nullptr, option_console},
+                    {"no-console", no_argument, nullptr, option_no_console},
+                    {"cli-socket", required_argument, nullptr, option_cli_socket},
 
                     // multi-tenancy support: listening ports will be shifted by number 'i', while 't' controls logging, pidfile, etc.
                     // both, or none of them have to be set
@@ -747,6 +818,10 @@ int main(int argc, char *argv[]) {
     std::optional<std::string> command_line_comm_api;
     std::optional<std::string> command_line_comm_webhook;
     std::optional<std::string> command_line_comm_sift;
+    std::optional<std::string> command_line_cli_socket;
+    bool console_enabled = true;
+    bool console_option_seen = false;
+    bool no_console_option_seen = false;
 
     while(true) {
     /* getopt_long stores the option index here. */
@@ -797,6 +872,33 @@ int main(int argc, char *argv[]) {
 
             case option_no_pidfile:
                 this_daemon->pid_file_enabled = false;
+                break;
+
+            case option_no_gui:
+                CfgFactory::get()->gui_enabled = false;
+                break;
+
+            case option_no_api:
+                CfgFactory::get()->api_enabled = false;
+                break;
+
+            case option_console:
+                console_enabled = true;
+                console_option_seen = true;
+                break;
+
+            case option_no_console:
+                console_enabled = false;
+                no_console_option_seen = true;
+                break;
+
+            case option_cli_socket:
+                if(optarg == nullptr || !valid_cli_socket_path(optarg)) {
+                    std::cerr << "--cli-socket requires a bounded absolute Unix socket path"
+                              << std::endl;
+                    return EXIT_FAILURE;
+                }
+                command_line_cli_socket = optarg;
                 break;
 
             case option_comm_gre:
@@ -853,6 +955,11 @@ int main(int argc, char *argv[]) {
                 std::cerr << "unknown option: '" << (char)c << "'"<< std::endl;
                 return EXIT_FAILURE;
         }
+    }
+
+    if(console_option_seen && no_console_option_seen) {
+        std::cerr << "--console and --no-console cannot be used together" << std::endl;
+        return EXIT_FAILURE;
     }
 
     // set synchronous logger for the beginning
@@ -1048,15 +1155,6 @@ int main(int argc, char *argv[]) {
         log.event(ERR,
             "Privileged configuration archive API key rejected: expected 32-256 bytes");
     }
-    if(admin_api_enabled) {
-        log.event(INF, "Boot-scoped administrator API access enabled");
-    }
-    else if(admin_api_requested) {
-        log.event(ERR,
-            "Boot-scoped administrator API key rejected: expected an owned 0600 regular file "
-            "with 32-256 safe bytes");
-    }
-
     // Prove that required native runtime resources load before retiring any
     // legacy input. Check-only mode performs the same validation without writes.
     if(CONFIG_LOADED && CfgFactory::get()->using_native_archive()) {
@@ -1262,7 +1360,8 @@ int main(int argc, char *argv[]) {
     if(prepare_privilege_separation(*this_daemon, CfgFactory::get()->config_file, run_as,
                                     command_line_comm_gre, command_line_comm_cli,
                                     command_line_comm_api, command_line_comm_webhook,
-                                    command_line_comm_sift) != 0) {
+                                    command_line_comm_sift, command_line_cli_socket,
+                                    console_enabled) != 0) {
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
     }
@@ -1294,6 +1393,9 @@ int main(int argc, char *argv[]) {
         return std::string(hostname.data());
     }();
 
+    sx::auth::manage_external_authentication(
+        CfgFactory::get()->gui_enabled && CfgFactory::get()->api_enabled);
+
     // create utility threads
     SmithProxy::instance().create_log_writer_thread();
 
@@ -1317,13 +1419,11 @@ int main(int argc, char *argv[]) {
     SmithProxy::instance().create_dns_thread();
 
     auto start_api = [&]() {
-        if (CfgFactory::get()->accept_api) {
-
-            if (sx::webserver::HttpSessions::has_api_keys()) {
-                SmithProxy::instance().create_api_thread();
-            } else {
-                Log::get()->events().insert(ERR, "cannot start API server: key not set");
-            }
+        if(CfgFactory::get()->http_api_enabled()) {
+            // The listener may safely precede its runtime credential. Until
+            // Core publishes one, every authenticated endpoint rejects the
+            // request; a later credential file therefore needs no restart.
+            SmithProxy::instance().create_api_thread();
         }
     };
 

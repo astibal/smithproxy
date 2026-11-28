@@ -2,7 +2,10 @@
 #define HANDLERS_HPP_
 
 #include <memory>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <service/core/smithproxy.hpp>
 #include <service/httpd/httpd.hpp>
@@ -16,12 +19,73 @@ namespace sx::webserver {
 
     namespace authorized {
 
+        struct Actor {
+            std::string principal;
+            std::string authentication_method;
+        };
+
+        namespace detail {
+            inline Actor& active_actor() {
+                static thread_local Actor actor {"<unknown>", "unknown"};
+                return actor;
+            }
+        }
+
+        // Carries already authenticated audit identity through one synchronous
+        // responder call without exposing credentials to business handlers.
+        class ActorScope {
+        public:
+            explicit ActorScope(Actor actor)
+                : previous_(std::move(detail::active_actor())) {
+                detail::active_actor() = std::move(actor);
+            }
+            ActorScope(const ActorScope&) = delete;
+            ActorScope& operator=(const ActorScope&) = delete;
+            ~ActorScope() { detail::active_actor() = std::move(previous_); }
+
+        private:
+            Actor previous_;
+        };
+
         enum class Access {
+            authenticated,
             standard,
+            administrator,
             archive,
         };
 
         std::string client_address(MHD_Connection* mc);
+        // Resolves audit identity from an already validated browser session.
+        // Missing legacy metadata receives explicit non-secret fallback labels.
+        inline Actor session_actor(std::string_view auth_token) {
+            const auto token = std::string(auth_token);
+            auto principal = HttpSessions::table_value(
+                token, HttpSessions::ATT_PRINCIPAL);
+            auto authentication_method = HttpSessions::table_value(
+                token, HttpSessions::ATT_AUTHENTICATION_METHOD);
+            if(principal.empty()) principal = "authenticated-session";
+            if(authentication_method.empty()) authentication_method = "session";
+            return {std::move(principal), std::move(authentication_method)};
+        }
+
+        // API keys currently identify a credential class rather than a named
+        // administrator. Future key metadata can refine this identity here.
+        inline Actor api_key_actor() {
+            return {"api-key", "api_key"};
+        }
+
+        inline const Actor& current_actor() {
+            return detail::active_actor();
+        }
+
+        // Browser sessions must prove CSRF intent for every state-changing
+        // method. GET, HEAD and OPTIONS are the only safe methods here.
+        [[nodiscard]] inline bool request_requires_csrf_header(
+            std::string_view method) noexcept {
+            const bool reads_resource = method == "GET" || method == "HEAD";
+            const bool inspects_capabilities = method == "OPTIONS";
+            return !reads_resource && !inspects_capabilities;
+        }
 
         template<typename T>
         struct token_protected {
@@ -62,13 +126,28 @@ namespace sx::webserver::authorized {
         ret.response = {{"error", "access denied"}};
         ret.response_code = MHD_HTTP_UNAUTHORIZED;
 
+        // Browser sessions require both the requested capability and a valid
+        // CSRF pair before the business handler receives control.
         auto validate_and_call = [&](auto const& key, auto const& token) {
             // Validate CSRF first. An invalid request must not extend the
             // lifetime of a privileged archive capability as a side effect.
-            const bool archive_allowed = required_access_ == Access::archive
-                ? HttpSessions::validate_archive_tokens(key, token)
-                : HttpSessions::validate_tokens(key, token);
-            if (archive_allowed) {
+            bool allowed = false;
+            switch(required_access_) {
+                case Access::authenticated:
+                    allowed = HttpSessions::validate_tokens(key, token);
+                    break;
+                case Access::standard:
+                    allowed = HttpSessions::validate_standard_tokens(key, token);
+                    break;
+                case Access::administrator:
+                    allowed = HttpSessions::validate_admin_tokens(key, token);
+                    break;
+                case Access::archive:
+                    allowed = HttpSessions::validate_archive_tokens(key, token);
+                    break;
+            }
+            if (allowed) {
+                const ActorScope actor_scope(session_actor(key));
                 if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
                     ret = Func(conn, meth, req);
                 } else {
@@ -85,11 +164,26 @@ namespace sx::webserver::authorized {
             }
         };
 
+        // Header API keys carry capabilities directly and therefore establish
+        // a generic API-key audit identity instead of a browser principal.
         auto validate_api_key_and_call = [&](auto const& key) {
-            const bool allowed = required_access_ == Access::archive
-                ? HttpSessions::has_archive_key(key)
-                : HttpSessions::has_access_key(key);
+            bool allowed = false;
+            switch(required_access_) {
+                case Access::authenticated:
+                    allowed = HttpSessions::has_any_key(key);
+                    break;
+                case Access::standard:
+                    allowed = HttpSessions::has_standard_key(key);
+                    break;
+                case Access::administrator:
+                    allowed = HttpSessions::has_admin_key(key);
+                    break;
+                case Access::archive:
+                    allowed = HttpSessions::has_archive_key(key);
+                    break;
+            }
             if (allowed) {
+                const ActorScope actor_scope(api_key_actor());
                 if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
                     ret = Func(conn, meth, req);
                 } else {
@@ -120,8 +214,8 @@ namespace sx::webserver::authorized {
             if(not auth_cookie.empty()) {
                 std::string token_header = char_to_str(MHD_lookup_connection_value(conn, MHD_HEADER_KIND, HttpSessions::HEADER_CSRF_TOKEN));
 
-                // POST is required to have CSRF header
-                if(meth == "POST" and token_header.empty()) {
+                const bool csrf_required = request_requires_csrf_header(meth);
+                if(csrf_required and token_header.empty()) {
                     return std::nullopt;
                 }
                 else if(not token_header.empty()) {
