@@ -337,7 +337,7 @@ sx::admin::ChangeResult CfgFactory::enroll_administrator(
     }
 
     return create_administrator(
-        revision.current_id, *archive_hash, std::move(name), password);
+        revision.current_id, "sha256:" + *archive_hash, std::move(name), password);
 }
 
 sx::admin::ChangeResult CfgFactory::change_administrator_password(

@@ -2,6 +2,7 @@
 #include <service/admin/admin_config.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
+#include <service/daemon.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/httpd/login_throttle.hpp>
@@ -177,6 +178,10 @@ LoginResult answer_challenge(
     const auto result = CfgFactory::enroll_administrator(
         std::string(username), password->second);
     if(!result.ok()) {
+        DaemonFactory::instance()->get_log().event(
+            WAR,
+            "administrator enrollment failed for %.*s: %s",
+            static_cast<int>(username.size()), username.data(), result.detail.c_str());
         return result.status == ChangeStatus::persistence_error
             ? LoginResult{LoginStatus::unavailable, {}, {}, false, 0}
             : LoginResult{LoginStatus::rejected, {}, {}, false, 0};
@@ -186,6 +191,11 @@ LoginResult answer_challenge(
     // not report the completed enrollment as failed; replay still cannot
     // replace the newly created administrator.
     (void)reservation->commit();
+
+    DaemonFactory::instance()->get_log().event(
+        INF,
+        "administrator enrolled: %.*s",
+        static_cast<int>(username.size()), username.data());
 
     throttle.record_success(source, username);
     return {
