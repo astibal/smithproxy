@@ -221,10 +221,14 @@ int atomic_replace_from_fd(const std::string& path, int source) {
     if(directory < 0) return -1;
 
     mode_t mode = S_IRUSR | S_IWUSR | S_IRGRP;
+    uid_t owner = ::geteuid();
+    gid_t group = ::getegid();
     struct stat existing{};
     if(::fstatat(directory, target.filename().c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if(!S_ISREG(existing.st_mode)) { ::close(directory); errno = EINVAL; return -1; }
         mode = existing.st_mode & 0777;
+        owner = existing.st_uid;
+        group = existing.st_gid;
     } else if(errno != ENOENT) {
         const int saved = errno; ::close(directory); errno = saved; return -1;
     }
@@ -237,6 +241,11 @@ int atomic_replace_from_fd(const std::string& path, int source) {
                                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode);
     if(output < 0) { const int saved = errno; ::close(directory); errno = saved; return -1; }
     int result = copy_fd(source, output);
+    struct stat created{};
+    if(result == 0 && ::fstat(output, &created) != 0) result = -1;
+    const bool ownership_changed = result == 0 &&
+        (created.st_uid != owner || created.st_gid != group);
+    if(ownership_changed && ::fchown(output, owner, group) != 0) result = -1;
     if(result == 0 && ::fchmod(output, mode) != 0) result = -1;
     if(result == 0 && ::fsync(output) != 0) result = -1;
     int saved = errno;

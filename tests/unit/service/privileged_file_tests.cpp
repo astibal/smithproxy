@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -67,6 +68,9 @@ protected:
 
 TEST_F(PrivilegedFileTest, DirectConfigReadAndAtomicReplacement) {
     ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first\n"), 0);
+    struct stat original{};
+    ASSERT_EQ(::stat(targets_.config.c_str(), &original), 0);
+
     std::string content;
     ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "first\n");
@@ -79,6 +83,37 @@ TEST_F(PrivilegedFileTest, DirectConfigReadAndAtomicReplacement) {
     ASSERT_EQ(::stat(targets_.config.c_str(), &state), 0);
     EXPECT_TRUE(S_ISREG(state.st_mode));
     EXPECT_EQ(state.st_mode & 0777, 0640);
+    EXPECT_EQ(state.st_uid, original.st_uid);
+    EXPECT_EQ(state.st_gid, original.st_gid);
+}
+
+TEST_F(PrivilegedFileTest, AtomicReplacementPreservesRestrictiveMetadata) {
+    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first\n"), 0);
+    ASSERT_EQ(::chmod(targets_.config.c_str(), 0600), 0);
+
+    const int group_count = ::getgroups(0, nullptr);
+    ASSERT_GE(group_count, 0);
+    std::vector<gid_t> groups(static_cast<std::size_t>(group_count));
+    ASSERT_EQ(::getgroups(group_count, groups.data()), group_count);
+    const auto alternate_group = std::find_if(groups.begin(), groups.end(), [](gid_t group) {
+        return group != ::getegid();
+    });
+    if(alternate_group == groups.end()) GTEST_SKIP() << "no alternate supplementary group";
+    if(::chown(targets_.config.c_str(), static_cast<uid_t>(-1), *alternate_group) != 0) {
+        if(errno == EPERM || errno == EINVAL)
+            GTEST_SKIP() << "cannot assign alternate supplementary group";
+        FAIL() << "cannot assign alternate supplementary group: " << std::strerror(errno);
+    }
+
+    struct stat original{};
+    ASSERT_EQ(::stat(targets_.config.c_str(), &original), 0);
+    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "second\n"), 0);
+
+    struct stat replaced{};
+    ASSERT_EQ(::stat(targets_.config.c_str(), &replaced), 0);
+    EXPECT_EQ(replaced.st_mode & 0777, 0600);
+    EXPECT_EQ(replaced.st_uid, original.st_uid);
+    EXPECT_EQ(replaced.st_gid, original.st_gid);
 }
 
 TEST_F(PrivilegedFileTest, DirectReadRejectsSymlink) {
