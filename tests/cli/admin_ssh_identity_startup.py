@@ -190,7 +190,8 @@ def run(args):
             assert original != replacement
             assert b"Restart Smithproxy to activate it" in regenerated
         finally:
-            stop(process)
+            output = stop(process)
+        assert "invalid CfgTar resource path: gui.cfg" not in output
 
         locked = root / "locked"
         locked.mkdir()

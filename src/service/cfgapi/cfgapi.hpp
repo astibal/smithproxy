@@ -572,6 +572,10 @@ public:
     // configuration source.
     sx::cfg::CfgArchiveInfo archive_info();
 
+    // Read one optional root configuration document such as gui.cfg. Root
+    // configuration files are typed archive members, not generic resources.
+    std::optional<std::string> archive_config(std::string_view path);
+
     // Report whether the active source is the native archive rather than an
     // explicitly selected legacy source used during migration or tenant startup.
     bool using_native_archive() const;

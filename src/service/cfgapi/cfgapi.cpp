@@ -565,6 +565,25 @@ sx::cfg::CfgArchiveInfo CfgFactory::archive_info() {
     return config_archive_->info();
 }
 
+std::optional<std::string> CfgFactory::archive_config(const std::string_view path) {
+    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
+    if(!config_archive_ || !config_archive_->is_cftar()) return std::nullopt;
+
+    const auto schema = sx::cfg::smithproxy_schema();
+    const bool root_path = path.find('/') == std::string_view::npos;
+    const bool config_extension =
+        path.size() > 4U && path.substr(path.size() - 4U) == ".cfg";
+    const bool control_config =
+        path == schema.main_config || path == schema.startup_config;
+    if(!root_path || !config_extension || control_config || !schema.allows(path)) {
+        throw sx::cfg::CfgTarError("invalid root configuration path: " + std::string(path));
+    }
+
+    const auto& archive = config_archive_->archive();
+    if(!archive.contains(path)) return std::nullopt;
+    return archive.at(path).data;
+}
+
 bool CfgFactory::using_native_archive() const {
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     return config_archive_ && config_archive_->is_cftar();

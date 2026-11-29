@@ -81,9 +81,11 @@ ExternalAuthenticationPolicy load_policy() {
     policy.admin_socket_path = default_admin_socket_path(tenant_index);
     if(CfgFactory::get()->using_native_archive()) {
         try {
-            const auto resource = CfgFactory::get()->resolve_resource("gui.cfg", {});
-            policy.runtime_credentials =
-                parse_gui_runtime_credentials(resource.content(), tenant_index);
+            const auto gui_config = CfgFactory::get()->archive_config("gui.cfg");
+            if(gui_config) {
+                policy.runtime_credentials =
+                    parse_gui_runtime_credentials(*gui_config, tenant_index);
+            }
         }
         catch(const std::exception& error) {
             DaemonFactory::instance()->get_log().event(
