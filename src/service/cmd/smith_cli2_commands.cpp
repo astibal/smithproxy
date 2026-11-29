@@ -583,6 +583,16 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
                    }})
         .handler([](libcli2::Context& context, const libcli2::Invocation& invocation) {
             if(invocation.arguments.size() != 1U) return -1;
+            const auto& administrator = invocation.arguments.front();
+            const auto administrators = CfgFactory::administrator_config();
+            if(administrators.find(administrator)) {
+                context.print(
+                    libcli2::Style::error,
+                    "Administrator already exists with a configured password. "
+                    "Use the administrator password-change operation instead.");
+                return -1;
+            }
+
             const auto revision = CfgFactory::board()->revision_state();
             const bool running_config_unsaved = revision.unsaved;
             const bool restart_required = CfgFactory::get()->startup_archive_pending();
@@ -597,7 +607,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
                 return -1;
             }
             auto issued = sx::webserver::AdminEnrollmentStore::instance().issue(
-                invocation.arguments.front());
+                administrator);
             if(!issued) {
                 context.print(libcli2::Style::error,
                               "Cannot issue administrator enrollment token; "
@@ -610,7 +620,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             context.print(d.warning("Expires in 10 minutes and will not be shown again."));
             Log::get()->events().insert(
                 NOT, "administrator enrollment capability issued for %s",
-                invocation.arguments.front().c_str());
+                administrator.c_str());
             return 0;
         });
 
