@@ -90,6 +90,7 @@
 #include <service/network_context.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
+#include <service/cli/ssh_identity.hpp>
 #include <service/api/api_broker.hpp>
 #include <service/auth/broker_client.hpp>
 #include <service/webhook/webhook_broker.hpp>
@@ -196,6 +197,62 @@ std::optional<std::string> resolve_run_as(const std::optional<std::string>& comm
     return std::nullopt;
 }
 
+struct AdminHostKeyResult {
+    std::optional<std::string> content;
+    std::string error;
+    bool created = false;
+};
+
+// Load the stable SSH server identity or publish it once through the same
+// Core-owned CFtar transaction boundary as every other managed resource.
+AdminHostKeyResult load_or_create_admin_host_key(const std::shared_ptr<CfgFactory>& config) {
+    try {
+        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
+        if(resource.is_native()) return {resource.content(), {}, false};
+    }
+    catch(const std::exception&) {
+        // A missing key is the expected first-start condition.
+    }
+
+    auto generated = sx::comm::cli::generate_admin_host_key();
+    if(!generated) {
+        return {{}, "Ed25519 key generation failed", false};
+    }
+
+    const auto write = CfgFactory::create_archive_resource_if_missing(
+        sx::comm::cli::admin_host_key, std::move(*generated));
+    if(!write.ok()) {
+        const auto detail = write.detail.empty()
+            ? "native configuration archive publication failed"
+            : write.detail;
+        return {{}, detail, false};
+    }
+
+    try {
+        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
+        if(resource.is_native()) return {resource.content(), {}, true};
+    }
+    catch(const std::exception& error) {
+        return {{}, error.what(), false};
+    }
+    return {{}, "published host key is not a native resource", false};
+}
+
+// Optional administrative SSH must never prevent the proxy data plane from
+// starting. Keep both the persistent event and foreground startup output clear.
+int start_cli_without_ssh(sx::comm::cli::BrokerConfig plain,
+                          const std::string& reason) {
+    DaemonFactory::instance()->get_log().err(
+        "administrative SSH disabled: %s", reason.c_str());
+    Log::get()->events().insert(
+        WAR,
+        "Administrative SSH did not start: %s; the proxy continues without SSH administration",
+        reason.c_str());
+    std::cerr << "Warning: proxy started without administrative SSH: "
+              << reason << '.' << std::endl;
+    return sx::comm::cli::start_internal_broker(std::move(plain));
+}
+
 int prepare_cli_transport(const std::optional<std::string>& external_path,
                           const std::optional<std::string>& run_as,
                           const std::optional<std::string>& public_socket,
@@ -249,20 +306,23 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
         return -1;
     }
 
-    try {
-        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
-        if(!resource.is_native()) {
-            errno = ENOENT;
-            return -1;
-        }
-
-        ssh.host_key_pem = resource.content();
-    } catch(const std::exception& error) {
-        DaemonFactory::instance()->get_log().fat(
-            "cannot load administrative SSH host key: %s", error.what());
-        errno = EINVAL;
-        return -1;
+    auto host_key = load_or_create_admin_host_key(config);
+    if(!host_key.content) {
+        return start_cli_without_ssh(std::move(plain), host_key.error);
     }
+    if(!sx::comm::cli::valid_admin_host_key(*host_key.content)) {
+        return start_cli_without_ssh(
+            std::move(plain),
+            "the configured host key is not a valid Ed25519 private key");
+    }
+    if(host_key.created) {
+        DaemonFactory::instance()->get_log().noti(
+            "generated and stored the administrative SSH Ed25519 host key");
+        Log::get()->events().insert(
+            NOT, "Administrative SSH host key generated on first SSH startup");
+    }
+
+    ssh.host_key_pem = std::move(*host_key.content);
 
     return sx::comm::cli::start_internal_broker(std::move(plain), &ssh);
 }

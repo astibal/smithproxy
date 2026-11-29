@@ -254,6 +254,12 @@ public:
         std::string path,
         std::optional<std::string> content,
         bool executable = false);
+    // Atomically install a Core-owned runtime resource without replacing an
+    // identity that another startup path may have published first.
+    static sx::cfg::ResourceWriteResult create_archive_resource_if_missing(
+        std::string path,
+        std::string content,
+        bool executable = false);
     // Expose typed administrator operations without granting callers raw
     // archive or filesystem write capabilities.
     static sx::admin::Admins administrator_config();

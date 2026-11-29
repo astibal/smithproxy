@@ -232,6 +232,50 @@ sx::cfg::ResourceWriteResult CfgFactory::write_archive_resource(
                         std::move(path), std::move(content), executable);
 }
 
+sx::cfg::ResourceWriteResult CfgFactory::create_archive_resource_if_missing(
+    std::string path,
+    std::string content,
+    bool executable) {
+    auto factory = get();
+    if(!factory->using_native_archive()) {
+        return {
+            sx::cfg::ResourceWriteStatus::native_unavailable,
+            board()->revision_state(),
+            {},
+            "native configuration archive is unavailable",
+        };
+    }
+
+    const auto revision = board()->revision_state();
+    const auto archive_hash = sx::crypto::sha256(factory->archive_storage_.current());
+    if(!archive_hash) {
+        return {
+            sx::cfg::ResourceWriteStatus::write_failed,
+            revision,
+            {},
+            "configuration archive hash is unavailable",
+        };
+    }
+
+    sx::cfg::CfgResourceWriter writer({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return writer.transform(
+        revision.current_id,
+        "sha256:" + *archive_hash,
+        std::move(path),
+        [content = std::move(content)](const std::optional<std::string>& current) mutable {
+            if(current) {
+                return sx::cfg::ResourceTransformResult{
+                    sx::cfg::ResourceTransformAction::unchanged, {}, {}};
+            }
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace, std::move(content), {}};
+        },
+        executable,
+        sx::cfg::ResourceActivation::immediate);
+}
+
 // Admin configuration uses the same archive storage, write gate and revision
 // boundary as every other Core-owned native resource.
 sx::admin::Admins CfgFactory::administrator_config() {

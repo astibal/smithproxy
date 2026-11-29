@@ -1623,13 +1623,16 @@ if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy PRIVATE USE_LIBSSH)
     target_sources(smithproxy PRIVATE
             src/service/cli/auth_socket_client.cpp
+            src/service/cli/ssh_identity.cpp
             src/service/cli/ssh_cli.cpp
             src/proxy/ssh/sshmitm.cpp
             src/proxy/ssh/sshstream.cpp)
     target_link_libraries(smithproxy LibSSH::LibSSH)
     if(TARGET sx_gtests)
         target_sources(sx_gtests PRIVATE
+                src/service/cli/ssh_identity.cpp
                 src/proxy/ssh/sshmitm.cpp
+                tests/unit/service/cli/ssh_identity_tests.cpp
                 tests/unit/proxy/ssh/sshmitm_test.cpp)
         target_link_libraries(sx_gtests LibSSH::LibSSH)
     endif()
