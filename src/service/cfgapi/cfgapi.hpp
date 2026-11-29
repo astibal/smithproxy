@@ -198,7 +198,7 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1054;
+    constexpr static inline const int SCHEMA_VERSION  = 1055;
 
     static inline std::atomic_bool LOAD_ERRORS = false;
     static constexpr std::string_view CT_UNAVAILABLE_WARNING =
@@ -315,7 +315,11 @@ public:
         std::string description);
     sx::cfg::tx::Result<sx::cfg::tx::Prepared> prepare_operations(
         sx::cfg::tx::Transaction& transaction,
-        std::vector<sx::cfg::tx::Op> operations);
+        std::vector<sx::cfg::tx::Op> operations,
+        bool allow_cli_password_change = false);
+    static std::optional<sx::cfg::tx::Issue> prepare_cli_enable_password_change(
+        std::vector<sx::cfg::tx::Op>& operations,
+        bool allowed);
     [[nodiscard]] libconfig::Setting const* new_entry_prototype(
         std::string_view path) const;
     static libconfig::Setting& cfg_root() { return get()->cfgapi.getRoot(); }
@@ -638,6 +642,7 @@ public:
 
     bool upgrade_and_save();
     bool upgrade_schema(int upgrade_to_num);
+    bool upgrade_to_1055();
 
     bool upgrade_by_version(std::string const& from);
     bool upgrade_to_0_9_23();

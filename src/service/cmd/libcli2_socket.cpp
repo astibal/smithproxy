@@ -1,4 +1,6 @@
 #include "libcli2_socket.hpp"
+
+#include <utils/crypto.hpp>
 #include "cli_socket_io.hpp"
 
 #include <algorithm>
@@ -289,7 +291,9 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
             else {
                 std::string password;
                 if (!editor.read_line("Password: ", password, false)) break;
-                if (password == options.enable_password) context.privilege = 15;
+                if (sx::crypto::password_matches(password, options.enable_password)) {
+                    context.privilege = 15;
+                }
                 else sx::cli::write_all(transport, context.decor().error("Access denied") + "\r\n");
             }
             continue;

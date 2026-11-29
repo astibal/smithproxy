@@ -306,7 +306,8 @@ namespace sx::webserver::dispatchers {
             auto* handler = new Http_Responder(
                 "POST",
                 path,
-                authorized::token_protected<Http_JsonResponseParams>(callback));
+                authorized::token_protected<Http_JsonResponseParams>(
+                    callback, authorized::Access::administrator));
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }

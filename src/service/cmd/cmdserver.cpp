@@ -226,7 +226,8 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.telnet = metadata.transport == sx::comm::cli::Transport::telnet;
     options.banner = "--==[ Smithproxy command line utility ]==--";
     options.enable_password = std::move(enable_password);
-    options.config_access = make_smithproxy_config_access(cli_id());
+    options.config_access = make_smithproxy_config_access(
+        cli_id(), !metadata.authenticated_user.empty());
     options.prompt = prompt;
     options.regular = regular;
     options.register_commands = [](libcli2::Cli& cli) {
