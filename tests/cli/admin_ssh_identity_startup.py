@@ -127,6 +127,15 @@ def confirmed_cli_command(path, command, answer):
         return output + read_available(client, 0.5)
 
 
+def cli_command(path, command):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(0.2)
+        client.connect(path)
+        read_available(client)
+        client.sendall(command.encode() + b"\r\n")
+        return read_available(client, 0.5)
+
+
 def launch(binary, archive, runtime, cli_socket):
     return subprocess.Popen(
         [str(binary), "--config-file", str(archive), "--no-api", "--no-console",
@@ -169,6 +178,30 @@ def run(args):
                 [str(cftar), "list", str(writable_archive)],
                 check=True, capture_output=True, text=True).stdout
             assert "pki/admin/ssh/hostkeys/ed25519" in listed
+
+            admin_auth = cli_command(
+                str(writable_cli), "diag sys admin-auth status")
+            assert b"Administrator authentication listener:" in admin_auth, admin_auth
+            assert b"provider running: yes" in admin_auth, admin_auth
+            assert b"socket path: /run/smithproxy/admin-auth.sock" in admin_auth, admin_auth
+            assert b"socket listening:" in admin_auth, admin_auth
+
+            credentials = cli_command(
+                str(writable_cli), "diag sys runtime-credentials status")
+            assert b"Runtime credential workers:" in credentials
+            assert b"Management API credential:" in credentials
+            assert b"Gateway credential:" in credentials
+            assert b"current generation present:" in credentials
+            assert b"previous generation present:" in credentials
+
+            ssh_status = cli_command(str(writable_cli), "diag sys ssh status")
+            assert b"Administrative SSH listener:" in ssh_status
+            assert b"configured: yes" in ssh_status
+            assert f"effective port: {writable_port}".encode() in ssh_status
+            assert b"host key present: yes" in ssh_status
+            assert b"host key valid: yes" in ssh_status
+            assert b"authentication failures:" in ssh_status
+            assert b"worker start failures:" in ssh_status
 
             get_key = [
                 str(cftar), "get", str(writable_archive),

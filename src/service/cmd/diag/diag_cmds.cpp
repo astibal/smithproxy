@@ -73,6 +73,8 @@
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
 #include <service/api/api_broker.hpp>
+#include <service/auth/external_authentication.hpp>
+#include <service/cli/ssh_identity.hpp>
 #include <service/webhook/webhook_broker.hpp>
 #include <service/http/async_request.hpp>
 #include <service/http/webhooks.hpp>
@@ -1349,6 +1351,113 @@ int cli_diag_sys_cli_stats(DiagCli* cli, const char* command,
     } else {
         output << "  pid: " << sx::comm::cli::internal_broker_pid() << "\n";
         append_stream_broker_stats(output, sx::comm::cli::stats());
+    }
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+const char* yes_no(const bool value) {
+    return value ? "yes" : "no";
+}
+
+// Render one credential worker without exposing either accepted generation.
+void append_runtime_credential_diagnostics(
+    std::ostringstream& output,
+    const char* name,
+    const sx::auth::RuntimeCredentialDiagnostics& diagnostics) {
+    output << name << ":\n"
+           << "  enabled: " << yes_no(diagnostics.enabled) << "\n"
+           << "  worker running: " << yes_no(diagnostics.worker_running) << "\n"
+           << "  current path: " << diagnostics.current_path.string() << "\n"
+           << "  current generation present: "
+           << yes_no(diagnostics.current_present) << "\n"
+           << "  previous path: " << diagnostics.previous_path.string() << "\n"
+           << "  previous generation present: "
+           << yes_no(diagnostics.previous_present) << "\n";
+}
+
+int cli_diag_sys_admin_auth_status(DiagCli* cli, const char* command,
+                                   char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto diagnostics = sx::auth::external_authentication_diagnostics();
+
+    std::ostringstream output;
+    output << "Administrator authentication listener:\n"
+           << "  provider running: " << yes_no(diagnostics.provider_running) << "\n"
+           << "  socket path: " << diagnostics.socket_path.string() << "\n"
+           << "  socket listening: " << yes_no(diagnostics.socket_running) << "\n"
+           << "  invalid requests: " << diagnostics.invalid_socket_requests;
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_runtime_credentials_status(DiagCli* cli, const char* command,
+                                            char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto diagnostics = sx::auth::external_authentication_diagnostics();
+
+    std::ostringstream output;
+    output << "Runtime credential workers:\n"
+           << "  provider running: " << yes_no(diagnostics.provider_running) << "\n";
+    append_runtime_credential_diagnostics(
+        output, "Management API credential", diagnostics.management_api);
+    append_runtime_credential_diagnostics(
+        output, "Gateway credential", diagnostics.gateway);
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_ssh_status(DiagCli* cli, const char* command,
+                            char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto config = CfgFactory::get();
+    const auto broker_pid = sx::comm::cli::internal_broker_pid();
+    const auto broker_stats = sx::comm::cli::stats();
+    const auto effective_port = config->cli_ssh.port_base + config->tenant_index;
+
+    bool host_key_present = false;
+    bool host_key_valid = false;
+    std::string host_key_error;
+    try {
+        const auto resource = config->resolve_resource(
+            sx::comm::cli::admin_host_key, "");
+        host_key_present = resource.is_native();
+        host_key_valid = host_key_present &&
+            sx::comm::cli::valid_admin_host_key(resource.content());
+    }
+    catch(const std::exception& error) {
+        host_key_error = error.what();
+    }
+
+    std::ostringstream output;
+    output << "Administrative SSH listener:\n"
+           << "  configured: " << yes_no(config->cli_ssh_enabled) << "\n"
+           << "  broker mode: "
+           << (sx::comm::cli::uses_external_broker() ? "external" : "internal") << "\n"
+           << "  broker pid: " << broker_pid << "\n"
+           << "  listen address: " << config->cli_ssh.listen_address << "\n"
+           << "  effective port: " << effective_port << "\n"
+           << "  bind interface: "
+           << (config->cli_ssh.bind_interface.empty()
+               ? "any" : config->cli_ssh.bind_interface) << "\n"
+           << "  host key resource: " << sx::comm::cli::admin_host_key << "\n"
+           << "  host key present: " << yes_no(host_key_present) << "\n"
+           << "  host key valid: " << yes_no(host_key_valid) << "\n"
+           << "  maximum sessions: " << config->cli_ssh.max_sessions << "\n"
+           << "  maximum sessions per IP: "
+           << config->cli_ssh.max_sessions_per_ip << "\n"
+           << "  authentication failures: "
+           << broker_stats.exceptions.ssh_authentication_failed << "\n"
+           << "  session failures: "
+           << broker_stats.exceptions.ssh_session_failed << "\n"
+           << "  listener failures: "
+           << broker_stats.exceptions.ssh_listener_failed << "\n"
+           << "  worker start failures: "
+           << broker_stats.exceptions.ssh_worker_start_failed;
+    if(!host_key_error.empty()) {
+        output << "\n  host key detail: " << host_key_error;
     }
     cli_print(cli, "%s", output.str().c_str());
     return CLI_OK;
@@ -3497,6 +3606,12 @@ void register_diags(libcli2::Cli& native) {
             diag_register_command(cli, diag_sys_gre, "stats", cli_diag_sys_gre_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display GRE transport and broker statistics");
         auto diag_sys_cli = diag_register_command(cli, diag_sys, "cli", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "CLI communication broker diagnostics");
             diag_register_command(cli, diag_sys_cli, "stats", cli_diag_sys_cli_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display CLI broker statistics");
+        auto diag_sys_admin_auth = diag_register_command(cli, diag_sys, "admin-auth", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrator authentication listener diagnostics");
+            diag_register_command(cli, diag_sys_admin_auth, "status", cli_diag_sys_admin_auth_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display administrator authentication socket status");
+        auto diag_sys_runtime_credentials = diag_register_command(cli, diag_sys, "runtime-credentials", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "runtime credential worker diagnostics");
+            diag_register_command(cli, diag_sys_runtime_credentials, "status", cli_diag_sys_runtime_credentials_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display runtime credential worker and generation status");
+        auto diag_sys_ssh = diag_register_command(cli, diag_sys, "ssh", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrative SSH listener diagnostics");
+            diag_register_command(cli, diag_sys_ssh, "status", cli_diag_sys_ssh_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display administrative SSH configuration and listener failures");
         auto diag_sys_api = diag_register_command(cli, diag_sys, "api", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "API communication broker diagnostics");
             diag_register_command(cli, diag_sys_api, "stats", cli_diag_sys_api_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display API broker statistics");
         auto diag_sys_webhook = diag_register_command(cli, diag_sys, "webhook", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "webhook communication broker diagnostics");

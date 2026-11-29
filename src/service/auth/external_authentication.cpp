@@ -184,6 +184,35 @@ public:
         gateway_credential_.stop();
     }
 
+    [[nodiscard]] ExternalAuthenticationDiagnostics diagnostics() const {
+        // Inspect generation inodes without following a substituted symlink.
+        const auto generation_present = [](const std::filesystem::path& path) {
+            struct stat metadata {};
+            return ::lstat(path.c_str(), &metadata) == 0 &&
+                S_ISREG(metadata.st_mode);
+        };
+        const auto credential = [&generation_present](const RuntimeCredentialSpec& spec) {
+            RuntimeCredentialDiagnostics result;
+            result.enabled = spec.enabled;
+            result.worker_running = true;
+            result.current_path = spec.current_path;
+            result.previous_path = spec.previous_path;
+            result.current_present = generation_present(spec.current_path);
+            result.previous_present = generation_present(spec.previous_path);
+            return result;
+        };
+
+        ExternalAuthenticationDiagnostics result;
+        result.provider_running = true;
+        result.socket_path = policy_.admin_socket_path;
+        result.socket_running = admin_auth_socket_.running();
+        result.invalid_socket_requests = admin_auth_socket_.invalid_requests();
+        result.management_api = credential(
+            policy_.runtime_credentials.management_api);
+        result.gateway = credential(policy_.runtime_credentials.gateway);
+        return result;
+    }
+
 private:
     ExternalAuthenticationPolicy policy_;
     RuntimeCredentialPair management_api_credential_;
@@ -229,6 +258,15 @@ void stop_external_authentication() noexcept {
         auto lock = std::scoped_lock(manager_mutex);
         active = std::move(provider);
     }
+}
+
+ExternalAuthenticationDiagnostics external_authentication_diagnostics() {
+    auto lock = std::scoped_lock(manager_mutex);
+    if(provider) return provider->diagnostics();
+
+    ExternalAuthenticationDiagnostics result;
+    result.socket_path = admin_auth_socket_path(CfgFactory::get()->tenant_index);
+    return result;
 }
 
 } // namespace sx::auth

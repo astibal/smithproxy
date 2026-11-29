@@ -1,9 +1,28 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <sys/types.h>
 
 namespace sx::auth {
+
+struct RuntimeCredentialDiagnostics {
+    bool enabled {false};
+    bool worker_running {false};
+    std::filesystem::path current_path;
+    std::filesystem::path previous_path;
+    bool current_present {false};
+    bool previous_present {false};
+};
+
+struct ExternalAuthenticationDiagnostics {
+    bool provider_running {false};
+    std::filesystem::path socket_path;
+    bool socket_running {false};
+    std::uint64_t invalid_socket_requests {0};
+    RuntimeCredentialDiagnostics management_api;
+    RuntimeCredentialDiagnostics gateway;
+};
 
 // Return the tenant-aware local endpoint shared by Core and the SSH frontend.
 std::filesystem::path admin_auth_socket_path(unsigned int tenant_index);
@@ -23,5 +42,9 @@ void manage_external_authentication(bool gui_enabled = true);
 // Stops every external authentication worker before configuration and crypto
 // services are dismantled. Repeated calls are harmless.
 void stop_external_authentication() noexcept;
+
+// Returns a secret-free process snapshot for CLI diagnostics. Paths and
+// generation presence are reported, never credential contents.
+ExternalAuthenticationDiagnostics external_authentication_diagnostics();
 
 } // namespace sx::auth
