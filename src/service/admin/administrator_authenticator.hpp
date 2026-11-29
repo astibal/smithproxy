@@ -30,4 +30,7 @@ LoginResult authenticate(
     std::string_view username,
     std::string_view password);
 
+// Reports whether system-account administrator login is available at runtime.
+bool pam_login_available();
+
 } // namespace sx::admin

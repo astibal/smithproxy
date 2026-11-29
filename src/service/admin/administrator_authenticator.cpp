@@ -22,6 +22,14 @@ struct PamCredentials {
 
 } // namespace
 
+bool pam_login_available() {
+#ifdef USE_PAM
+    return sx::webserver::HttpSessions::pam_login_enabled();
+#else
+    return false;
+#endif
+}
+
 LoginResult authenticate(
     const std::string_view source,
     const std::string_view username,
@@ -64,8 +72,7 @@ LoginResult authenticate(
 
     const bool password_is_pam_managed =
         managed_status == AuthenticationStatus::pam_managed;
-    [[maybe_unused]] const bool pam_enabled =
-        sx::webserver::HttpSessions::pam_login_enabled();
+    const bool pam_enabled = pam_login_available();
     std::string administrator_group;
     {
         const auto guard = std::scoped_lock(CfgFactory::lock());

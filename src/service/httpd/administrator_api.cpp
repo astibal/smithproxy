@@ -1,7 +1,8 @@
 #include "administrator_api.hpp"
 
-#include <service/cfgapi/cfgapi.hpp>
+#include <service/admin/administrator_authenticator.hpp>
 #include <service/admin/cli_tickets.hpp>
+#include <service/cfgapi/cfgapi.hpp>
 #include <service/cmd/cmdserver.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
@@ -254,6 +255,7 @@ Http_JsonResponseParams administrator_collection(
             {"revision", revision.current_id},
             {"content_hash", archive.content_hash},
             {"restart_required", CfgFactory::get()->startup_archive_pending()},
+            {"pam_login_available", sx::admin::pam_login_available()},
             {"administrators", std::move(administrators)},
         };
         return response;
