@@ -110,6 +110,75 @@ TEST(CfgValue, ExtendedLocalDestinationProtectionIsBoolean) {
     EXPECT_FALSE(value->get().value_filter().back()("invalid").accepted());
 }
 
+TEST(CfgValue, CertificateStatusTtlsMatchTheirRuntimeIntegerRange) {
+    for(const auto* path : {
+            "settings.ssl_ocsp_status_ttl",
+            "settings.ssl_crl_status_ttl",
+        }) {
+        const auto value = CfgValueHelp::get().find(path);
+        ASSERT_TRUE(value) << path;
+
+        const auto& validate = value->get().value_filter().back();
+        EXPECT_TRUE(validate("0").accepted()) << path;
+        EXPECT_TRUE(validate("2147483647").accepted()) << path;
+        EXPECT_FALSE(validate("-1").accepted()) << path;
+        EXPECT_FALSE(validate("2147483648").accepted()) << path;
+    }
+}
+
+TEST(CfgValue, WebhookIntervalsMatchTheirRuntimeIntegerRange) {
+    for(const auto* path : {
+            "settings.webhook.ping_interval",
+            "settings.webhook.nbr_update_interval",
+            "settings.webhook.nbr_tag_refresh_age",
+        }) {
+        const auto value = CfgValueHelp::get().find(path);
+        ASSERT_TRUE(value) << path;
+
+        const auto& validate = value->get().value_filter().back();
+        EXPECT_TRUE(validate("0").accepted()) << path;
+        EXPECT_TRUE(validate("2147483647").accepted()) << path;
+        EXPECT_FALSE(validate("-1").accepted()) << path;
+        EXPECT_FALSE(validate("2147483648").accepted()) << path;
+    }
+}
+
+TEST(CfgValue, HttpSessionTimeoutMatchesItsRuntimeIntegerRange) {
+    const auto value = CfgValueHelp::get().find("settings.http_api.key_timeout");
+    ASSERT_TRUE(value);
+
+    const auto& validate = value->get().value_filter().back();
+    EXPECT_TRUE(validate("1").accepted());
+    EXPECT_TRUE(validate("4294967295").accepted());
+    EXPECT_FALSE(validate("0").accepted());
+    EXPECT_FALSE(validate("4294967296").accepted());
+}
+
+TEST(CfgValue, RuntimeTuningFieldsAreRegisteredWithExactBounds) {
+    struct ExpectedBounds {
+        const char* path;
+        const char* minimum;
+        const char* maximum;
+        const char* below;
+        const char* above;
+    };
+
+    for(const auto& expected : std::vector<ExpectedBounds>{
+            {"settings.tuning.host_open_timeout", "0", "65535", "-1", "65536"},
+            {"settings.tuning.host_idle_timeout", "0", "65535", "-1", "65536"},
+            {"settings.tuning.nbr_cache_size", "1", "2147483647", "0", "2147483648"},
+        }) {
+        const auto value = CfgValueHelp::get().find(expected.path);
+        ASSERT_TRUE(value) << expected.path;
+
+        const auto& validate = value->get().value_filter().back();
+        EXPECT_TRUE(validate(expected.minimum).accepted()) << expected.path;
+        EXPECT_TRUE(validate(expected.maximum).accepted()) << expected.path;
+        EXPECT_FALSE(validate(expected.below).accepted()) << expected.path;
+        EXPECT_FALSE(validate(expected.above).accepted()) << expected.path;
+    }
+}
+
 TEST(CfgFactorySerialization, LargeConfigurationCannotBlockOnPipeCapacity) {
     libconfig::Config config;
     auto& entries = config.getRoot().add("entries", libconfig::Setting::TypeList);

@@ -37,6 +37,7 @@
     which carries forward this exception.
 */
 #include <algorithm>
+#include <climits>
 #include <libgen.h>
 
 #include <service/cfgapi/cfgvalue.hpp>
@@ -301,14 +302,14 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_BOOL);
 
 
-    add("settings.ssl_ocsp_status_ttl", "obsoleted - hardcoded TTL for OCSP response validity")
+    add("settings.ssl_ocsp_status_ttl", "OCSP response validity in seconds")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_NONE);
+            .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
 
-    add("settings.ssl_crl_status_ttl", "obsoleted - hardcoded TTL for downloaded CRL files")
+    add("settings.ssl_crl_status_ttl", "downloaded CRL validity in seconds")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_NONE);
+            .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
 
     add("settings.log_level", "default file logging verbosity level")
@@ -384,10 +385,10 @@ void CfgValueHelp::init() {
     add("settings.write_payload_file_suffix", "packet dumps file suffix")
         .help_quick("dump filename suffix");
 
-    add("settings.write_pcap_single_quota", "on how many bytes roll over pcap_single file (0 means never)")
-            .help_quick("<number>")
+    add("settings.write_pcap_single_quota", "pcap_single rollover size in MiB (0 means never)")
+            .help_quick("<MiB>")
             .may_be_empty(false)
-            .value_filter(VALUE_UINT_RANGE<0LL, LLONG_MAX>); //10M
+            .value_filter(VALUE_UINT_RANGE<0LL, cfgapi_detail::maximum_capture_quota_mib>);
 
     add("settings.tuning", "** tune selected internals");
     // Accept removed thread-spray knobs so older configuration files keep
@@ -425,6 +426,15 @@ void CfgValueHelp::init() {
     add("settings.tuning.tls_write_chunk", "maximum plaintext bytes offered to one SSL_write")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1024,1048576>);
+    add("settings.tuning.host_open_timeout", "connection open timeout in seconds")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<0,65535>);
+    add("settings.tuning.host_idle_timeout", "idle connection timeout in seconds")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<0,65535>);
+    add("settings.tuning.nbr_cache_size", "maximum number of cached neighbors")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1,INT_MAX>);
 
 
 
@@ -467,7 +477,7 @@ void CfgValueHelp::init() {
     add("settings.http_api.key_timeout", "Expiration timeout for session tokens")
             .help_quick("<positive integer>: ttl in seconds")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_UINT_NZ);
+            .value_filter(VALUE_UINT_RANGE<1LL, 4294967295LL>);
 
     add("settings.http_api.port", "TCP port for API HTTPS access")
             .help_quick("<number>: port number (default: 55555)")
@@ -590,17 +600,17 @@ void CfgValueHelp::init() {
     add("settings.webhook.ping_interval", "send ping + info each <interval> seconds")
             .help_quick("<int>: set custom value - not recommended (default: 120s)")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_UINT);
+            .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
     add("settings.webhook.nbr_update_interval", "send neighbor update each <interval> seconds")
             .help_quick("<int>: set custom value - not recommended (default: 120s)")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_UINT);
+            .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
     add("settings.webhook.nbr_tag_refresh_age", "request neighbor tags update each <interval> seconds")
             .help_quick("<int>: set custom value - not recommended (default: 180s)")
             .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_UINT);
+            .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
     add("settings.webhook.task_debug", "collect debug information for webhook thread tasks")
             .help_quick("<bool>: set true to enable - (small performance hit) (default: false)")

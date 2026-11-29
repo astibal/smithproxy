@@ -2065,10 +2065,14 @@ bool CfgFactory::load_captures() {
             "write_payload_file_suffix",
             CfgFactory::get()->capture_local.file_suffix);
 
-        int quota_megabytes = 0;
+        long long quota_megabytes = 0;
         load_if_exists(CfgFactory::cfg_root()["settings"],
-                       "write_pcap_single_quota", quota_megabytes, 0);
-        traflog::PcapLog::single_instance().stat_bytes_quota = quota_megabytes*1024*1024;
+                       "write_pcap_single_quota", quota_megabytes, 0LL);
+
+        const auto quota_bytes = cfgapi_detail::capture_quota_bytes(quota_megabytes);
+        if(quota_bytes) {
+            traflog::PcapLog::single_instance().stat_bytes_quota = *quota_bytes;
+        }
 
     }
 
@@ -6968,7 +6972,8 @@ int save_settings(Config& ex) {
         keys.add(Setting::TypeString) = k;
     }
     auto http_lock = std::scoped_lock(sx::webserver::HttpSessions::lock);
-    http_api_objects.add("key_timeout", Setting::TypeInt) = (int)sx::webserver::HttpSessions::session_ttl;
+    http_api_objects.add("key_timeout", Setting::TypeInt64) =
+        static_cast<long long>(sx::webserver::HttpSessions::session_ttl);
     http_api_objects.add("key_extend_on_access", Setting::TypeBoolean) = (bool)sx::webserver::HttpSessions::extend_on_access;
     http_api_objects.add("loopback_only", Setting::TypeBoolean) = (bool)sx::webserver::HttpSessions::loopback_only;
     http_api_objects.add("bind_address", Setting::TypeString) = sx::webserver::HttpSessions::bind_address;
