@@ -147,6 +147,13 @@ class Cli:
             raise AssertionError(f"command failed: {line}\n{output}")
         return output
 
+    def command_wait(self, line: str, needle: str, timeout: float = 5.0) -> str:
+        """Run a command and include delayed output such as password KDF work."""
+        output = self.command(line)
+        if needle not in output:
+            output += self.wait_for(needle, timeout)
+        return output
+
     def wait_for(self, needle: str, timeout: float = 5.0) -> str:
         deadline = time.monotonic() + timeout
         output = ""
@@ -423,10 +430,10 @@ script_profiles = {
             cli = Cli(cli_port, args.verbose)
             require(cli.tab("en"), "enable")
             require(cli.command("enable"), "Password:")
-            require(cli.command("libcli2-test-password"), "#")
+            require(cli.command_wait("libcli2-test-password", "#"), "#")
             require(cli.command("disable"), ">")
             require(cli.command("en"), "Password:")
-            require(cli.command("libcli2-test-password"), "#")
+            require(cli.command_wait("libcli2-test-password", "#"), "#")
 
             # Privilege gained through the legacy plaintext TCP console must
             # not authorize replacement of the credential protecting that
@@ -469,8 +476,8 @@ script_profiles = {
             cli.command_ok("debug file 4")
             cli.command_ok("debug file reset")
             cli.command_failed("debug file invalid")
-            require(cli.command_ok("show config full"),
-                    "libcli2_e2e_script")
+            full_config = cli.command_ok("show config full")
+            require(full_config, "libcli2_e2e_script")
             require(cli.command_ok("diag proxy policy list"),
                     "script=libcli2_e2e_script")
             require(cli.command_ok("debug set"), "com.app.http3")
@@ -488,7 +495,11 @@ script_profiles = {
             output = cli.command_ok(
                 f"test webhook http://127.0.0.1:{webhook_port}/success")
             if "Response: 202:accepted" not in output:
-                output += cli.wait_for("Response: 202:accepted")
+                try:
+                    output += cli.wait_for("Response: 202:accepted")
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"{error}\nwebhook requests: {WebhookHandler.requests!r}") from error
             require(output, "Response: 202:accepted")
             reject(output, "Response: -100:")
             output = cli.command_ok(
@@ -839,7 +850,7 @@ script_profiles = {
             wait_for_port(process, cli_port)
             cli = Cli(cli_port, args.verbose)
             require(cli.command("enable"), "Password:")
-            require(cli.command("libcli2-test-password"), "#")
+            require(cli.command_wait("libcli2-test-password", "#"), "#")
             require(cli.command_ok("execute shutdown"), "terminating smithproxy")
             process.wait(timeout=10)
             saved_config = read_archive_config(cftar, archive)

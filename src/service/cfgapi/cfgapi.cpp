@@ -1381,6 +1381,12 @@ bool CfgFactory::load_internal() {
     std::scoped_lock<std::recursive_mutex> l(lock_);
 
     if (!cfgapi.getRoot().exists("*_internal_*")) {
+        // Pre-schema configurations are version 1000 by definition.  Publish
+        // that compatibility value before loading settings so migrations such
+        // as the plaintext CLI password can be accepted exactly once and then
+        // rewritten by upgrade_and_save().
+        schema_version = 1000;
+        internal_version.clear();
         Log::get()->events().insert(CRI,"error loading '*_internal_*' section");
         CfgFactory::LOAD_ERRORS = true;
         return false;

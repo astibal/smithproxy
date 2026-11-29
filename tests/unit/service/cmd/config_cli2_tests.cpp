@@ -6,8 +6,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -99,6 +102,31 @@ TEST(CliSocketIo, BlockingClientIsMadeNonblockingBeforeServing) {
     ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
     EXPECT_FALSE(sx::cli::write_all(writer, "must time out", 0));
 
+    ::close(sockets[1]);
+}
+
+TEST(CliSocketIo, AsynchronousWriterWaitsForNonblockingSocket) {
+    int sockets[2] {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                           0, sockets), 0);
+
+    std::string block(64 * 1024, 'x');
+    while(::send(sockets[0], block.data(), block.size(), MSG_NOSIGNAL) > 0) {}
+    ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+    std::atomic_bool release {false};
+    std::thread reader([&] {
+        while(!release.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::array<char, 64 * 1024> buffer {};
+        while(::recv(sockets[1], buffer.data(), buffer.size(), 0) > 0) {}
+    });
+
+    release.store(true, std::memory_order_release);
+    EXPECT_TRUE(sx::cli::write_all(sockets[0], "asynchronous response", 1000));
+    ::shutdown(sockets[0], SHUT_RDWR);
+    ::close(sockets[0]);
+    reader.join();
     ::close(sockets[1]);
 }
 
