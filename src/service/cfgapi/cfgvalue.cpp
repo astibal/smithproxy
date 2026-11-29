@@ -324,11 +324,13 @@ void CfgValueHelp::init() {
 
 
     add("settings.ssl_ocsp_status_ttl", "OCSP response validity in seconds")
+            .help_quick("<seconds>: 0..2147483647")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
 
     add("settings.ssl_crl_status_ttl", "downloaded CRL validity in seconds")
+            .help_quick("<seconds>: 0..2147483647")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
 
@@ -405,10 +407,12 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_BOOL);
 
     add("settings.write_payload_file_prefix", "packet dumps file context")
-        .help_quick("dump filename context");
+            .help_quick("<string>: optional dump filename prefix")
+            .may_be_empty(true);
 
     add("settings.write_payload_file_suffix", "packet dumps file suffix")
-        .help_quick("dump filename suffix");
+            .help_quick("<string>: optional dump filename suffix")
+            .may_be_empty(true);
 
     add("settings.write_pcap_single_quota", "pcap_single rollover size in MiB (0 means never)")
             .help_quick("<MiB>")
@@ -441,15 +445,19 @@ void CfgValueHelp::init() {
                 .may_be_empty(false)
                 .value_filter(VALUE_UINT_RANGE<0,1024000000>);
     add("settings.tuning.host_bufsz_min", "initial io buffer size")
+            .help_quick("<bytes>: 1500..10000000")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1500,10000000>);
     add("settings.tuning.host_bufsz_max_multiplier", "multiplier of min to get maximal buffer size")
+            .help_quick("<number>: 1..1024000000")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1,1024000000>);
     add("settings.tuning.host_write_full", "unwritten remote bytes threshold to slower reads")
+            .help_quick("<bytes>: 1024..1024000000")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1024,1024000000>);
     add("settings.tuning.host_io_batch", "maximum bytes drained by one host I/O dispatch")
+            .help_quick("<bytes>: 16384..16777216")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<16384,16777216>);
     add("settings.tuning.quic_listener_rcvbuf", "QUIC A-side socket receive buffer request")
@@ -465,15 +473,19 @@ void CfgValueHelp::init() {
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1024,1073741824>);
     add("settings.tuning.tls_write_chunk", "maximum plaintext bytes offered to one SSL_write")
+            .help_quick("<bytes>: 1024..1048576")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1024,1048576>);
     add("settings.tuning.host_open_timeout", "connection open timeout in seconds")
+            .help_quick("<seconds>: 0..65535")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0,65535>);
     add("settings.tuning.host_idle_timeout", "idle connection timeout in seconds")
+            .help_quick("<seconds>: 0..65535")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0,65535>);
     add("settings.tuning.nbr_cache_size", "maximum number of cached neighbors")
+            .help_quick("<entries>: 1..2147483647")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1,INT_MAX>);
 
@@ -489,7 +501,9 @@ void CfgValueHelp::init() {
     add("settings.cli.bind_interface", "interface used by the plaintext CLI listener")
             .may_be_empty(true)
             .value_filter(CfgValue::VALUE_ANY);
-    add("settings.cli.enable_password", "enable password");
+    add("settings.cli.enable_password", "plaintext CLI privilege password")
+            .help_quick("<string>: empty disables the password prompt")
+            .may_be_empty(true);
 
     add("settings.cli.ssh", "SSH CLI listener options");
     add("settings.cli.ssh.enabled", "enable the SSH CLI listener")
@@ -546,7 +560,9 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_ANY);
 
     add("settings.http_api", "API access options");
-    add("settings.http_api.keys", "API access keys to retrieve API access tokens");
+    add("settings.http_api.keys", "API access keys to retrieve API access tokens")
+            .help_quick("[<string>,...]: opaque API keys; an empty list disables key login")
+            .may_be_empty(true);
     add("settings.http_api.key_timeout", "Expiration timeout for session tokens")
             .help_quick("<positive integer>: ttl in seconds")
             .may_be_empty(false)
@@ -567,8 +583,9 @@ void CfgValueHelp::init() {
             .may_be_empty(true);
 
     add("settings.http_api.allowed_ips", "set of IPs which are allowed to access IP (empty means all)")
-            .help_quick("[<string>,...]: string will be converted to IP")
-            .may_be_empty(true);
+            .help_quick("[<address>,...]: IPv4, IPv6, or CIDR; empty allows all")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_IPADDRESS);
 
 
 #ifdef USE_PAM
@@ -603,7 +620,7 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_BOOL);
 
     add("settings.webhook.url", "http(s) webhook service URL")
-            .help_quick("<bool>: set true to enable (default: false)")
+            .help_quick("<url>: HTTP or HTTPS webhook endpoint")
             .may_be_empty(false)
             .value_filter(CfgValue::VALUE_ANY);
 
@@ -850,6 +867,7 @@ void CfgValueHelp::init() {
             });
 
     add("ssh_profiles.[x].host_key", "private host key presented by the SSH MITM server")
+            .help_quick("<string>: filesystem or CF resource path")
             .may_be_empty(false);
 
     add("ssh_profiles.[x].hostkey_policy", "upstream SSH host key verification policy")
