@@ -82,20 +82,6 @@ def api_request(port, method, path, body=None, headers=None):
         connection.close()
 
 
-def admin_auth_request(path, username, password):
-    request = json.dumps({
-        "version": 1,
-        "operation": "authenticate",
-        "username": username,
-        "password": password,
-    }).encode()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
-        connection.settimeout(5)
-        connection.connect(path)
-        connection.sendall(request)
-        return json.loads(connection.recv(4096))
-
-
 def wait_for_api(process, port, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -131,7 +117,6 @@ def run(args):
         administrator_key_file = runtime / "administrator-api.key"
         administrator_key_file.write_text(administrator_api_key)
         administrator_key_file.chmod(0o600)
-        administrator_auth_socket = runtime / "administrator-auth.sock"
         api_settings = f'''accept_api = TRUE;
     http_api = {{
         keys = [ "{api_key}" ];
@@ -170,7 +155,6 @@ def run(args):
             env={**os.environ,
                  "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),
                  "SMITHPROXY_ADMIN_API_KEY_FILE": str(administrator_key_file),
-                 "SMITHPROXY_ADMIN_AUTH_SOCKET": str(administrator_auth_socket),
                  "SMITHPROXY_ARCHIVE_API_KEY": archive_api_key},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -518,25 +502,6 @@ def run(args):
             assert enrollment["state"] == "enrolled"
             assert enrollment["administrator"] == "integration-admin"
             assert enrollment["changed"] is True
-
-            local_authentication = admin_auth_request(
-                str(administrator_auth_socket),
-                "integration-admin",
-                administrator_password)
-            assert local_authentication == {
-                "version": 1,
-                "status": "accepted",
-                "identity": "integration-admin",
-                "authentication_method": "password",
-            }
-            rejected_authentication = admin_auth_request(
-                str(administrator_auth_socket),
-                "integration-admin",
-                "incorrect-password")
-            assert rejected_authentication == {
-                "version": 1,
-                "status": "rejected",
-            }
 
             status, login_headers, payload = api_request(
                 api_port, "POST", "/api/login",

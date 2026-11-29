@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <sys/un.h>
-
 #include <service/admin/admin_config.hpp>
 #include <utils/crypto.hpp>
 
@@ -59,7 +57,7 @@ TEST(AdminConfig, AuthenticatesEnabledAdministratorsWithoutLeakingUnknownNames) 
     EXPECT_EQ(config.authenticate("disabled", "disabled password"),
               sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(config.authenticate("missing", "correct password"),
-              sx::admin::AuthenticationStatus::not_configured);
+              sx::admin::AuthenticationStatus::pam_managed);
 }
 
 TEST(AdminConfig, RejectsUnknownSchemaIncompleteRecordsAndDuplicateNames) {
@@ -87,52 +85,4 @@ TEST(AdminConfig, RejectsInvalidNamesAndPasswordVerifiersBeforeSerialization) {
     EXPECT_THROW(config.upsert({u8"ádmin", true, verifier()}), std::invalid_argument);
     EXPECT_THROW(config.upsert({"admin", true, "plaintext"}), std::invalid_argument);
     EXPECT_TRUE(config.administrators().empty());
-}
-
-TEST(AdminConfig, DefaultsToTheTenantAwareAuthenticationSocketPolicy) {
-    const auto config = sx::admin::Admins::parse(R"(
-        admin = { schema_version = 1; administrators = (); };
-    )");
-
-    EXPECT_TRUE(config.authentication().socket_enabled);
-    EXPECT_FALSE(config.authentication().socket_path);
-}
-
-TEST(AdminConfig, RoundTripsAuthenticationSocketPolicy) {
-    const auto config = sx::admin::Admins::parse(R"(
-        admin = {
-          schema_version = 1;
-          authentication = {
-            socket_enabled = false;
-            socket_path = "/run/custom/admin-auth.sock";
-          };
-          administrators = ();
-        };
-    )");
-
-    EXPECT_FALSE(config.authentication().socket_enabled);
-    ASSERT_TRUE(config.authentication().socket_path);
-    EXPECT_EQ(*config.authentication().socket_path, "/run/custom/admin-auth.sock");
-
-    const auto reparsed = sx::admin::Admins::parse(config.serialize());
-    EXPECT_FALSE(reparsed.authentication().socket_enabled);
-    ASSERT_TRUE(reparsed.authentication().socket_path);
-    EXPECT_EQ(*reparsed.authentication().socket_path, "/run/custom/admin-auth.sock");
-}
-
-TEST(AdminConfig, RejectsUnusableAuthenticationSocketPaths) {
-    EXPECT_THROW(sx::admin::Admins::parse(R"(
-        admin = {
-          schema_version = 1;
-          authentication = { socket_path = "relative.sock"; };
-          administrators = ();
-        };
-    )"), std::invalid_argument);
-
-    const std::string oversized_path =
-        "/" + std::string(sizeof(sockaddr_un::sun_path) - 1U, 'a');
-    const std::string source =
-        "admin = { schema_version = 1; authentication = { socket_path = \"" +
-        oversized_path + "\"; }; administrators = (); };";
-    EXPECT_THROW(sx::admin::Admins::parse(source), std::invalid_argument);
 }

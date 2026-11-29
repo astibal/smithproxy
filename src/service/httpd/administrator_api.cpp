@@ -1,6 +1,8 @@
 #include "administrator_api.hpp"
 
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/admin/cli_tickets.hpp>
+#include <service/cmd/cmdserver.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 
@@ -61,6 +63,22 @@ bool is_active_managed_administrator(std::string_view administrator) {
     const bool password_session = actor.authentication_method == "password";
     const bool same_administrator = actor.principal == administrator;
     return password_session && same_administrator;
+}
+
+void revoke_administrator_access(std::string_view administrator) {
+    const auto http_sessions =
+        HttpSessions::revoke_administrator_sessions(administrator);
+    const auto cli_sessions =
+        revoke_administrator_cli_sessions(administrator);
+    const auto cli_tickets =
+        sx::admin::CliTickets::instance().revoke(administrator);
+
+    Log::get()->events().insert(
+        NOT,
+        "administrator %.*s access revoked: HTTP sessions=%zu CLI sessions=%zu "
+        "CLI tickets=%zu",
+        static_cast<int>(administrator.size()), administrator.data(),
+        http_sessions, cli_sessions, cli_tickets);
 }
 
 Http_JsonResponseParams change_response(
@@ -194,9 +212,7 @@ Http_JsonResponseParams administrator_collection(
                 return CfgFactory::create_administrator(
                     expected.revision, expected.archive_hash, decoded.name, decoded.password);
             },
-            [](const AdministratorCreateRequest& decoded) {
-                HttpSessions::administrator_changed(decoded.name);
-            },
+            [](const AdministratorCreateRequest&) {},
             "created");
     }
     if(method == "DELETE") {
@@ -207,7 +223,7 @@ Http_JsonResponseParams administrator_collection(
                     expected.revision, expected.archive_hash, decoded.name);
             },
             [](const AdministratorRemoveRequest& decoded) {
-                HttpSessions::administrator_changed(decoded.name);
+                revoke_administrator_access(decoded.name);
             },
             "removed",
             [](const AdministratorRemoveRequest& decoded)
@@ -238,12 +254,6 @@ Http_JsonResponseParams administrator_collection(
             {"revision", revision.current_id},
             {"content_hash", archive.content_hash},
             {"restart_required", CfgFactory::get()->startup_archive_pending()},
-            {"authentication", {
-                {"socket_enabled", config.authentication().socket_enabled},
-                {"socket_path", config.authentication().socket_path
-                    ? nlohmann::json(config.authentication().socket_path->string())
-                    : nlohmann::json(nullptr)},
-            }},
             {"administrators", std::move(administrators)},
         };
         return response;
@@ -251,48 +261,6 @@ Http_JsonResponseParams administrator_collection(
     catch(const std::exception& error) {
         return error_response("administrator_config_unavailable", error.what(),
                               MHD_HTTP_CONFLICT);
-    }
-}
-
-Http_JsonResponseParams administrator_authentication(
-    MHD_Connection* connection, const std::string&, const std::string& request) {
-    const auto expected = preconditions(connection);
-    if(!expected) {
-        return error_response(
-            "missing_administrator_precondition",
-            "administrator changes require expected revision and archive SHA-256 headers",
-            MHD_HTTP_BAD_REQUEST);
-    }
-
-    try {
-        auto decoded = parse_administrator_authentication_request(
-            nlohmann::json::parse(request));
-        if(!decoded.request) {
-            return invalid_json_request(std::move(decoded.error));
-        }
-
-        sx::admin::AuthenticationPolicy authentication;
-        authentication.socket_enabled = decoded.request->socket_enabled;
-        if(decoded.request->socket_path) {
-            authentication.socket_path = *decoded.request->socket_path;
-        }
-        const auto result = CfgFactory::set_administrator_authentication(
-            expected->revision, expected->archive_hash, std::move(authentication));
-        auto response = change_response(result, "authentication_changed", {});
-        response.response.erase("administrator");
-        if(result.ok()) {
-            const auto actor = authorized::current_actor();
-            Log::get()->events().insert(
-                NOT, "administrator authentication transport changed by %s via %s "
-                     "from %s changed=%s",
-                actor.principal.c_str(), actor.authentication_method.c_str(),
-                authorized::client_address(connection).c_str(),
-                result.changed ? "true" : "false");
-        }
-        return response;
-    }
-    catch(const nlohmann::json::exception&) {
-        return invalid_json_request("request body must be valid JSON");
     }
 }
 
@@ -304,9 +272,7 @@ Http_JsonResponseParams administrator_password(
             return CfgFactory::change_administrator_password(
                 expected.revision, expected.archive_hash, decoded.name, decoded.password);
         },
-        [](const AdministratorPasswordRequest& decoded) {
-            HttpSessions::administrator_changed(decoded.name);
-        },
+        [](const AdministratorPasswordRequest&) {},
         "password_changed");
 }
 
@@ -319,7 +285,7 @@ Http_JsonResponseParams administrator_enabled(
                 expected.revision, expected.archive_hash, decoded.name, decoded.enabled);
         },
         [](const AdministratorEnabledRequest& decoded) {
-            HttpSessions::administrator_changed(decoded.name);
+            if(!decoded.enabled) revoke_administrator_access(decoded.name);
         },
         "enabled_changed",
         [](const AdministratorEnabledRequest& decoded)
@@ -370,7 +336,6 @@ Http_JsonResponseParams administrator_enrollment(
         if(!result.ok()) return response;
 
         const auto administrator = reservation->administrator();
-        HttpSessions::administrator_changed(administrator);
         const bool consumed = reservation->commit();
         if(!consumed) {
             Log::get()->events().insert(

@@ -92,12 +92,11 @@ operation, obtains peer identity through `SO_PEERCRED`, shares the same
 managed-admin/PAM ordering and throttling as HTTP login, bounds message size
 and receive/send time, never returns or logs passwords, and fails closed.
 
-The default path is `/run/smithproxy/admin-auth.sock`, with mode `0660` inside
-the Core-owned runtime directory. `admin.authentication.socket_path` and
-`socket_enabled` configure it through the typed Admin API; the
-`SMITHPROXY_ADMIN_AUTH_SOCKET` environment variable is a one-time startup
-override and an empty value disables publication.
-Non-primary tenants default to `/run/smithproxy/tenant-N/admin-auth.sock`.
+The fixed path is `/run/smithproxy/admin-auth.sock`, with mode `0660` inside
+the Core-owned runtime directory. Non-primary tenants use
+`/run/smithproxy/tenant-N/admin-auth.sock`. The path is deliberately not
+configurable: Core and its local SSH consumer must resolve the same transport
+without another mutable startup input.
 
 Request:
 

@@ -7,7 +7,6 @@ import http.client
 import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
@@ -49,7 +48,6 @@ def run(args):
         config.write_text(text)
 
         runtime_key = runtime / "gui-api.key"
-        auth_socket = runtime / "admin-auth.sock"
         process = subprocess.Popen(
             [str(executable), "--config-file", str(config), "--no-gui",
              "--cli-socket", str(runtime / "cli.sock")],
@@ -58,7 +56,6 @@ def run(args):
                 **os.environ,
                 "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),
                 "SMITHPROXY_ADMIN_API_KEY_FILE": str(runtime_key),
-                "SMITHPROXY_ADMIN_AUTH_SOCKET": str(auth_socket),
             },
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -102,7 +99,6 @@ def run(args):
                     pass
 
             assert not runtime_key.exists()
-            assert stat.S_ISSOCK(auth_socket.stat().st_mode)
             print("HTTP API --no-gui boundary: PASS")
         finally:
             process.terminate()

@@ -21,7 +21,6 @@ namespace {
 
 struct ExternalAuthenticationPolicy {
     GuiRuntimeCredentialPolicy runtime_credentials;
-    bool admin_socket_enabled {true};
     std::filesystem::path admin_socket_path;
 };
 
@@ -71,18 +70,11 @@ void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
             std::string(override_path) + ".previous";
         ::unsetenv("SMITHPROXY_ADMIN_API_KEY_FILE");
     }
-    if(const char* socket_path = std::getenv("SMITHPROXY_ADMIN_AUTH_SOCKET")) {
-        policy.admin_socket_enabled = *socket_path != '\0';
-        if(policy.admin_socket_enabled) {
-            policy.admin_socket_path = socket_path;
-        }
-        ::unsetenv("SMITHPROXY_ADMIN_AUTH_SOCKET");
-    }
 }
 
 ExternalAuthenticationPolicy load_policy() {
-    // GUI owns runtime API credential policy. Core admin configuration owns
-    // the transport used by SSH, CLI and other local management clients.
+    // GUI owns runtime API credential policy. The local administrator socket
+    // is always available at its tenant-aware runtime path.
     const auto tenant_index = CfgFactory::get()->tenant_index;
     ExternalAuthenticationPolicy policy;
     policy.runtime_credentials = default_gui_runtime_credentials(tenant_index);
@@ -97,20 +89,6 @@ ExternalAuthenticationPolicy load_policy() {
             DaemonFactory::instance()->get_log().event(
                 WAR,
                 "GUI runtime credential policy is invalid; using secure defaults: %s",
-                error.what());
-        }
-
-        try {
-            const auto admins = CfgFactory::administrator_config();
-            policy.admin_socket_enabled = admins.authentication().socket_enabled;
-            if(admins.authentication().socket_path) {
-                policy.admin_socket_path = *admins.authentication().socket_path;
-            }
-        }
-        catch(const std::exception& error) {
-            DaemonFactory::instance()->get_log().event(
-                WAR,
-                "administrator authentication policy is invalid; using secure defaults: %s",
                 error.what());
         }
     }
@@ -146,9 +124,7 @@ public:
         management_api_credential_.start();
         gateway_credential_.start();
 
-        const bool socket_required = policy_.admin_socket_enabled;
-        const bool socket_started =
-            !socket_required || admin_auth_socket_.start();
+        const bool socket_started = admin_auth_socket_.start();
         if(!socket_started) {
             DaemonFactory::instance()->get_log().event(
                 WAR,

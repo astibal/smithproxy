@@ -63,37 +63,6 @@ TEST(AdministratorApiRequestTest, RequiresExactChangeShapes) {
     }).request);
 }
 
-TEST(AdministratorApiRequestTest, DecodesAdministratorAuthenticationTransport) {
-    const auto configured = sx::webserver::parse_administrator_authentication_request({
-        {"socket_enabled", true},
-        {"socket_path", "/run/smithproxy/admin-auth.sock"},
-    });
-    const auto default_path = sx::webserver::parse_administrator_authentication_request({
-        {"socket_enabled", false},
-        {"socket_path", nullptr},
-    });
-
-    ASSERT_TRUE(configured.request);
-    EXPECT_TRUE(configured.request->socket_enabled);
-    ASSERT_TRUE(configured.request->socket_path);
-    EXPECT_EQ(*configured.request->socket_path, "/run/smithproxy/admin-auth.sock");
-    ASSERT_TRUE(default_path.request);
-    EXPECT_FALSE(default_path.request->socket_enabled);
-    EXPECT_FALSE(default_path.request->socket_path);
-}
-
-TEST(AdministratorApiRequestTest, RejectsUnsafeAuthenticationTransport) {
-    EXPECT_FALSE(sx::webserver::parse_administrator_authentication_request({
-        {"socket_enabled", true}, {"socket_path", "relative.sock"},
-    }).request);
-    EXPECT_FALSE(sx::webserver::parse_administrator_authentication_request({
-        {"socket_enabled", true}, {"socket_path", 7},
-    }).request);
-    EXPECT_FALSE(sx::webserver::parse_administrator_authentication_request({
-        {"socket_enabled", true}, {"socket_path", nullptr}, {"extra", true},
-    }).request);
-}
-
 TEST(AdministratorApiRequestTest, DecodesEnrollmentWithoutAdministratorName) {
     const auto result = sx::webserver::parse_administrator_enrollment_request({
         {"enrollment_token", std::string(64, 'a')},

@@ -32,12 +32,49 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
+
+struct ActiveAdministratorSession {
+    std::string administrator;
+    int socket {-1};
+};
+
+std::mutex active_administrator_sessions_lock;
+std::vector<ActiveAdministratorSession> active_administrator_sessions;
+
+class ActiveAdministratorSessionRegistration {
+public:
+    ActiveAdministratorSessionRegistration(std::string administrator, int socket)
+        : administrator_(std::move(administrator)), socket_(socket) {
+        if(administrator_.empty()) return;
+        const auto guard = std::scoped_lock(active_administrator_sessions_lock);
+        active_administrator_sessions.push_back({administrator_, socket_});
+    }
+
+    ~ActiveAdministratorSessionRegistration() {
+        if(administrator_.empty()) return;
+        const auto guard = std::scoped_lock(active_administrator_sessions_lock);
+        const auto removed = std::remove_if(
+            active_administrator_sessions.begin(),
+            active_administrator_sessions.end(),
+            [this](const auto& session) {
+                return session.socket == socket_ &&
+                    session.administrator == administrator_;
+            });
+        active_administrator_sessions.erase(
+            removed, active_administrator_sessions.end());
+    }
+
+private:
+    std::string administrator_;
+    int socket_ {-1};
+};
 
 struct CliGlobals {
     static std::string create_hostname() {
@@ -148,13 +185,10 @@ bool accept_ssh_handoff(int client, CliSessionMetadata& metadata) {
         std::string(
             handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size),
         ntohl(uid));
-    const bool current = identity &&
-        sx::admin::AdministratorGenerations::current(identity->username) == identity->generation;
-    if(!current) {
+    if(!identity) {
         return false;
     }
     metadata.authenticated_user = identity->username;
-    metadata.generation = identity->generation;
     const auto ack = sx::comm::cli::ssh_handoff_ack;
     return ::send(client, ack.data(), ack.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(ack.size());
 }
@@ -166,6 +200,8 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
                                     string_error().c_str());
         return;
     }
+    ActiveAdministratorSessionRegistration active_session(
+        metadata.authenticated_user, client_socket);
     std::string admin_group;
     std::string enable_password;
     {
@@ -192,12 +228,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.enable_password = std::move(enable_password);
     options.config_access = make_smithproxy_config_access(cli_id());
     options.prompt = prompt;
-    options.session_valid = [user = metadata.authenticated_user, generation = metadata.generation] {
-        return user.empty() || sx::admin::AdministratorGenerations::current(user) == generation;
-    };
-    options.regular = [valid = options.session_valid](libcli2::Context& context) {
-        return valid() ? regular(context) : 1;
-    };
+    options.regular = regular;
     options.register_commands = [](libcli2::Cli& cli) {
         register_smithproxy_cli2_commands(cli, cli_id());
     };
@@ -222,6 +253,16 @@ std::string cli_id() {
     std::ostringstream value;
     value << "cli-" << std::this_thread::get_id();
     return value.str();
+}
+
+std::size_t revoke_administrator_cli_sessions(std::string_view administrator) {
+    const auto guard = std::scoped_lock(active_administrator_sessions_lock);
+    std::size_t revoked = 0;
+    for(const auto& session : active_administrator_sessions) {
+        if(session.administrator != administrator) continue;
+        if(::shutdown(session.socket, SHUT_RDWR) == 0) ++revoked;
+    }
+    return revoked;
 }
 
 CliSession::CliSession(int fd, CliSessionMetadata metadata)

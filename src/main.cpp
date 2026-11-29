@@ -240,26 +240,6 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
     const std::string tenant_directory = config->tenant_index == 0 ? ""
         : "/tenant-" + std::to_string(config->tenant_index);
     ssh.auth_socket_path = "/run/smithproxy" + tenant_directory + "/admin-auth.sock";
-    bool auth_socket_enabled = true;
-    try {
-        const auto admins = CfgFactory::administrator_config();
-        auth_socket_enabled = admins.authentication().socket_enabled;
-        if(admins.authentication().socket_path) {
-            ssh.auth_socket_path = *admins.authentication().socket_path;
-        }
-    } catch(const std::exception& error) {
-        DaemonFactory::instance()->get_log().fat(
-            "cannot resolve SSH authentication endpoint: %s", error.what());
-        return -1;
-    }
-    if(const char* override_path = std::getenv("SMITHPROXY_ADMIN_AUTH_SOCKET")) {
-        ssh.auth_socket_path = override_path;
-        auth_socket_enabled = !ssh.auth_socket_path.empty();
-    }
-    if(!auth_socket_enabled || ssh.auth_socket_path.empty()) {
-        errno = EACCES;
-        return -1;
-    }
 
     const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
     const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;

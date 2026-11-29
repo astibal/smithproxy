@@ -349,7 +349,7 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                     const bool cli_requested = request.value("purpose", std::string{}) == "cli";
                     if(cli_requested && result.status == LoginStatus::accepted) {
                         const auto ticket = CliTickets::instance().issue(peer.uid,
-                            {result.identity, result.generation});
+                            {result.identity});
                         if(ticket) {
                             response["cli_ticket"] = *ticket;
                         } else {

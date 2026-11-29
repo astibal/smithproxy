@@ -69,10 +69,6 @@ public:
     ChangeResult remove(std::string expected_revision,
                         std::string expected_archive_hash,
                         std::string_view name);
-    ChangeResult set_authentication(std::string expected_revision,
-                                    std::string expected_archive_hash,
-                                    AuthenticationPolicy authentication);
-
 private:
     using Change = std::function<ChangeStatus(Admins&)>;
 
@@ -97,8 +93,6 @@ private:
         Admins& admins, std::string_view name, bool enabled);
     static ChangeStatus erase_administrator(
         Admins& admins, std::string_view name);
-    static ChangeStatus replace_authentication(
-        Admins& admins, AuthenticationPolicy authentication);
     static Admins parse(std::optional<std::string> content);
     static std::size_t enabled_count(const Admins& admins) noexcept;
 

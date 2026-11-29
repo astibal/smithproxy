@@ -1,6 +1,4 @@
 #include "administrator_authenticator.hpp"
-#include "administrator_generations.hpp"
-
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
 #include <service/httpd/httpd.hpp>
@@ -28,8 +26,6 @@ LoginResult authenticate(
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
-    const auto generation = AdministratorGenerations::current(username);
-
     // Charge the attempt before any expensive password verifier or PAM work.
     auto& throttle = sx::webserver::LoginThrottle::instance();
     const auto throttle_decision = throttle.permit(source, username);
@@ -43,8 +39,8 @@ LoginResult authenticate(
         };
     }
 
-    // A configured managed store is authoritative. Parse or storage failures
-    // fail closed and must never silently reopen the legacy PAM path.
+    // A same-name managed record is authoritative. Parse or storage failures
+    // fail closed and must never silently reopen the PAM path.
     AuthenticationStatus managed_status = AuthenticationStatus::denied;
     try {
         managed_status = CfgFactory::authenticate_administrator(username, password);
@@ -63,12 +59,11 @@ LoginResult authenticate(
             "password",
             true,
             0,
-            generation,
         };
     }
 
-    const bool managed_not_configured =
-        managed_status == AuthenticationStatus::not_configured;
+    const bool password_is_pam_managed =
+        managed_status == AuthenticationStatus::pam_managed;
     [[maybe_unused]] const bool pam_enabled =
         sx::webserver::HttpSessions::pam_login_enabled();
     std::string administrator_group;
@@ -78,11 +73,11 @@ LoginResult authenticate(
     }
     if(administrator_group.empty()) administrator_group = "root";
 
-    // PAM preserves upgrade compatibility only while no managed administrator
-    // configuration exists in the native archive.
+    // PAM remains available for names without a managed record. A same-name
+    // managed account shadows PAM, including when disabled or denied.
 #ifdef USE_PAM
     const PamCredentials credentials{std::string(username), std::string(password)};
-    const bool pam_authenticated = pam_enabled && managed_not_configured &&
+    const bool pam_authenticated = pam_enabled && password_is_pam_managed &&
         sx::auth::pam_auth_user_pass(
             credentials.username.c_str(), credentials.password.c_str()) &&
         sx::auth::unix_is_group_member(
@@ -100,7 +95,6 @@ LoginResult authenticate(
         "pam",
         false,
         0,
-        generation,
     };
 }
 

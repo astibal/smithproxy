@@ -42,11 +42,6 @@ struct AdministratorRemoveRequest {
     std::string name;
 };
 
-struct AdministratorAuthenticationRequest {
-    bool socket_enabled {true};
-    std::optional<std::string> socket_path;
-};
-
 struct AdministratorEnrollmentRequest {
     std::string enrollment_token;
     std::string password;
@@ -75,8 +70,6 @@ AdministratorRequestResult<AdministratorEnabledRequest>
 parse_administrator_enabled_request(const nlohmann::json& document);
 AdministratorRequestResult<AdministratorRemoveRequest>
 parse_administrator_remove_request(const nlohmann::json& document);
-AdministratorRequestResult<AdministratorAuthenticationRequest>
-parse_administrator_authentication_request(const nlohmann::json& document);
 AdministratorRequestResult<AdministratorEnrollmentRequest>
 parse_administrator_enrollment_request(const nlohmann::json& document);
 
@@ -92,10 +85,6 @@ Http_JsonResponseParams administrator_password(
 // Enables or disables one managed administrator while preserving the final
 // enabled account and protecting the active password-authenticated identity.
 Http_JsonResponseParams administrator_enabled(
-    MHD_Connection* connection, const std::string& method, const std::string& request);
-
-// Updates the Core-owned local authentication transport in admin.cfg.
-Http_JsonResponseParams administrator_authentication(
     MHD_Connection* connection, const std::string& method, const std::string& request);
 
 // Consumes a short-lived enrollment token only after the administrator has

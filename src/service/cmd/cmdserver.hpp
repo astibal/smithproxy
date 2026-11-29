@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <service/cli/cli_broker.hpp>
 
 struct CliSessionMetadata {
@@ -8,7 +9,6 @@ struct CliSessionMetadata {
     std::string source;
     std::string broker;
     sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
-    std::uint64_t generation = 0;
 };
 
 class CliSession {
@@ -23,3 +23,6 @@ private:
 
 void cli_loop(int listener_fd);
 std::string cli_id();
+
+// Disconnect active authenticated CLI sessions owned by an administrator.
+std::size_t revoke_administrator_cli_sessions(std::string_view administrator);

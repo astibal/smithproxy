@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <set>
 #include <stdexcept>
-#include <sys/un.h>
 
 namespace {
 
@@ -96,7 +95,7 @@ Admins Admins::parse(std::string_view content) {
 
     const auto& admin = root["admin"];
     require_type(admin, Setting::TypeGroup, "admin section");
-    require_members(admin, {"schema_version", "authentication", "administrators"});
+    require_members(admin, {"schema_version", "administrators"});
 
     int schema_version = 0;
     if(!admin.lookupValue("schema_version", schema_version) ||
@@ -106,26 +105,6 @@ Admins Admins::parse(std::string_view content) {
         throw std::invalid_argument("admin.cfg has no administrator list");
 
     Admins result;
-    if(admin.exists("authentication")) {
-        const auto& authentication = admin["authentication"];
-        require_type(authentication, Setting::TypeGroup, "authentication section");
-        require_members(authentication, {"socket_enabled", "socket_path"});
-
-        authentication.lookupValue(
-            "socket_enabled", result.authentication_.socket_enabled);
-        std::string socket_path;
-        if(authentication.lookupValue("socket_path", socket_path)) {
-            const bool absolute = !socket_path.empty() && socket_path.front() == '/';
-            const bool bounded = socket_path.size() < sizeof(sockaddr_un::sun_path);
-            const bool contains_nul = socket_path.find('\0') != std::string::npos;
-            if(!absolute || !bounded || contains_nul) {
-                throw std::invalid_argument(
-                    "admin authentication socket must use a bounded absolute path");
-            }
-            result.authentication_.socket_path = std::move(socket_path);
-        }
-    }
-
     const auto& entries = admin["administrators"];
     require_type(entries, Setting::TypeList, "administrator list");
 
@@ -144,13 +123,6 @@ std::string Admins::serialize() const {
     libconfig::Config output;
     auto& admin = output.getRoot().add("admin", Setting::TypeGroup);
     admin.add("schema_version", Setting::TypeInt) = config_schema_version;
-    auto& authentication = admin.add("authentication", Setting::TypeGroup);
-    authentication.add("socket_enabled", Setting::TypeBoolean) =
-        authentication_.socket_enabled;
-    if(authentication_.socket_path) {
-        authentication.add("socket_path", Setting::TypeString) =
-            authentication_.socket_path->string();
-    }
     auto& entries = admin.add("administrators", Setting::TypeList);
     for(const auto& administrator : administrators_) {
         auto& entry = entries.add(Setting::TypeGroup);
@@ -167,14 +139,6 @@ std::string Admins::serialize() const {
 
 const std::vector<Administrator>& Admins::administrators() const noexcept {
     return administrators_;
-}
-
-const AuthenticationPolicy& Admins::authentication() const noexcept {
-    return authentication_;
-}
-
-void Admins::set_authentication(AuthenticationPolicy authentication) {
-    authentication_ = std::move(authentication);
 }
 
 const Administrator* Admins::find(std::string_view name) const noexcept {
@@ -195,7 +159,7 @@ AuthenticationStatus Admins::authenticate(
         ? std::string_view(administrator->password_verifier)
         : std::string_view(fallback_password_verifier());
     const bool matches = sx::crypto::password_matches(password, verifier);
-    if(!configured) return AuthenticationStatus::not_configured;
+    if(!configured) return AuthenticationStatus::pam_managed;
     return enabled && matches
         ? AuthenticationStatus::authenticated
         : AuthenticationStatus::denied;

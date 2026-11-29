@@ -157,18 +157,6 @@ ChangeResult ConfigStore::remove(
         });
 }
 
-ChangeResult ConfigStore::set_authentication(
-    std::string expected_revision,
-    std::string expected_archive_hash,
-    AuthenticationPolicy authentication) {
-    return apply_change(
-        std::move(expected_revision), std::move(expected_archive_hash),
-        [authentication = std::move(authentication)](Admins& admins) mutable {
-            return replace_authentication(admins, std::move(authentication));
-        },
-        sx::cfg::ResourceActivation::deferred_until_restart);
-}
-
 ChangeResult ConfigStore::apply_change(
     std::string expected_revision,
     std::string expected_archive_hash,
@@ -295,18 +283,6 @@ ChangeStatus ConfigStore::erase_administrator(
     }
 
     admins.remove(name);
-    return ChangeStatus::written;
-}
-
-ChangeStatus ConfigStore::replace_authentication(
-    Admins& admins, AuthenticationPolicy authentication) {
-    const auto& current = admins.authentication();
-    const bool unchanged =
-        current.socket_enabled == authentication.socket_enabled &&
-        current.socket_path == authentication.socket_path;
-    if(!unchanged) {
-        admins.set_authentication(std::move(authentication));
-    }
     return ChangeStatus::written;
 }
 

@@ -19,7 +19,6 @@ struct LoginResult {
     std::string authentication_method;
     bool managed_administrator {false};
     std::int64_t retry_after_seconds {0};
-    std::uint64_t generation {0};
 };
 
 // Authenticates one management login from the supplied transport source.

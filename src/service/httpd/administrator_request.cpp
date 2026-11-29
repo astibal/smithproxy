@@ -111,37 +111,6 @@ parse_administrator_remove_request(const nlohmann::json& document) {
     return {AdministratorRemoveRequest{document["name"].get<std::string>()}, {}};
 }
 
-AdministratorRequestResult<AdministratorAuthenticationRequest>
-parse_administrator_authentication_request(const nlohmann::json& document) {
-    const bool valid_fields = has_only_fields(
-        document, {"socket_enabled", "socket_path", HttpSessions::ATT_AUTH_TOKEN,
-                   HttpSessions::ATT_CSRF_TOKEN});
-    const auto enabled = document.find("socket_enabled");
-    const auto path = document.find("socket_path");
-    const bool valid_path = path != document.end() &&
-        (path->is_null() || path->is_string());
-    if(!valid_fields || enabled == document.end() || !enabled->is_boolean() ||
-       !valid_path) {
-        return invalid_request<AdministratorAuthenticationRequest>(
-            "request requires boolean socket_enabled and nullable string socket_path fields");
-    }
-
-    std::optional<std::string> socket_path;
-    if(path->is_string()) {
-        socket_path = path->get<std::string>();
-        const bool absolute = !socket_path->empty() && socket_path->front() == '/';
-        const bool bounded = socket_path->size() < sizeof(sockaddr_un::sun_path);
-        const bool contains_nul = socket_path->find('\0') != std::string::npos;
-        if(!absolute || !bounded || contains_nul) {
-            return invalid_request<AdministratorAuthenticationRequest>(
-                "socket_path must be null or a bounded absolute Unix socket path");
-        }
-    }
-
-    return {AdministratorAuthenticationRequest{
-        enabled->get<bool>(), std::move(socket_path)}, {}};
-}
-
 AdministratorRequestResult<AdministratorEnrollmentRequest>
 parse_administrator_enrollment_request(const nlohmann::json& document) {
     // Enrollment deliberately carries no administrator name: the short-lived

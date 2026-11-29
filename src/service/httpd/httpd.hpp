@@ -55,7 +55,6 @@
 #include <nlohmann/json.hpp>
 #include <main.hpp>
 #include <common/display.hpp>
-#include <service/admin/administrator_generations.hpp>
 
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
@@ -146,7 +145,6 @@ struct HttpSessions {
     constexpr static const char* ATT_ADMINISTRATOR_ACCESS = "administrator_access";
     constexpr static const char* ATT_ARCHIVE_ACCESS = "archive_access";
     constexpr static const char* ATT_ADMINISTRATOR_NAME = "administrator_name";
-    constexpr static const char* ATT_ADMINISTRATOR_GENERATION = "administrator_generation";
 
     struct AccessCapabilities {
         bool standard {false};
@@ -230,42 +228,6 @@ private:
     }
 
 public:
-    // Advance the principal generation and revoke sessions already visible.
-    // A login that authenticated before this change but publishes its session
-    // afterwards still carries the prior generation and is rejected below.
-    static void administrator_changed(std::string_view administrator) {
-        static_cast<void>(sx::admin::AdministratorGenerations::advance(administrator));
-        auto guard = std::scoped_lock(lock);
-        revoke_administrator_sessions_locked(administrator);
-    }
-
-    static bool managed_session_is_current(std::string const& auth_token) {
-        // Generation comparison closes the login/change race: a session
-        // published after its administrator changed is stale immediately.
-        auto guard = std::scoped_lock(lock);
-        const auto session = access_keys.find(auth_token);
-        if(session == access_keys.end()) return false;
-
-        const auto identity = session->second.find(ATT_ADMINISTRATOR_NAME);
-        if(identity == session->second.end()) return true;
-        const auto administrator = identity->second.optional();
-        const auto generation = session->second.find(ATT_ADMINISTRATOR_GENERATION);
-        const auto stored_generation = generation == session->second.end()
-            ? std::optional<std::string>{}
-            : generation->second.optional();
-        if(!administrator || !stored_generation) {
-            access_keys.erase(session);
-            return false;
-        }
-
-        const auto current_generation =
-            sx::admin::AdministratorGenerations::current(*administrator);
-        const bool generation_matches =
-            *stored_generation == std::to_string(current_generation);
-        if(!generation_matches) access_keys.erase(session);
-        return generation_matches;
-    }
-
     static bool validate_tokens(std::string const& auth_token, std::string const& csrf_token) {
 
         // don't report valid access if tokens are empty and there are none also in the database
@@ -275,17 +237,14 @@ public:
         if(db_csrf_token.empty() or db_csrf_token.size() != csrf_token.size()) return false;
         const bool csrf_matches =
             CRYPTO_memcmp(csrf_token.data(), db_csrf_token.data(), csrf_token.size()) == 0;
-        const bool managed_session_current =
-            csrf_matches && managed_session_is_current(auth_token);
-        if(managed_session_current) {
+        if(csrf_matches) {
             // Keep identity metadata aligned with an actively extended session
             // even while it only uses standard API endpoints.
             table_value(auth_token, ATT_PRINCIPAL);
             table_value(auth_token, ATT_AUTHENTICATION_METHOD);
             table_value(auth_token, ATT_ADMINISTRATOR_NAME);
-            table_value(auth_token, ATT_ADMINISTRATOR_GENERATION);
         }
-        return managed_session_current;
+        return csrf_matches;
     }
 
     // Validate the session pair before consulting its independent archive

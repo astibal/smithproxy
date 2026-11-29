@@ -67,7 +67,6 @@ namespace sx::webserver {
         std::string authentication_method {"api_key"};
         bool managed_administrator {false};
         bool expose_auth_token {true};
-        std::uint64_t administrator_generation {0};
     };
 
     static void authorize_response(
@@ -106,8 +105,6 @@ namespace sx::webserver {
         if(grant.managed_administrator) {
             HttpSessions::access_keys[auth_token][HttpSessions::ATT_ADMINISTRATOR_NAME] =
                 TimedOptional(grant.principal, ttl);
-            HttpSessions::access_keys[auth_token][HttpSessions::ATT_ADMINISTRATOR_GENERATION] =
-                TimedOptional(std::to_string(grant.administrator_generation), ttl);
         }
     }
 
@@ -122,8 +119,6 @@ namespace sx::webserver {
 
         const auto& username = login.request->username;
         const auto& password = login.request->password;
-        const auto administrator_generation =
-            sx::admin::AdministratorGenerations::current(username);
         const auto source = authorized::client_address(connection);
         const auto authentication = sx::admin::authenticate(source, username, password);
         if(authentication.status == sx::admin::LoginStatus::throttled) {
@@ -151,8 +146,6 @@ namespace sx::webserver {
             grant.authentication_method = authentication.authentication_method;
             grant.managed_administrator = authentication.managed_administrator;
             grant.expose_auth_token = false;
-            if(grant.managed_administrator)
-                grant.administrator_generation = administrator_generation;
             authorize_response(response, std::move(grant));
             return response;
         }
@@ -348,18 +341,6 @@ namespace sx::webserver {
             administrator_request_limit;
         server.addController(
             std::shared_ptr<lmh::Controller>(administrator_enabled_handler));
-
-        auto* administrator_authentication_handler = new Http_Responder(
-            "PUT",
-            "/api/admin/authentication",
-            authorized::token_protected<Http_JsonResponseParams>(
-                administrator_authentication,
-                authorized::Access::administrator));
-        administrator_authentication_handler->Content_Type = "application/json";
-        administrator_authentication_handler->Max_Request_Body_Size =
-            administrator_request_limit;
-        server.addController(
-            std::shared_ptr<lmh::Controller>(administrator_authentication_handler));
 
         auto* login = new Http_Responder("POST", "/api/login", login_response);
         login->Content_Type = "application/json";
