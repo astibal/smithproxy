@@ -641,7 +641,8 @@ class SshBrokerTests(unittest.TestCase):
             '-p',str(lab.ssh),'test@127.0.0.1'],input=b'quit\r',capture_output=True,env=env,timeout=5)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn(b'hello',result.stdout)
-        self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
+        if os.environ.get('SMITHPROXY_EXPECT_PQ_KEX') == '1':
+            self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
 
     def test_openssh_client_completes_keyboard_interactive_enrollment(self):
         lab = self.lab(); lab.ready()
@@ -707,7 +708,8 @@ class SshBrokerTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'hello', result.stdout)
-        self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
+        if os.environ.get('SMITHPROXY_EXPECT_PQ_KEX') == '1':
+            self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
 
     def test_openssh_forced_password_explains_enrollment_requirement(self):
         lab = self.lab(); lab.ready()

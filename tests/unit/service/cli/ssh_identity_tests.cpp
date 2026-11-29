@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <libssh/libssh.h>
+#include <libssh/libssh_version.h>
 
 TEST(SshIdentity, GeneratesEd25519PrivateKey) {
     const auto encoded = sx::comm::cli::generate_admin_host_key();
@@ -23,7 +24,11 @@ TEST(SshIdentity, RejectsMissingAndMalformedPrivateKeys) {
     EXPECT_FALSE(sx::comm::cli::valid_admin_host_key("not a private key"));
 
     ssh_key generated = nullptr;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 12, 2)
     ASSERT_EQ(SSH_OK, ssh_pki_generate_key(SSH_KEYTYPE_RSA, nullptr, &generated));
+#else
+    ASSERT_EQ(SSH_OK, ssh_pki_generate(SSH_KEYTYPE_RSA, 2048, &generated));
+#endif
     ASSERT_NE(nullptr, generated);
     char* exported = nullptr;
     ASSERT_EQ(SSH_OK, ssh_pki_export_privkey_base64_format(

@@ -1,6 +1,7 @@
 #include <service/cli/ssh_identity.hpp>
 
 #include <libssh/libssh.h>
+#include <libssh/libssh_version.h>
 
 #include <memory>
 
@@ -23,8 +24,12 @@ struct TextDeleter {
 
 std::optional<std::string> generate_admin_host_key() {
     ssh_key generated = nullptr;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 12, 2)
     if(ssh_pki_generate_key(SSH_KEYTYPE_ED25519, nullptr, &generated) != SSH_OK ||
        !generated) {
+#else
+    if(ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &generated) != SSH_OK || !generated) {
+#endif
         return std::nullopt;
     }
     const std::unique_ptr<ssh_key_struct, KeyDeleter> key(generated);

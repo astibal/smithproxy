@@ -8,6 +8,7 @@
 #include <net/if.h>
 
 #include <libssh/libssh.h>
+#include <libssh/libssh_version.h>
 #include <libssh/server.h>
 #include <libssh/callbacks.h>
 #include <openssl/crypto.h>
@@ -116,16 +117,25 @@ struct Bind {
         key = nullptr;
 
         const int process_config = 0;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 12, 2)
+        constexpr const char* key_exchanges =
+            "mlkem768x25519-sha256,sntrup761x25519-sha512,"
+            "sntrup761x25519-sha512@openssh.com,curve25519-sha256,"
+            "curve25519-sha256@libssh.org,ecdh-sha2-nistp256,"
+            "ecdh-sha2-nistp384,ecdh-sha2-nistp521,"
+            "diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,"
+            "diffie-hellman-group14-sha256";
+#else
+        constexpr const char* key_exchanges =
+            "curve25519-sha256,curve25519-sha256@libssh.org,"
+            "ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,"
+            "diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,"
+            "diffie-hellman-group14-sha256";
+#endif
         const std::array<std::pair<ssh_bind_options_e, const void *>, 6> options{
             {{SSH_BIND_OPTIONS_PROCESS_CONFIG, &process_config},
              {SSH_BIND_OPTIONS_BANNER, "OpenSSH"},
-             {SSH_BIND_OPTIONS_KEY_EXCHANGE,
-              "mlkem768x25519-sha256,sntrup761x25519-sha512,"
-              "sntrup761x25519-sha512@openssh.com,curve25519-sha256,"
-              "curve25519-sha256@libssh.org,ecdh-sha2-nistp256,"
-              "ecdh-sha2-nistp384,ecdh-sha2-nistp521,"
-              "diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,"
-              "diffie-hellman-group14-sha256"},
+             {SSH_BIND_OPTIONS_KEY_EXCHANGE, key_exchanges},
              {SSH_BIND_OPTIONS_HOSTKEY_ALGORITHMS, "ssh-ed25519"},
              {SSH_BIND_OPTIONS_CIPHERS_C_S,
               "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"},
