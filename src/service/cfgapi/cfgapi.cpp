@@ -60,6 +60,7 @@
 #include <utils/crypto.hpp>
 #include <resources/default_templates.hpp>
 #include <service/cfgapi/cfg_save.hpp>
+#include <service/cfgapi/capture_quota.hpp>
 #include <service/cfgapi/cfg_numeric.hpp>
 #include <service/cfgapi/cfg_serialization.hpp>
 #include <service/cfgapi/tls_ca_config.hpp>

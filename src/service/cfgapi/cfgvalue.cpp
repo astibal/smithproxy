@@ -42,6 +42,7 @@
 
 #include <service/cfgapi/cfgvalue.hpp>
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/cfgapi/capture_quota.hpp>
 #include <common/log/logan.hpp>
 #include <utils/str.hpp>
 
