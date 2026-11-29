@@ -132,6 +132,21 @@ std::optional<ProcessIdentity> lookup_process_identity(const std::string& user) 
     return ProcessIdentity{entry.pw_uid, entry.pw_gid};
 }
 
+// Prepare the local authentication endpoint before Core drops privileges.
+// The runtime owner must be able to create and later replace its Unix socket.
+bool prepare_admin_auth_directory(
+    const std::optional<std::string>& run_as,
+    const unsigned int tenant_index) {
+    ProcessIdentity owner{::geteuid(), ::getegid()};
+    if(run_as) {
+        const auto identity = lookup_process_identity(*run_as);
+        if(!identity) return false;
+        owner = *identity;
+    }
+    return sx::auth::prepare_admin_auth_socket_directory(
+        tenant_index, owner.uid, owner.gid);
+}
+
 int drop_process_identity(const std::string& run_as) {
     if(geteuid() != 0) {
         errno = EPERM;
@@ -294,9 +309,8 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
     ssh.tenant_index = config->tenant_index;
     ssh.cli_socket_path = plain.unix_socket_path;
     ssh.auth_socket_uid = identity->uid;
-    const std::string tenant_directory = config->tenant_index == 0 ? ""
-        : "/tenant-" + std::to_string(config->tenant_index);
-    ssh.auth_socket_path = "/run/smithproxy" + tenant_directory + "/admin-auth.sock";
+    ssh.auth_socket_path =
+        sx::auth::admin_auth_socket_path(config->tenant_index).string();
 
     const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
     const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;
@@ -337,6 +351,12 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                                  const std::optional<std::string>& public_cli_socket,
                                  const bool console_enabled) {
     auto const& log = DaemonFactory::instance()->get_log();
+
+    if(!prepare_admin_auth_directory(run_as, CfgFactory::get()->tenant_index)) {
+        log.war(
+            "cannot prepare administrator authentication socket directory: %s",
+            string_error().c_str());
+    }
 
     if(sx::privsep::files::start_local_helper({config_file, daemon.pid_file}) != 0) {
         _fat("cannot start privileged file helper: %s", string_error().c_str());

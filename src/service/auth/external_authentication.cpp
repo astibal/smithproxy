@@ -7,6 +7,7 @@
 #include <service/daemon.hpp>
 #include <service/httpd/httpd.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -15,22 +16,63 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace sx::auth {
-namespace {
-
-struct ExternalAuthenticationPolicy {
-    GuiRuntimeCredentialPolicy runtime_credentials;
-    std::filesystem::path admin_socket_path;
-};
-
-std::filesystem::path default_admin_socket_path(const unsigned int tenant_index) {
+std::filesystem::path admin_auth_socket_path(const unsigned int tenant_index) {
     auto directory = std::filesystem::path("/run/smithproxy");
     if(tenant_index != 0U) {
         directory /= "tenant-" + std::to_string(tenant_index);
     }
     return directory / "admin-auth.sock";
 }
+
+bool prepare_admin_auth_socket_directory(
+    const unsigned int tenant_index,
+    const uid_t owner_uid,
+    const gid_t owner_gid) {
+    const auto prepare = [owner_uid, owner_gid](const std::filesystem::path& directory) {
+        std::error_code error;
+        std::filesystem::create_directory(directory, error);
+        if(error) {
+            errno = error.value();
+            return false;
+        }
+
+        struct stat metadata {};
+        const bool directory_loaded = ::lstat(directory.c_str(), &metadata) == 0;
+        const bool real_directory = directory_loaded && S_ISDIR(metadata.st_mode);
+        if(!real_directory) {
+            if(directory_loaded) errno = ENOTDIR;
+            return false;
+        }
+
+        if(::geteuid() == 0 &&
+           ::chown(directory.c_str(), owner_uid, owner_gid) != 0) {
+            return false;
+        }
+        if(::chmod(directory.c_str(), 0750) != 0) return false;
+
+        const bool metadata_reloaded = ::lstat(directory.c_str(), &metadata) == 0;
+        const bool expected_owner = metadata_reloaded &&
+            metadata.st_uid == owner_uid && metadata.st_gid == owner_gid;
+        const bool safe_mode = metadata_reloaded && (metadata.st_mode & 0022) == 0;
+        return expected_owner && safe_mode;
+    };
+
+    const auto root = std::filesystem::path("/run/smithproxy");
+    if(!prepare(root)) return false;
+    if(tenant_index == 0U) return true;
+    return prepare(root / ("tenant-" + std::to_string(tenant_index)));
+}
+
+namespace {
+
+struct ExternalAuthenticationPolicy {
+    GuiRuntimeCredentialPolicy runtime_credentials;
+    std::filesystem::path admin_socket_path;
+};
 
 void report_runtime_credential(
     const bool warning,
@@ -78,7 +120,7 @@ ExternalAuthenticationPolicy load_policy() {
     const auto tenant_index = CfgFactory::get()->tenant_index;
     ExternalAuthenticationPolicy policy;
     policy.runtime_credentials = default_gui_runtime_credentials(tenant_index);
-    policy.admin_socket_path = default_admin_socket_path(tenant_index);
+    policy.admin_socket_path = admin_auth_socket_path(tenant_index);
     if(CfgFactory::get()->using_native_archive()) {
         try {
             const auto gui_config = CfgFactory::get()->archive_config("gui.cfg");
