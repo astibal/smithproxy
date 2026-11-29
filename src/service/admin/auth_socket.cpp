@@ -1,4 +1,5 @@
 #include "auth_socket.hpp"
+#include "auth_challenges.hpp"
 #include "cli_tickets.hpp"
 
 #include <nlohmann/json.hpp>
@@ -79,6 +80,9 @@ nlohmann::json response_for(const sx::admin::LoginResult& result) {
             response["identity"] = result.identity;
             response["authentication_method"] = result.authentication_method;
             break;
+        case Status::challenge_required:
+            response["status"] = "challenge_required";
+            break;
         case Status::rejected:
             response["status"] = "rejected";
             break;
@@ -147,9 +151,14 @@ bool secure_socket_directory(const std::filesystem::path& directory) {
 
 namespace sx::admin {
 
-AuthSocket::AuthSocket(std::filesystem::path path, Authenticate authenticate, Log log):
+AuthSocket::AuthSocket(
+    std::filesystem::path path,
+    Authenticate authenticate,
+    Log log,
+    AnswerChallenge answer_challenge):
     path_(std::move(path)),
     authenticate_(std::move(authenticate)),
+    answer_challenge_(std::move(answer_challenge)),
     log_(std::move(log)) {}
 
 AuthSocket::~AuthSocket() { stop(); }
@@ -322,14 +331,14 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
         try {
             auto request = nlohmann::json::parse(
                 buffer.data(), buffer.data() + received);
+            const bool valid_version = request.is_object() &&
+                request.value("version", 0) == protocol_version;
+            const bool cli_requested = request.value("purpose", std::string{}) == "cli";
+            const auto operation = request.value("operation", std::string{});
 
-            const bool valid_envelope = request.is_object() &&
-                request.value("version", 0) == protocol_version &&
-                request.value("operation", std::string{}) == "authenticate" &&
-                request.contains("username") && request["username"].is_string() &&
-                request.contains("password") && request["password"].is_string();
-
-            if(valid_envelope) {
+            if(valid_version && operation == "authenticate" &&
+               request.contains("username") && request["username"].is_string() &&
+               request.contains("password") && request["password"].is_string()) {
                 const auto username = request["username"].get<std::string>();
                 auto& parsed_password = request["password"].get_ref<std::string&>();
                 Secret password{parsed_password};
@@ -341,12 +350,12 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
 
                 const auto source = authentication_source(request, peer);
                 const bool valid_lengths = !username.empty() && username.size() <= 255U &&
-                    !password.value.empty() && password.value.size() <= 1024U;
+                    (!password.value.empty() || cli_requested) &&
+                    password.value.size() <= 1024U;
                 if(valid_lengths && source) {
                     valid_request = true;
                     const auto result = authenticate_(*source, username, password.value);
                     response = response_for(result);
-                    const bool cli_requested = request.value("purpose", std::string{}) == "cli";
                     if(cli_requested && result.status == LoginStatus::accepted) {
                         const auto ticket = CliTickets::instance().issue(peer.uid,
                             {result.identity});
@@ -356,6 +365,79 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                             response = {{"version", protocol_version}, {"status", "unavailable"}};
                         }
                     }
+                    else if(cli_requested && result.status == LoginStatus::challenge_required &&
+                            result.challenge && answer_challenge_) {
+                        const auto ticket = AuthChallenges::instance().issue(
+                            peer.uid,
+                            {*source, username, result.challenge->kind});
+                        if(!ticket) {
+                            response = {{"version", protocol_version}, {"status", "unavailable"}};
+                        }
+                        else {
+                            response["challenge"] = {
+                                {"ticket", *ticket},
+                                {"kind", result.challenge->kind},
+                                {"prompts", nlohmann::json::array()},
+                            };
+                            for(const auto& prompt : result.challenge->prompts) {
+                                response["challenge"]["prompts"].push_back({
+                                    {"id", prompt.id},
+                                    {"text", prompt.text},
+                                    {"echo", prompt.echo},
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            else if(valid_version && cli_requested && operation == "answer_challenge" &&
+                    request.contains("challenge_ticket") &&
+                    request["challenge_ticket"].is_string() &&
+                    request.contains("answers") && request["answers"].is_object() &&
+                    answer_challenge_) {
+                const auto ticket = request["challenge_ticket"].get<std::string>();
+                std::map<std::string, std::string> answers;
+                bool answers_valid = !ticket.empty() && ticket.size() <= 128U &&
+                    request["answers"].size() <= 8U;
+                for(auto& [id, value] : request["answers"].items()) {
+                    const bool answer_valid = id.size() <= 64U && value.is_string() &&
+                        value.get_ref<const std::string&>().size() <= 1024U;
+                    if(!answer_valid) {
+                        answers_valid = false;
+                        break;
+                    }
+                    answers.emplace(id, value.get<std::string>());
+                }
+
+                valid_request = answers_valid;
+                auto context = valid_request
+                    ? AuthChallenges::instance().consume(ticket, peer.uid)
+                    : std::nullopt;
+                if(context) {
+                    const auto result = answer_challenge_(
+                        context->source, context->username, context->kind, answers);
+                    response = response_for(result);
+                    if(result.status == LoginStatus::accepted) {
+                        const auto cli_ticket = CliTickets::instance().issue(
+                            peer.uid, {result.identity});
+                        if(cli_ticket) {
+                            response["cli_ticket"] = *cli_ticket;
+                        }
+                        else {
+                            response = {{"version", protocol_version}, {"status", "unavailable"}};
+                        }
+                    }
+                }
+                else if(valid_request) {
+                    response = {
+                        {"version", protocol_version},
+                        {"status", "rejected"},
+                    };
+                }
+
+                for(auto& [id, value] : answers) {
+                    (void)id;
+                    if(!value.empty()) OPENSSL_cleanse(value.data(), value.size());
                 }
             }
         }

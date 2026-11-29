@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string_view>
 #include <thread>
 
@@ -17,11 +18,20 @@ public:
         std::string_view source,
         std::string_view username,
         std::string_view password)>;
+    using AnswerChallenge = std::function<LoginResult(
+        std::string_view source,
+        std::string_view username,
+        std::string_view kind,
+        const std::map<std::string, std::string>& answers)>;
     using Log = std::function<void(bool warning, std::string_view message)>;
 
     // Creates a local JSON authentication endpoint. The callback owns the
     // authentication policy; this class owns only transport and lifecycle.
-    explicit AuthSocket(std::filesystem::path path, Authenticate authenticate, Log log = {});
+    explicit AuthSocket(
+        std::filesystem::path path,
+        Authenticate authenticate,
+        Log log = {},
+        AnswerChallenge answer_challenge = {});
     ~AuthSocket();
 
     // Publishes the Unix socket and starts its worker. Returns false when the
@@ -50,6 +60,7 @@ private:
 
     std::filesystem::path path_;
     Authenticate authenticate_;
+    AnswerChallenge answer_challenge_;
     Log log_;
     std::thread worker_;
     std::atomic_bool running_ {false};

@@ -547,7 +547,9 @@ target_include_directories(smithproxy-cli-broker PRIVATE ${PROJECT_SOURCE_DIR}/s
 target_link_libraries(smithproxy-cli-broker pthread sxcftar::sxcftar)
 if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy-cli-broker PRIVATE USE_LIBSSH)
-    target_sources(smithproxy-cli-broker PRIVATE src/service/cli/ssh_cli.cpp)
+    target_sources(smithproxy-cli-broker PRIVATE
+            src/service/cli/auth_socket_client.cpp
+            src/service/cli/ssh_cli.cpp)
     target_link_libraries(smithproxy-cli-broker LibSSH::LibSSH)
 endif()
 
@@ -1618,6 +1620,7 @@ target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib pthre
 if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy PRIVATE USE_LIBSSH)
     target_sources(smithproxy PRIVATE
+            src/service/cli/auth_socket_client.cpp
             src/service/cli/ssh_cli.cpp
             src/proxy/ssh/sshmitm.cpp
             src/proxy/ssh/sshstream.cpp)

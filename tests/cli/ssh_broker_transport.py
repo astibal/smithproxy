@@ -63,6 +63,7 @@ class Lab:
         self.acceptor.start()
         self.auth_requests = []
         self.auth_response = None
+        self.auth_handler = None
         self.auth_delay = 0
         self.tickets = set()
         self.front_connections = 0
@@ -119,6 +120,8 @@ class Lab:
                                     'authentication_method': 'password', 'cli_ticket': ticket}
                     if self.auth_response is not None:
                         response = self.auth_response
+                    if self.auth_handler is not None:
+                        response = self.auth_handler(request)
                     wire = response if isinstance(response, bytes) else json.dumps(response).encode()
                     client.sendall(wire)
                 except (OSError, ValueError):
@@ -220,6 +223,21 @@ class Lab:
             raise
         return tr
 
+    def connect_interactive(self, handler, user='test'):
+        tr = paramiko.Transport((self.address, self.ssh))
+        tr.start_client(timeout=3)
+        assert tr.remote_version == 'SSH-2.0-OpenSSH'
+        expected_key = paramiko.Ed25519Key.from_private_key_file(str(self.key))
+        if tr.get_remote_server_key() != expected_key:
+            tr.close()
+            raise AssertionError('port belongs to another SSH server')
+        try:
+            tr.auth_interactive(user, handler)
+        except BaseException:
+            tr.close()
+            raise
+        return tr
+
     def shell(self, tr):
         channel = tr.open_session(timeout=3)
         channel.settimeout(3)
@@ -283,6 +301,97 @@ class SshBrokerTests(unittest.TestCase):
             lab.connect(password='wrong')
         self.assertEqual(lab.front_connections, 0)
         self.assertEqual(lab.auth_requests[-1]['password'], 'wrong')
+
+    def test_keyboard_interactive_completes_enrollment_challenge(self):
+        lab = self.lab()
+        lab.ready()
+        challenge_ticket = secrets.token_hex(32)
+
+        def auth_handler(request):
+            if request.get('operation') == 'authenticate':
+                self.assertEqual(request.get('username'), 'alice')
+                self.assertEqual(request.get('password'), '')
+                return {
+                    'version': 1,
+                    'status': 'challenge_required',
+                    'challenge': {
+                        'ticket': challenge_ticket,
+                        'kind': 'enrollment',
+                        'prompts': [
+                            {'id': 'enrollment_token', 'text': 'Enrollment token:', 'echo': False},
+                            {'id': 'new_password', 'text': 'New password:', 'echo': False},
+                            {'id': 'confirmation', 'text': 'Confirm new password:', 'echo': False},
+                        ],
+                    },
+                }
+            self.assertEqual(request.get('operation'), 'answer_challenge')
+            self.assertEqual(request.get('challenge_ticket'), challenge_ticket)
+            self.assertEqual(request.get('answers'), {
+                'enrollment_token': 'issued-token',
+                'new_password': 'new-password',
+                'confirmation': 'new-password',
+            })
+            ticket = secrets.token_hex(32)
+            lab.tickets.add(ticket)
+            return {
+                'version': 1,
+                'status': 'accepted',
+                'identity': 'alice',
+                'authentication_method': 'enrollment',
+                'cli_ticket': ticket,
+            }
+
+        lab.auth_handler = auth_handler
+        prompt_round = 0
+
+        def prompts(title, instructions, questions):
+            nonlocal prompt_round
+            prompt_round += 1
+            if prompt_round == 1:
+                self.assertEqual(len(questions), 1)
+                return ['']
+            self.assertEqual([question for question, _ in questions], [
+                'Enrollment token:', 'New password:', 'Confirm new password:'])
+            return ['issued-token', 'new-password', 'new-password']
+
+        with lab.connect_interactive(prompts, user='alice') as transport:
+            channel = lab.shell(transport)
+            channel.sendall(b'quit\r')
+            self.assertEqual(channel.recv(64), b'quit\r')
+        self.assertEqual(prompt_round, 2)
+
+    def test_rejected_enrollment_challenge_never_reaches_cli(self):
+        lab = self.lab()
+        lab.ready()
+        challenge_ticket = secrets.token_hex(32)
+
+        def auth_handler(request):
+            if request.get('operation') == 'authenticate':
+                return {
+                    'version': 1,
+                    'status': 'challenge_required',
+                    'challenge': {
+                        'ticket': challenge_ticket,
+                        'kind': 'enrollment',
+                        'prompts': [
+                            {'id': 'enrollment_token', 'text': 'Enrollment token:', 'echo': False},
+                            {'id': 'new_password', 'text': 'New password:', 'echo': False},
+                            {'id': 'confirmation', 'text': 'Confirm new password:', 'echo': False},
+                        ],
+                    },
+                }
+            return {'version': 1, 'status': 'rejected'}
+
+        lab.auth_handler = auth_handler
+
+        def prompts(_title, _instructions, questions):
+            if len(questions) == 1:
+                return ['']
+            return ['wrong-token', 'new-password', 'new-password']
+
+        with self.assertRaises(paramiko.AuthenticationException):
+            lab.connect_interactive(prompts, user='alice')
+        self.assertEqual(lab.front_connections, 0)
 
     def test_missing_auth_socket_fails_closed(self):
         lab = self.lab()

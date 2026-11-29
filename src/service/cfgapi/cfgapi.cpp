@@ -57,6 +57,7 @@
 
 
 #include <service/cfgapi/cfgapi.hpp>
+#include <utils/crypto.hpp>
 #include <resources/default_templates.hpp>
 #include <service/cfgapi/cfg_save.hpp>
 #include <service/cfgapi/cfg_numeric.hpp>
@@ -265,6 +266,32 @@ sx::admin::ChangeResult CfgFactory::create_administrator(
     return store.create(
         std::move(expected_revision), std::move(expected_archive_hash),
         std::move(name), password);
+}
+
+sx::admin::ChangeResult CfgFactory::enroll_administrator(
+    std::string name,
+    std::string_view password) {
+    auto factory = get();
+    if(!factory->using_native_archive()) {
+        return {
+            sx::admin::ChangeStatus::persistence_error,
+            {},
+            "native configuration archive is unavailable",
+        };
+    }
+
+    const auto revision = board()->revision_state();
+    const auto archive_hash = sx::crypto::sha256(factory->archive_storage_.current());
+    if(!archive_hash) {
+        return {
+            sx::admin::ChangeStatus::persistence_error,
+            {},
+            "configuration archive hash is unavailable",
+        };
+    }
+
+    return create_administrator(
+        revision.current_id, *archive_hash, std::move(name), password);
 }
 
 sx::admin::ChangeResult CfgFactory::change_administrator_password(

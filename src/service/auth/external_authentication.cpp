@@ -112,7 +112,8 @@ public:
         admin_auth_socket_(
             policy_.admin_socket_path,
             sx::admin::authenticate,
-            report_auth_socket) {}
+            report_auth_socket,
+            sx::admin::answer_challenge) {}
 
     ~AdminAuthProvider() { stop(); }
 

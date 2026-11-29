@@ -2,6 +2,7 @@
 #include <service/cli/ssh_policy.hpp>
 #include <service/cli/auth_socket_client.hpp>
 #include <service/cli/cli_broker.hpp>
+#include <service/cli/ssh_handoff.hpp>
 
 #include <vars.hpp>
 #include <net/if.h>
@@ -9,12 +10,15 @@
 #include <libssh/libssh.h>
 #include <libssh/server.h>
 #include <libssh/callbacks.h>
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <map>
+#include <optional>
 #include <poll.h>
 #include <vector>
 #include <arpa/inet.h>
@@ -203,6 +207,12 @@ std::string peer_address(const sockaddr_storage &address) {
 }
 
 struct Session {
+    enum class InteractiveStage {
+        none,
+        credential,
+        challenge,
+    };
+
     ssh_session ssh = ssh_new();
     ssh_channel channel = nullptr;
     ssh_event event = nullptr;
@@ -211,6 +221,8 @@ struct Session {
     OwnedFd core{-1, close_descriptor};
     AuthSocketClient authentication;
     ssh_message login_message = nullptr;
+    InteractiveStage interactive_stage {InteractiveStage::none};
+    std::string interactive_username;
     bool handoff_confirmed = false;
     std::string handoff_reply;
 
@@ -273,6 +285,74 @@ struct Session {
     }
 
     static Session &self(void *data) { return *static_cast<Session *>(data); }
+
+    bool restore_event_session() {
+        if(event_added) return true;
+        if(ssh_event_add_session(event, ssh) != SSH_OK) return false;
+        event_added = true;
+        return true;
+    }
+
+    bool request_interactive(
+        ssh_message message,
+        std::string_view instruction,
+        const std::vector<AuthSocketClient::Prompt>& prompts) {
+        const std::string instruction_text(instruction);
+        std::vector<const char*> texts;
+        std::vector<char> echo;
+        texts.reserve(prompts.size());
+        echo.reserve(prompts.size());
+        for(const auto& prompt : prompts) {
+            texts.push_back(prompt.text.c_str());
+            echo.push_back(prompt.echo ? 1 : 0);
+        }
+        return ssh_message_auth_interactive_request(
+            message,
+            "Smithproxy administrator authentication",
+            instruction_text.c_str(),
+            static_cast<unsigned>(texts.size()),
+            texts.data(),
+            echo.data()) == SSH_OK;
+    }
+
+    std::optional<std::vector<std::string>> interactive_answers(
+        std::size_t expected) const {
+        const int count = ssh_userauth_kbdint_getnanswers(ssh);
+        if(count < 0 || static_cast<std::size_t>(count) != expected) {
+            return std::nullopt;
+        }
+
+        std::vector<std::string> answers;
+        answers.reserve(expected);
+        for(std::size_t index = 0; index < expected; ++index) {
+            const char* answer = ssh_userauth_kbdint_getanswer(
+                ssh, static_cast<unsigned>(index));
+            if(!answer || ::strnlen(answer, 1025) > 1024) return std::nullopt;
+            answers.emplace_back(answer);
+        }
+        return answers;
+    }
+
+    bool begin_authentication(const char* user, const char* password) {
+        const auto valid = [](const char* value, std::size_t limit, bool allow_empty) {
+            const auto length = value ? ::strnlen(value, limit + 1) : 0;
+            return (allow_empty || length > 0) && length <= limit &&
+                printable_login(std::string_view(value ? value : "", length), limit);
+        };
+        const bool input_ok = valid(user, 128, false) && valid(password, 1024, true);
+        if(!input_ok || admission.blocked(ip, SshClock::now())) {
+            admission.fail(ip, SshClock::now());
+            return finish_authentication(false);
+        }
+        if(!authentication.start(
+               config.auth_socket_path, user, password, config.auth_socket_uid, ip)) {
+            return finish_authentication(false);
+        }
+        if(ssh_event_remove_session(event, ssh) != SSH_OK) return false;
+        event_added = false;
+        return true;
+    }
+
     bool poll_authentication() {
         if(!login_message) {
             // In nonblocking mode messages are queued by the libssh event loop.
@@ -289,38 +369,80 @@ struct Session {
                 login_message = nullptr;
                 return allowed && result == SSH_OK;
             }
-            const bool password_request = ssh_message_type(login_message) == SSH_REQUEST_AUTH &&
-                ssh_message_subtype(login_message) == SSH_AUTH_METHOD_PASSWORD;
-            if(!password_request || authenticated) {
+            const bool authentication_request =
+                ssh_message_type(login_message) == SSH_REQUEST_AUTH;
+            const int method = authentication_request
+                ? ssh_message_subtype(login_message) : 0;
+            const bool password_request = method == SSH_AUTH_METHOD_PASSWORD;
+            const bool interactive_request = method == SSH_AUTH_METHOD_INTERACTIVE;
+            if((!password_request && !interactive_request) || authenticated) {
                 ssh_message_reply_default(login_message);
                 ssh_message_free(login_message);
                 login_message = nullptr;
                 return true;
             }
+            const char* user = ssh_message_auth_user(login_message);
+            if(password_request) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-            const char* user = ssh_message_auth_user(login_message);
-            const char* password = ssh_message_auth_password(login_message);
+                const char* password = ssh_message_auth_password(login_message);
 #pragma GCC diagnostic pop
-            const auto valid = [](const char* value, std::size_t limit) {
-                const auto length = value ? ::strnlen(value, limit + 1) : 0;
-                return length > 0 && printable_login(std::string_view(value, length), limit);
-            };
-            const bool input_ok = valid(user, 128) && valid(password, 1024);
-            if(!input_ok || admission.blocked(ip, SshClock::now())) {
-                admission.fail(ip, SshClock::now());
-                return finish_authentication(false);
+                return begin_authentication(user, password);
             }
-            if(!authentication.start(
-                   config.auth_socket_path, user, password, config.auth_socket_uid, ip)) {
-                return finish_authentication(false);
+
+            const bool response = ssh_message_auth_kbdint_is_response(login_message) == 1;
+            if(!response) {
+                const auto length = user ? ::strnlen(user, 129) : 0;
+                const bool valid_user = length > 0 && length <= 128 &&
+                    printable_login(std::string_view(user, length), 128);
+                if(!valid_user || interactive_stage != InteractiveStage::none) {
+                    return finish_authentication(false);
+                }
+                interactive_username.assign(user, length);
+                const std::vector<AuthSocketClient::Prompt> prompts{
+                    {"credential", "Password (leave empty to enroll):", false},
+                };
+                const bool sent = request_interactive(
+                    login_message,
+                    "Enter the administrator password, or leave it empty to enroll.",
+                    prompts);
+                ssh_message_free(login_message);
+                login_message = nullptr;
+                interactive_stage = InteractiveStage::credential;
+                return sent;
             }
-            // Stop reading this peer while Core verifies the password. This
-            // bounds queued SSH requests without blocking other sessions.
-            if(ssh_event_remove_session(event, ssh) != SSH_OK) {
-                return false;
+
+            if(interactive_stage == InteractiveStage::credential) {
+                auto answers = interactive_answers(1);
+                if(!answers) return finish_authentication(false);
+                const bool started = begin_authentication(
+                    interactive_username.c_str(), answers->front().c_str());
+                if(!answers->front().empty()) {
+                    OPENSSL_cleanse(answers->front().data(), answers->front().size());
+                }
+                return started;
             }
-            event_added = false;
+
+            if(interactive_stage == InteractiveStage::challenge) {
+                auto values = interactive_answers(authentication.prompts.size());
+                if(!values) return finish_authentication(false);
+                std::map<std::string, std::string> answers;
+                for(std::size_t index = 0; index < values->size(); ++index) {
+                    answers.emplace(authentication.prompts[index].id, std::move((*values)[index]));
+                }
+                const bool started = authentication.start_challenge(
+                    config.auth_socket_path, config.auth_socket_uid, answers);
+                for(auto& [id, value] : answers) {
+                    (void)id;
+                    if(!value.empty()) OPENSSL_cleanse(value.data(), value.size());
+                }
+                if(!started) return finish_authentication(false);
+                if(ssh_event_remove_session(event, ssh) != SSH_OK) return false;
+                event_added = false;
+                return true;
+            }
+
+            return finish_authentication(false);
         }
 
         const auto result = authentication.poll();
@@ -330,21 +452,31 @@ struct Session {
         if(result == AuthSocketClient::State::rejected) {
             admission.fail(ip, SshClock::now());
         }
+        if(result == AuthSocketClient::State::challenge_required) {
+            if(interactive_stage != InteractiveStage::credential ||
+               !restore_event_session()) return false;
+            const bool sent = request_interactive(
+                login_message,
+                "Complete administrator enrollment.",
+                authentication.prompts);
+            ssh_message_free(login_message);
+            login_message = nullptr;
+            interactive_stage = InteractiveStage::challenge;
+            return sent;
+        }
         return finish_authentication(result == AuthSocketClient::State::accepted);
     }
 
     bool finish_authentication(bool accepted) {
-        if(!event_added) {
-            if(ssh_event_add_session(event, ssh) != SSH_OK) {
-                return false;
-            }
-            event_added = true;
-        }
+        if(!restore_event_session()) return false;
         const int result = accepted ? ssh_message_auth_reply_success(login_message, 0)
                                     : ssh_message_reply_default(login_message);
         ssh_message_free(login_message);
         login_message = nullptr;
         authenticated = accepted && result == SSH_OK;
+        if(!authenticated) authentication.reset();
+        interactive_stage = InteractiveStage::none;
+        interactive_username.clear();
         if(authenticated && ssh_set_server_callbacks(ssh, &server_callbacks) != SSH_OK) {
             return false;
         }
@@ -424,7 +556,9 @@ struct Session {
         ssh_callbacks_init(&server_callbacks);
         // Keep authentication messages queued until Core answers. Installing
         // server callbacks here would make libssh reject unhandled auth messages.
-        ssh_set_auth_methods(ssh, SSH_AUTH_METHOD_PASSWORD);
+        ssh_set_auth_methods(
+            ssh,
+            SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE);
         const int result = ssh_handle_key_exchange(ssh);
         key_exchange_done = result == SSH_OK;
         if(!key_exchange_done && result != SSH_AGAIN) {
