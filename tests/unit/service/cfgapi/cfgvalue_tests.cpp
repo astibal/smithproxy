@@ -179,6 +179,289 @@ TEST(CfgValue, RuntimeTuningFieldsAreRegisteredWithExactBounds) {
     }
 }
 
+TEST(CfgValue, ActiveListenerAndCaptureFieldsAreRegistered) {
+    for(const auto* path : {
+            "settings.cli.address",
+            "settings.cli.bind_interface",
+            "settings.cli.ssh.enabled",
+            "settings.cli.ssh.address",
+            "settings.cli.ssh.port",
+            "settings.cli.ssh.bind_interface",
+            "settings.http_api.allow_api_header",
+            "captures.local.file_prefix",
+            "captures.local.file_suffix",
+            "captures.remote.bind_interface",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto ssh_enabled = CfgValueHelp::get().find("settings.cli.ssh.enabled");
+    ASSERT_TRUE(ssh_enabled);
+    EXPECT_TRUE(ssh_enabled->get().value_filter().back()("true").accepted());
+    EXPECT_FALSE(ssh_enabled->get().value_filter().back()("invalid").accepted());
+
+    const auto ssh_port = CfgValueHelp::get().find("settings.cli.ssh.port");
+    ASSERT_TRUE(ssh_port);
+    EXPECT_TRUE(ssh_port->get().value_filter().back()("1").accepted());
+    EXPECT_TRUE(ssh_port->get().value_filter().back()("65535").accepted());
+    EXPECT_FALSE(ssh_port->get().value_filter().back()("0").accepted());
+    EXPECT_FALSE(ssh_port->get().value_filter().back()("65536").accepted());
+
+    const auto gre_format = CfgValueHelp::get().find("captures.remote.gre_format");
+    ASSERT_TRUE(gre_format);
+    for(const auto* format : {"traffic", "pcapng", "spq1"}) {
+        EXPECT_TRUE(gre_format->get().value_filter().back()(format).accepted()) << format;
+    }
+    EXPECT_FALSE(gre_format->get().value_filter().back()("invalid").accepted());
+}
+
+TEST(CfgValue, ActiveScalarAndListSettingsAreRegisteredWithTypedValidation) {
+    for(const auto* path : {
+            "settings.certs_path",
+            "settings.default_write_payload",
+            "settings.messages_dir",
+            "settings.tpool_log",
+            "settings.nameservers",
+            "settings.udp_quick_ports",
+            "settings.socks.ipver_mixing",
+            "settings.socks.prefer_ipv6",
+            "settings.web_rating.wot_key",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    for(const auto* path : {
+            "settings.default_write_payload",
+            "settings.tpool_log",
+            "settings.socks.ipver_mixing",
+            "settings.socks.prefer_ipv6",
+        }) {
+        const auto value = CfgValueHelp::get().find(path);
+        ASSERT_TRUE(value) << path;
+        EXPECT_TRUE(value->get().value_filter().back()("true").accepted()) << path;
+        EXPECT_FALSE(value->get().value_filter().back()("invalid").accepted()) << path;
+    }
+
+    const auto nameservers = CfgValueHelp::get().find("settings.nameservers");
+    ASSERT_TRUE(nameservers);
+    EXPECT_TRUE(nameservers->get().value_filter().back()("192.0.2.53").accepted());
+    EXPECT_TRUE(nameservers->get().value_filter().back()("2001:db8::53").accepted());
+    EXPECT_FALSE(nameservers->get().value_filter().back()("resolver.example").accepted());
+
+    const auto quick_ports = CfgValueHelp::get().find("settings.udp_quick_ports");
+    ASSERT_TRUE(quick_ports);
+    EXPECT_TRUE(quick_ports->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(quick_ports->get().value_filter().back()("65535").accepted());
+    EXPECT_FALSE(quick_ports->get().value_filter().back()("65536").accepted());
+}
+
+TEST(CfgValue, ContentProfileSchemaCoversOptionsLimitsAndReplacementRules) {
+    for(const auto* path : {
+            "content_profiles.[x].write_payload",
+            "content_profiles.[x].write_limit_client",
+            "content_profiles.[x].write_limit_server",
+            "content_profiles.[x].webhook_enable",
+            "content_profiles.[x].webhook_lock_traffic",
+            "content_profiles.[x].ja4_tls_ch",
+            "content_profiles.[x].ja4_tls_ch_ignore_sni",
+            "content_profiles.[x].ja4_tls_sh",
+            "content_profiles.[x].ja4_http",
+            "content_profiles.[x].rules_session_filter",
+            "content_profiles.[x].content_rules.[x].match",
+            "content_profiles.[x].content_rules.[x].replace",
+            "content_profiles.[x].content_rules.[x].fill_length",
+            "content_profiles.[x].content_rules.[x].replace_each_nth",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto payload = CfgValueHelp::get().find("content_profiles.[x].write_payload");
+    ASSERT_TRUE(payload);
+    EXPECT_TRUE(payload->get().value_filter().back()("false").accepted());
+    EXPECT_FALSE(payload->get().value_filter().back()("invalid").accepted());
+
+    const auto limit = CfgValueHelp::get().find("content_profiles.[x].write_limit_client");
+    ASSERT_TRUE(limit);
+    EXPECT_TRUE(limit->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(limit->get().value_filter().back()("9007199254740991").accepted());
+    EXPECT_FALSE(limit->get().value_filter().back()("9007199254740992").accepted());
+
+    const auto nth = CfgValueHelp::get().find(
+        "content_profiles.[x].content_rules.[x].replace_each_nth");
+    ASSERT_TRUE(nth);
+    EXPECT_TRUE(nth->get().value_filter().back()("-2147483648").accepted());
+    EXPECT_TRUE(nth->get().value_filter().back()("2147483647").accepted());
+    EXPECT_FALSE(nth->get().value_filter().back()("2147483648").accepted());
+    EXPECT_FALSE(nth->get().value_filter().back()("1suffix").accepted());
+}
+
+TEST(CfgValue, PolicySchemaCoversIdentityStateRolesAndAllProfileReferences) {
+    for(const auto* path : {
+            "policy.[x].name",
+            "policy.[x].disabled",
+            "policy.[x].ingress_role",
+            "policy.[x].egress_role",
+            "policy.[x].script_profile",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto disabled = CfgValueHelp::get().find("policy.[x].disabled");
+    ASSERT_TRUE(disabled);
+    EXPECT_TRUE(disabled->get().value_filter().back()("true").accepted());
+    EXPECT_FALSE(disabled->get().value_filter().back()("invalid").accepted());
+}
+
+TEST(CfgValue, AuxiliaryProfileSchemaCoversDnsScriptsAndLegacyAuthIdentities) {
+    for(const auto* path : {
+            "alg_dns_profiles.[x].match_request_id",
+            "alg_dns_profiles.[x].randomize_id",
+            "alg_dns_profiles.[x].cached_responses",
+            "script_profiles.[x].type",
+            "script_profiles.[x].script-file",
+            "auth_profiles.[x].authenticate",
+            "auth_profiles.[x].resolve",
+            "auth_profiles.[x].identities.[x].detection_profile",
+            "auth_profiles.[x].identities.[x].content_profile",
+            "auth_profiles.[x].identities.[x].tls_profile",
+            "auth_profiles.[x].identities.[x].alg_dns_profile",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto dns = CfgValueHelp::get().find(
+        "alg_dns_profiles.[x].match_request_id");
+    ASSERT_TRUE(dns);
+    EXPECT_TRUE(dns->get().value_filter().back()("false").accepted());
+    EXPECT_FALSE(dns->get().value_filter().back()("invalid").accepted());
+
+    const auto script_type = CfgValueHelp::get().find("script_profiles.[x].type");
+    ASSERT_TRUE(script_type);
+    EXPECT_TRUE(script_type->get().value_filter().back()("-1").accepted());
+    EXPECT_TRUE(script_type->get().value_filter().back()("1").accepted());
+    EXPECT_FALSE(script_type->get().value_filter().back()("2").accepted());
+}
+
+TEST(CfgValue, AuthorityAndSignatureSchemasCoverEditableFieldsAndRuntimeBounds) {
+    for(const auto* path : {
+            "tls_ca.[x].path",
+            "starttls_signatures.[x].name",
+            "starttls_signatures.[x].cat",
+            "starttls_signatures.[x].side",
+            "starttls_signatures.[x].severity",
+            "starttls_signatures.[x].group",
+            "starttls_signatures.[x].enables",
+            "starttls_signatures.[x].engine",
+            "starttls_signatures.[x].flow.[x].side",
+            "starttls_signatures.[x].flow.[x].type",
+            "starttls_signatures.[x].flow.[x].signature",
+            "starttls_signatures.[x].flow.[x].bytes_start",
+            "starttls_signatures.[x].flow.[x].bytes_max",
+            "detection_signatures.[x].name",
+            "detection_signatures.[x].flow.[x].signature",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto byte_limit = CfgValueHelp::get().find(
+        "detection_signatures.[x].flow.[x].bytes_max");
+    ASSERT_TRUE(byte_limit);
+    EXPECT_TRUE(byte_limit->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(byte_limit->get().value_filter().back()("2147483647").accepted());
+    EXPECT_FALSE(byte_limit->get().value_filter().back()("2147483648").accepted());
+}
+
+TEST(CfgValue, DebugSchemaCoversGlobalFlagsAndTypedModuleOverrides) {
+    for(const auto* path : {
+            "debug.log_data_crc",
+            "debug.log_sockets",
+            "debug.log_online_cx_name",
+            "debug.log_srclines",
+            "debug.log_srclines_always",
+            "debug.log.sslcom",
+            "debug.log.sslmitmcom",
+            "debug.log.sslcertstore",
+            "debug.log.proxy",
+            "debug.log.epoll",
+            "debug.log.alg_dns",
+            "debug.log.pkt_dns",
+            "debug.log.mtrace",
+            "debug.log.openssl_mem_dbg",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto level = CfgValueHelp::get().find("debug.log.proxy");
+    ASSERT_TRUE(level);
+    EXPECT_TRUE(level->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(level->get().value_filter().back()("10").accepted());
+    EXPECT_FALSE(level->get().value_filter().back()("-1").accepted());
+    EXPECT_FALSE(level->get().value_filter().back()("11").accepted());
+
+    const auto flag = CfgValueHelp::get().find("debug.log.mtrace");
+    ASSERT_TRUE(flag);
+    EXPECT_TRUE(flag->get().value_filter().back()("true").accepted());
+    EXPECT_FALSE(flag->get().value_filter().back()("trace").accepted());
+}
+
+TEST(CfgValue, TlsProfileSchemaCoversSecurityOptionsAndExactBounds) {
+    for(const auto* path : {
+            "tls_profiles.[x].inspect",
+            "tls_profiles.[x].no_fallback_bypass",
+            "tls_profiles.[x].client_hello_timeout",
+            "tls_profiles.[x].handshake_timeout",
+            "tls_profiles.[x].use_pfs",
+            "tls_profiles.[x].left_use_pfs",
+            "tls_profiles.[x].right_use_pfs",
+            "tls_profiles.[x].left_disable_reuse",
+            "tls_profiles.[x].right_disable_reuse",
+            "tls_profiles.[x].allow_untrusted_issuers",
+            "tls_profiles.[x].allow_invalid_certs",
+            "tls_profiles.[x].allow_self_signed",
+            "tls_profiles.[x].ocsp_mode",
+            "tls_profiles.[x].ocsp_stapling",
+            "tls_profiles.[x].ocsp_stapling_mode",
+            "tls_profiles.[x].ct_enable",
+            "tls_profiles.[x].failed_certcheck_replacement",
+            "tls_profiles.[x].failed_certcheck_override",
+            "tls_profiles.[x].failed_certcheck_override_timeout",
+            "tls_profiles.[x].failed_certcheck_override_timeout_type",
+            "tls_profiles.[x].client_cert_action",
+            "tls_profiles.[x].only_custom_certs",
+            "tls_profiles.[x].sni_filter_bypass",
+            "tls_profiles.[x].redirect_warning_ports",
+            "tls_profiles.[x].sslkeylog",
+        }) {
+        EXPECT_TRUE(CfgValueHelp::get().find(path)) << path;
+    }
+
+    const auto timeout = CfgValueHelp::get().find("tls_profiles.[x].handshake_timeout");
+    ASSERT_TRUE(timeout);
+    EXPECT_TRUE(timeout->get().value_filter().back()("1").accepted());
+    EXPECT_TRUE(timeout->get().value_filter().back()("2147483647").accepted());
+    EXPECT_FALSE(timeout->get().value_filter().back()("0").accepted());
+    EXPECT_FALSE(timeout->get().value_filter().back()("2147483648").accepted());
+
+    const auto ocsp_mode = CfgValueHelp::get().find("tls_profiles.[x].ocsp_mode");
+    ASSERT_TRUE(ocsp_mode);
+    EXPECT_TRUE(ocsp_mode->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(ocsp_mode->get().value_filter().back()("2").accepted());
+    EXPECT_FALSE(ocsp_mode->get().value_filter().back()("3").accepted());
+
+    const auto action = CfgValueHelp::get().find("tls_profiles.[x].client_cert_action");
+    ASSERT_TRUE(action);
+    EXPECT_TRUE(action->get().value_filter().back()("use_configured").accepted());
+    EXPECT_TRUE(action->get().value_filter().back()("tls_bypass").accepted());
+    EXPECT_FALSE(action->get().value_filter().back()("invalid").accepted());
+
+    const auto warning_port = CfgValueHelp::get().find(
+        "tls_profiles.[x].redirect_warning_ports");
+    ASSERT_TRUE(warning_port);
+    EXPECT_TRUE(warning_port->get().value_filter().back()("0").accepted());
+    EXPECT_TRUE(warning_port->get().value_filter().back()("65535").accepted());
+    EXPECT_FALSE(warning_port->get().value_filter().back()("65536").accepted());
+}
+
 TEST(CfgFactorySerialization, LargeConfigurationCannotBlockOnPipeCapacity) {
     libconfig::Config config;
     auto& entries = config.getRoot().add("entries", libconfig::Setting::TypeList);

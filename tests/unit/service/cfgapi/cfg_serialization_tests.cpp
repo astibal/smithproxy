@@ -41,13 +41,13 @@ TEST(CfgSerialization, CopiesBooleanWithoutCoercingOtherTypes) {
     libconfig::Config destination;
     auto& settings = destination.getRoot().add("settings", libconfig::Setting::TypeGroup);
 
-    EXPECT_TRUE(cfgapi_detail::copy_boolean_setting(
+    EXPECT_TRUE(cfgapi_detail::copy_bool(
         source.lookup("settings"), settings, "enabled"));
-    EXPECT_TRUE(cfgapi_detail::copy_boolean_setting(
+    EXPECT_TRUE(cfgapi_detail::copy_bool(
         source.lookup("settings"), settings, "disabled"));
-    EXPECT_FALSE(cfgapi_detail::copy_boolean_setting(
+    EXPECT_FALSE(cfgapi_detail::copy_bool(
         source.lookup("settings"), settings, "missing"));
-    EXPECT_FALSE(cfgapi_detail::copy_boolean_setting(
+    EXPECT_FALSE(cfgapi_detail::copy_bool(
         source.lookup("settings"), settings, "ignored"));
 
     EXPECT_TRUE(static_cast<bool>(settings["enabled"]));

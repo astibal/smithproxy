@@ -427,6 +427,20 @@ script_profiles = {
             require(cli.command("disable"), ">")
             require(cli.command("en"), "Password:")
             require(cli.command("libcli2-test-password"), "#")
+
+            # Privilege gained through the legacy plaintext TCP console must
+            # not authorize replacement of the credential protecting that
+            # same console. SSH sessions carry a Core-issued administrator
+            # identity and exercise the positive path in the SSH suite.
+            require(cli.command("configure terminal"), "(config:/)")
+            cli.command_ok("edit settings cli")
+            require(
+                cli.command_failed("set enable_password attacker-chosen"),
+                "privileged mode is required",
+            )
+            cli.command_ok("end")
+            cli.command_ok("exit")
+
             require(cli.command_ok("show"), "Version:")
             status_text = cli.command_ok("show status")
             for field in ("Total sessions:", "OpenSSL:", "Built against:", "ngtcp2:"):
