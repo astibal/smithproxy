@@ -85,6 +85,22 @@ CfgValue::filter_retval VALUE_UINT_RANGE(std::string const& v) {
     return VALUE_UINT_RANGE_GEN(a, b, v);
 }
 
+template <long long A, long long B>
+CfgValue::filter_retval VALUE_INT_RANGE(std::string const& value) {
+    long long parsed{};
+    const auto [end, error] = std::from_chars(
+        value.data(), value.data() + value.size(), parsed);
+    const bool complete_number =
+        error == std::errc{} && end == value.data() + value.size();
+    const bool within_range = complete_number && parsed >= A && parsed <= B;
+    if(within_range) {
+        return CfgValue::filter_retval::accept(value);
+    }
+
+    return CfgValue::filter_retval::reject(
+        string_format("value must be a number in range <%lld,%lld>", A, B));
+}
+
 
 
 class is_in_vector {
@@ -121,6 +137,11 @@ void CfgValueHelp::init() {
     add("settings.certs_ctlog", "file containing certificate transparency log list")
             .help_quick("<string>: runtime CT log data (default: /var/smithproxy/data/ct_log_list.cnf)")
             .value_filter(CfgValue::VALUE_FILE);
+
+    add("settings.certs_path", "directory containing the active certificate material")
+            .help_quick("<string>: certificate directory (default: /etc/smithproxy/certs/default/)")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_DIR);
 
     add("settings.certs_ca_key_password", "TLS-resigning CA private key protection password")
             .help_quick("<string>: enter string value");
@@ -379,6 +400,10 @@ void CfgValueHelp::init() {
         .may_be_empty(false)
         .value_filter(CfgValue::VALUE_DIR);
 
+    add("settings.default_write_payload", "enable payload capture by default")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+
     add("settings.write_payload_file_prefix", "packet dumps file context")
         .help_quick("dump filename context");
 
@@ -389,6 +414,22 @@ void CfgValueHelp::init() {
             .help_quick("<MiB>")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0LL, cfgapi_detail::maximum_capture_quota_mib>);
+
+    add("settings.messages_dir", "directory containing response message templates")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_DIR);
+
+    add("settings.tpool_log", "collect thread-pool task diagnostics")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+
+    add("settings.nameservers", "DNS resolver addresses")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_IPADDRESS);
+
+    add("settings.udp_quick_ports", "UDP ports eligible for quick handling")
+            .may_be_empty(true)
+            .value_filter(VALUE_UINT_RANGE<0, 65535>);
 
     add("settings.tuning", "** tune selected internals");
     // Accept removed thread-spray knobs so older configuration files keep
@@ -440,26 +481,53 @@ void CfgValueHelp::init() {
 
     add("settings.cli", "** configure CLI specific settings");
     add("settings.cli.port", "base port where CLI is listening for telnet connections")
-        .may_be_empty(false)
-        .value_filter(VALUE_UINT_RANGE<1024, 65535>);
-
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1024, 65535>);
+    add("settings.cli.address", "address where the plaintext CLI listener binds")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_ANY);
+    add("settings.cli.bind_interface", "interface used by the plaintext CLI listener")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
     add("settings.cli.enable_password", "enable password");
+
+    add("settings.cli.ssh", "SSH CLI listener options");
+    add("settings.cli.ssh.enabled", "enable the SSH CLI listener")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+    add("settings.cli.ssh.address", "address where the SSH CLI listener binds")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_ANY);
+    add("settings.cli.ssh.port", "port where the SSH CLI listener binds")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1, 65535>);
+    add("settings.cli.ssh.bind_interface", "interface used by the SSH CLI listener")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
 
 
     add("settings.socks", "** configure SOCKS specific settings");
     add("settings.socks.async_dns", "run DNS requests asynchronously")
-        .may_be_empty(false)
-        .value_filter(CfgValue::VALUE_BOOL);
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+
+    add("settings.socks.ipver_mixing", "allow SOCKS address-family mixing")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+
+    add("settings.socks.prefer_ipv6", "prefer IPv6 SOCKS destinations")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
 
 
     add("settings.socks.proxy_authorization", "require proxy authentication for SOCKS")
-        .may_be_empty(false)
-        .value_filter(CfgValue::VALUE_BOOL);
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
 
     add("settings.http_connect", "** configure HTTP CONNECT specific settings");
     add("settings.http_connect.proxy_authorization", "require proxy authentication for HTTP CONNECT")
-        .may_be_empty(false)
-        .value_filter(CfgValue::VALUE_BOOL);
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
 
 
     add("settings.accept_api", "whether to accept HTTP API request")
@@ -471,6 +539,11 @@ void CfgValueHelp::init() {
     add("settings.admin.group", "system group with granted access; empty means root.")
             .help_quick("<string>: existing group name")
             .may_be_empty(true);
+
+    add("settings.web_rating", "web-rating service options");
+    add("settings.web_rating.wot_key", "Web of Trust API credential")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
 
     add("settings.http_api", "API access options");
     add("settings.http_api.keys", "API access keys to retrieve API access tokens");
@@ -517,6 +590,9 @@ void CfgValueHelp::init() {
 
     add("settings.http_api.loopback_only", "Listen to loopback only (default)")
             .help_quick("<bool>: set true to listen only on loopback address (default: true)")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL);
+    add("settings.http_api.allow_api_header", "allow API authentication through the request header")
             .may_be_empty(false)
             .value_filter(CfgValue::VALUE_BOOL);
 
@@ -622,7 +698,39 @@ void CfgValueHelp::init() {
             .may_be_empty(false)
             .value_filter(CfgValue::VALUE_BOOL);
 
-    add("debug.log_data_crc", "calculate received CRC data (helps to identify proxy bugs)");
+    for(auto const* field : {
+            "log_data_crc",
+            "log_sockets",
+            "log_online_cx_name",
+            "log_srclines",
+            "log_srclines_always",
+        }) {
+        add(std::string("debug.") + field, "enable or disable global debug output")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
+
+    for(auto const* module : {
+            "sslcom",
+            "sslmitmcom",
+            "sslcertstore",
+            "proxy",
+            "epoll",
+            "alg_dns",
+            "pkt_dns",
+        }) {
+        add(std::string("debug.log.") + module, "per-module debug verbosity")
+                .may_be_empty(false)
+                .value_filter(VALUE_UINT_RANGE<iNON, iEXT>);
+    }
+
+    for(auto const* module : {"mtrace", "openssl_mem_dbg"}) {
+        add(std::string("debug.log.") + module, "enable or disable module diagnostics")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
 
     add("proto_objects", "IP protocols")
         .help_quick("list of protocol objects");
@@ -649,6 +757,26 @@ void CfgValueHelp::init() {
 
     add("address_objects.[x].value", "value depends on 'type'")
         .may_be_empty(false);
+
+    add("tls_ca.[x].path", "certificate authority filesystem path")
+        .may_be_empty(true)
+        .value_filter(CfgValue::VALUE_ANY);
+
+    add("policy.[x].name", "administrator-visible policy name")
+        .may_be_empty(true)
+        .value_filter(CfgValue::VALUE_ANY);
+
+    add("policy.[x].disabled", "disable this policy without removing it")
+        .may_be_empty(false)
+        .value_filter(CfgValue::VALUE_BOOL)
+        .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+
+    for(auto const* field : {"ingress_role", "egress_role"}) {
+        add(std::string("policy.[x].") + field,
+            "optional interface role to match")
+                .may_be_empty(true)
+                .value_filter(CfgValue::VALUE_ANY);
+    }
 
 
     add("policy.[x].proto", "protocol to match (see proto_objects)")
@@ -769,6 +897,16 @@ void CfgValueHelp::init() {
                 return CfgFactory::get()->keys_of_db_prof_auth();
             });
 
+    add("policy.[x].script_profile", "script processing options")
+            .may_be_empty(true)
+            .value_filter(is_in_vector(
+                []() { return CfgFactory::get()->keys_of_db_prof_script(); },
+                "must be in script_profiles"))
+            .suggestion_generator(
+                [](std::string const&, std::string const&) {
+                    return CfgFactory::get()->keys_of_db_prof_script();
+                });
+
     add("policy.[x].alg_dns_profile", "alg_dns_profile options")
             .may_be_empty(true)
             .value_filter(is_in_vector([]() -> std::vector<std::string> { return CfgFactory::get()->keys_of_db_prof_alg_dns(); },"must be in alg_dns_profile"))
@@ -784,11 +922,57 @@ void CfgValueHelp::init() {
             });
 
 
-    add("content_profiles.[x].write_format", "smcap, pcap, pcap_single")
+    add("content_profiles.[x].write_format", "payload capture format")
             .help_quick("<string>: smcap, pcap, pcap_single")
             .may_be_empty(false)
-            .value_filter(is_in_vector([]() -> std::vector<std::string> { return {"smcap", "pcap", "pcap_single"}; },"smcap, pcap or pcap_single"))
-            .suggestion_generator([](std::string const& section, std::string const& variable) -> std::vector<std::string> {  return {"smcap", "pcap", "pcap_single"};   });
+            .value_filter(is_in_vector(
+                []() { return std::vector<std::string>{"smcap", "pcap", "pcap_single"}; },
+                "smcap, pcap, or pcap_single"))
+            .suggestion_generator([](std::string const&, std::string const&) {
+                return std::vector<std::string>{"smcap", "pcap", "pcap_single"};
+            });
+
+    for(auto const* field : {
+            "write_payload",
+            "webhook_enable",
+            "webhook_lock_traffic",
+            "ja4_tls_ch",
+            "ja4_tls_ch_ignore_sni",
+            "ja4_tls_sh",
+            "ja4_http",
+        }) {
+        add(std::string("content_profiles.[x].") + field,
+            "enable or disable the content option")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
+
+    for(auto const* field : {"write_limit_client", "write_limit_server"}) {
+        add(std::string("content_profiles.[x].") + field, "legacy payload byte limit")
+                .may_be_empty(false)
+                .value_filter(VALUE_UINT_RANGE<0LL, 9007199254740991LL>);
+    }
+
+    add("content_profiles.[x].rules_session_filter", "optional session-name regular expression")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
+
+    add("content_profiles.[x].content_rules.[x].match", "payload match regular expression")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_ANY);
+    add("content_profiles.[x].content_rules.[x].replace", "replacement expression")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
+    add("content_profiles.[x].content_rules.[x].fill_length",
+        "pad replacement to the matched length")
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL)
+            .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    add("content_profiles.[x].content_rules.[x].replace_each_nth",
+        "replace every nth match")
+            .may_be_empty(false)
+            .value_filter(VALUE_INT_RANGE<INT_MIN, INT_MAX>);
 
     add("detection_profiles.[x].mode", "0 = disabled, 1 = pre-read detection, 2 = post-read detection")
             .help_quick("<integer>: 0-2")
@@ -808,6 +992,133 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_BOOL)
             .suggestion_generator(CfgValue::SUGGESTION_BOOL);
 
+    for(auto const* field : {"match_request_id", "randomize_id", "cached_responses"}) {
+        add(std::string("alg_dns_profiles.[x].") + field,
+            "enable or disable the DNS ALG option")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
+
+    add("script_profiles.[x].type", "script execution type")
+            .may_be_empty(false)
+            .value_filter(VALUE_INT_RANGE<-1, 1>);
+    add("script_profiles.[x].script-file", "script module path")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
+
+    for(auto const* field : {"authenticate", "resolve"}) {
+        add(std::string("auth_profiles.[x].") + field,
+            "enable or disable the legacy authentication option")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
+
+    const auto add_auth_identity_reference = [this](
+            const char* field,
+            auto available_profiles,
+            const char* validation_message) {
+        add(std::string("auth_profiles.[x].identities.[x].") + field,
+            "profile selected for the legacy identity")
+                .may_be_empty(true)
+                .value_filter(is_in_vector(available_profiles, validation_message))
+                .suggestion_generator(
+                    [available_profiles](std::string const&, std::string const&) {
+                        return available_profiles();
+                    });
+    };
+    add_auth_identity_reference(
+        "detection_profile",
+        []() { return CfgFactory::get()->keys_of_db_prof_detection(); },
+        "must be in detection_profiles");
+    add_auth_identity_reference(
+        "content_profile",
+        []() { return CfgFactory::get()->keys_of_db_prof_content(); },
+        "must be in content_profiles");
+    add_auth_identity_reference(
+        "tls_profile",
+        []() { return CfgFactory::get()->keys_of_db_prof_tls(); },
+        "must be in tls_profiles");
+    add_auth_identity_reference(
+        "alg_dns_profile",
+        []() { return CfgFactory::get()->keys_of_db_prof_alg_dns(); },
+        "must be in alg_dns_profiles");
+
+    for(auto const* field : {
+            "inspect",
+            "no_fallback_bypass",
+            "use_pfs",
+            "left_use_pfs",
+            "right_use_pfs",
+            "left_disable_reuse",
+            "right_disable_reuse",
+            "allow_untrusted_issuers",
+            "allow_invalid_certs",
+            "allow_self_signed",
+            "ocsp_stapling",
+            "ct_enable",
+            "failed_certcheck_replacement",
+            "failed_certcheck_override",
+            "only_custom_certs",
+            "sslkeylog",
+        }) {
+        add(std::string("tls_profiles.[x].") + field,
+            "enable or disable the TLS profile option")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_BOOL)
+                .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+    }
+
+    for(auto const* field : {"ocsp_mode", "ocsp_stapling_mode"}) {
+        add(std::string("tls_profiles.[x].") + field, "certificate revocation mode")
+                .may_be_empty(false)
+                .value_filter(VALUE_UINT_RANGE<0, 2>);
+    }
+
+    for(auto const* field : {
+            "client_hello_timeout",
+            "handshake_timeout",
+            "failed_certcheck_override_timeout",
+        }) {
+        add(std::string("tls_profiles.[x].") + field, "positive TLS timeout")
+                .may_be_empty(false)
+                .value_filter(VALUE_UINT_RANGE<1, INT_MAX>);
+    }
+
+    add("tls_profiles.[x].failed_certcheck_override_timeout_type",
+        "certificate override timeout mode")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<0, 1>);
+
+    add("tls_profiles.[x].client_cert_action", "client-certificate handling policy")
+            .may_be_empty(false)
+            .value_filter(is_in_vector(
+                []() {
+                    return std::vector<std::string>{
+                        "block_or_replacement",
+                        "empty_client_cert",
+                        "tls_bypass",
+                        "use_configured",
+                    };
+                },
+                "block_or_replacement, empty_client_cert, tls_bypass, or use_configured"))
+            .suggestion_generator([](std::string const&, std::string const&) {
+                return std::vector<std::string>{
+                    "block_or_replacement",
+                    "empty_client_cert",
+                    "tls_bypass",
+                    "use_configured",
+                };
+            });
+
+    add("tls_profiles.[x].sni_filter_bypass", "SNI names excluded from inspection")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
+
+    add("tls_profiles.[x].redirect_warning_ports", "ports redirected to warning content")
+            .may_be_empty(true)
+            .value_filter(VALUE_UINT_RANGE<0, 65535>);
 
     add("tls_profiles.[x].sni_based_cert", "enable/disable loading custom, sni-based certificates (no mitm)")
             .help_quick(CfgValue::HELP_BOOL)
@@ -853,6 +1164,55 @@ void CfgValueHelp::init() {
                         return {"all", "unusual", "mute"};
                     });
 
+    const auto add_signature_schema = [this](const char* section) {
+        const std::string prefix = std::string(section) + ".[x].";
+
+        for(auto const* field : {"name", "cat", "group", "enables", "engine"}) {
+            add(prefix + field, "signature metadata")
+                    .may_be_empty(std::string_view(field) != "name")
+                    .value_filter(CfgValue::VALUE_ANY);
+        }
+
+        add(prefix + "side", "connection side selected by the signature")
+                .may_be_empty(false)
+                .value_filter(is_in_vector(
+                    []() { return std::vector<std::string>{"client", "server"}; },
+                    "client or server"))
+                .suggestion_generator([](std::string const&, std::string const&) {
+                    return std::vector<std::string>{"client", "server"};
+                });
+        add(prefix + "severity", "signature severity")
+                .may_be_empty(false)
+                .value_filter(VALUE_INT_RANGE<INT_MIN, INT_MAX>);
+
+        const std::string flow_prefix = prefix + "flow.[x].";
+        add(flow_prefix + "side", "flow direction")
+                .may_be_empty(false)
+                .value_filter(is_in_vector(
+                    []() { return std::vector<std::string>{"r", "w"}; },
+                    "r or w"))
+                .suggestion_generator([](std::string const&, std::string const&) {
+                    return std::vector<std::string>{"r", "w"};
+                });
+        add(flow_prefix + "type", "flow matcher type")
+                .may_be_empty(false)
+                .value_filter(is_in_vector(
+                    []() { return std::vector<std::string>{"regex", "simple"}; },
+                    "regex or simple"))
+                .suggestion_generator([](std::string const&, std::string const&) {
+                    return std::vector<std::string>{"regex", "simple"};
+                });
+        add(flow_prefix + "signature", "flow matcher expression")
+                .may_be_empty(false)
+                .value_filter(CfgValue::VALUE_ANY);
+        for(auto const* field : {"bytes_start", "bytes_max"}) {
+            add(flow_prefix + field, "non-negative matcher byte boundary")
+                    .may_be_empty(false)
+                    .value_filter(VALUE_UINT_RANGE<0, INT_MAX>);
+        }
+    };
+    add_signature_schema("starttls_signatures");
+    add_signature_schema("detection_signatures");
 
     init_routing();
     init_captures();
@@ -928,6 +1288,12 @@ void CfgValueHelp::init_captures () {
     add("captures.local.dir", "directory where to write capture files")
             .may_be_empty(false)
             .value_filter(CfgValue::VALUE_DIR);
+    add("captures.local.file_prefix", "capture filename prefix")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
+    add("captures.local.file_suffix", "capture filename suffix")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
 
     add("captures.local.format", "capture file format")
             .may_be_empty(false)
@@ -952,11 +1318,11 @@ void CfgValueHelp::init_captures () {
 
     add("captures.remote.gre_format", "select GRE capture record format")
             .may_be_empty(false)
-            .value_filter(is_in_vector([]() { std::vector<std::string> r {"traffic", "pcapng"}; return r; },
-                                       "plaintext traffic packets or native PCAPNG records"))
-            .suggestion_generator([](std::string const& section, std::string const& variable) {
-                std::vector<std::string> r{"traffic", "pcapng"};
-                return r;
+            .value_filter(is_in_vector([]() {
+                return std::vector<std::string>{"traffic", "pcapng", "spq1"};
+            }, "plaintext packets, native PCAPNG records, or SPQ1 records"))
+            .suggestion_generator([](std::string const&, std::string const&) {
+                return std::vector<std::string>{"traffic", "pcapng", "spq1"};
             });
 
     add("captures.remote.tun_dst", "set tunnel destination IP address")
@@ -965,6 +1331,9 @@ void CfgValueHelp::init_captures () {
     add("captures.remote.tun_ttl", "set tunnel TTL (ie. to not accidentally leave your premises)")
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<0,255>);
+    add("captures.remote.bind_interface", "interface used for the capture tunnel")
+            .may_be_empty(true)
+            .value_filter(CfgValue::VALUE_ANY);
 
 
 
