@@ -5,6 +5,8 @@
 #include "diag/diag_cmds.hpp"
 
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/cli/ssh_cli.hpp>
+#include <service/cli/ssh_identity.hpp>
 #include <service/dependency_info.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <status_build_info.hpp>
@@ -51,6 +53,35 @@ bool exec_mode(const libcli2::Context& context) { return context.mode == "0"; }
 bool privileged_exec(const libcli2::Context& context) { return privileged(context) && exec_mode(context); }
 
 #ifdef USE_LIBSSH
+// Replace the persisted server identity through Core's guarded CfgTar writer.
+// The running SSH listener deliberately keeps its current key until restart.
+bool regenerate_admin_ssh_host_key(std::string& error) {
+    auto generated = sx::comm::cli::generate_admin_host_key();
+    if(!generated) {
+        error = "cannot generate an Ed25519 host key";
+        return false;
+    }
+
+    try {
+        const auto archive = CfgFactory::get()->archive_info();
+        const auto revision = CfgFactory::board()->revision_state();
+        const auto result = CfgFactory::write_archive_resource(
+            revision.current_id,
+            archive.content_hash,
+            sx::comm::cli::admin_host_key,
+            std::move(*generated));
+        if(result.ok()) return true;
+
+        error = result.detail.empty()
+            ? "cannot publish the administrative SSH host key"
+            : result.detail;
+    }
+    catch(const std::exception& exception) {
+        error = exception.what();
+    }
+    return false;
+}
+
 bool valid_ssh_key_type(std::string_view value) {
     return value.rfind("ssh-", 0) == 0 || value.rfind("ecdsa-sha2-", 0) == 0
         || value.rfind("sk-", 0) == 0;
@@ -584,6 +615,28 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
         });
 
 #ifdef USE_LIBSSH
+    cli.command("execute ssh host-key regenerate")
+        .reset_definition()
+        .help("Generate a new administrative SSH server identity")
+        .available_if(privileged_exec)
+        .confirm(
+            "Replace the administrative SSH host key? "
+            "Existing clients will see a new identity after restart. [y/N] ")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            std::string error;
+            if(!regenerate_admin_ssh_host_key(error)) {
+                context.print(libcli2::Style::error, error);
+                return -1;
+            }
+
+            context.print(
+                context.decor().success(
+                    "Administrative SSH host key regenerated. Restart Smithproxy to activate it."));
+            Log::get()->events().insert(
+                WAR, "administrative SSH host key regenerated; restart required");
+            return 0;
+        });
+
     cli.command("execute ssh key list")
         .reset_definition()
         .help("List trusted upstream SSH host keys")

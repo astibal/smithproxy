@@ -102,6 +102,31 @@ def tcp_ready(port):
     return ready
 
 
+def read_available(client, wait=0.2):
+    time.sleep(wait)
+    chunks = bytearray()
+    while True:
+        try:
+            part = client.recv(65536)
+        except TimeoutError:
+            break
+        if not part:
+            break
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def confirmed_cli_command(path, command, answer):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(0.2)
+        client.connect(path)
+        read_available(client)
+        client.sendall(command.encode() + b"\r\n")
+        output = read_available(client)
+        client.sendall(answer.encode() + b"\r\n")
+        return output + read_available(client, 0.5)
+
+
 def launch(binary, archive, runtime, cli_socket):
     return subprocess.Popen(
         [str(binary), "--config-file", str(archive), "--no-api", "--no-console",
@@ -144,6 +169,26 @@ def run(args):
                 [str(cftar), "list", str(writable_archive)],
                 check=True, capture_output=True, text=True).stdout
             assert "pki/admin/ssh/hostkeys/ed25519" in listed
+
+            get_key = [
+                str(cftar), "get", str(writable_archive),
+                "pki/admin/ssh/hostkeys/ed25519",
+            ]
+            original = subprocess.run(
+                get_key, check=True, capture_output=True).stdout
+            cancelled = confirmed_cli_command(
+                str(writable_cli), "execute ssh host-key regenerate", "n")
+            after_cancel = subprocess.run(
+                get_key, check=True, capture_output=True).stdout
+            assert original == after_cancel
+            assert b"Administrative SSH host key regenerated" not in cancelled
+
+            regenerated = confirmed_cli_command(
+                str(writable_cli), "execute ssh host-key regenerate", "y")
+            replacement = subprocess.run(
+                get_key, check=True, capture_output=True).stdout
+            assert original != replacement
+            assert b"Restart Smithproxy to activate it" in regenerated
         finally:
             stop(process)
 
