@@ -38,8 +38,12 @@ tar -C "$ROOT" --anchored --exclude='./.git' --exclude='./build' \
     --exclude='./build-*' --exclude='./cmake-build-*' --exclude='./Testing' -cf - . | \
     ssh "${SSH_OPTIONS[@]}" "$TARGET" "tar -C '$REMOTE_SOURCE' -xf -"
 
-for runtime in curl-http3 quic-python; do
-    local_runtime=$ROOT/../$runtime
+for runtime in curl-http3 quic-python native-h3; do
+    case "$runtime" in
+        curl-http3) local_runtime=${CURL_HTTP3_PREFIX:-$ROOT/../curl-http3} ;;
+        quic-python) local_runtime=${QUIC_PYTHON_PREFIX:-$ROOT/../quic-python} ;;
+        native-h3) local_runtime=${NATIVE_H3_PREFIX:-$ROOT/../native-h3} ;;
+    esac
     [[ ! -d $local_runtime ]] || {
         echo "REMOTE-ALL stage runtime=$runtime"
         ssh "${SSH_OPTIONS[@]}" "$TARGET" "mkdir -p '$WORK_DIR/$runtime'"
