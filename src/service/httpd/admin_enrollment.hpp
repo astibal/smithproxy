@@ -186,6 +186,24 @@ public:
         return entries_.size();
     }
 
+    // Reports whether one unexpired, unreserved capability can enroll name.
+    // This drives SSH method negotiation without exposing token material.
+    bool available_for(
+        std::string_view administrator,
+        std::int64_t now = unix_seconds()) {
+        if(!valid_administrator(administrator)) return false;
+
+        auto guard = std::scoped_lock(lock_);
+        prune_locked(now);
+        return std::any_of(
+            entries_.begin(), entries_.end(),
+            [administrator](const auto& item) {
+                const auto& entry = item.second;
+                return entry.reservation_id == 0 &&
+                    entry.administrator == administrator;
+            });
+    }
+
 private:
     // Associates one verifier with the administrator named by the issuer.
     struct Entry {

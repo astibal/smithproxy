@@ -43,13 +43,16 @@ set(USE_PAM "Y")
 set(USE_LIBSSH "Y" CACHE STRING "Build SSH MITM and SSH CLI support (Y/N)")
 
 if("${USE_LIBSSH}" STREQUAL "Y")
-    find_package(LibSSH QUIET)
+    # Administrative SSH must offer a hybrid post-quantum KEX. Version 0.12.2
+    # contains the first complete server implementation with the ML-KEM
+    # parameter-size and fallback fixes needed for production use.
+    find_package(LibSSH 0.12.2 QUIET)
     if(LibSSH_FOUND)
-        message(STATUS "SSH MITM enabled: ${LIBSSH_LIBRARY}")
+        message(STATUS "SSH MITM enabled: libssh ${LIBSSH_VERSION} (${LIBSSH_LIBRARY})")
     else()
         message(FATAL_ERROR
-            "SSH MITM is enabled, but libssh development files were not found. "
-            "Install libssh-dev (Debian/Ubuntu) or set USE_LIBSSH to N.")
+            "SSH MITM is enabled, but libssh >= 0.12.2 was not found. "
+            "Install a current libssh development package or set USE_LIBSSH to N.")
     endif()
 endif()
 

@@ -14,7 +14,14 @@ namespace sx::comm::cli {
 // One nonblocking request per session; a slow Core cannot stall other SSH clients.
 class AuthSocketClient {
 public:
-    enum class State { pending, accepted, challenge_required, rejected, unavailable };
+    enum class State {
+        pending,
+        methods_available,
+        accepted,
+        challenge_required,
+        rejected,
+        unavailable,
+    };
 
     struct Prompt {
         std::string id;
@@ -28,12 +35,19 @@ public:
     AuthSocketClient(const AuthSocketClient&) = delete;
     AuthSocketClient& operator=(const AuthSocketClient&) = delete;
 
-    // Starts a password or enrollment-discovery request over the trusted local
-    // authentication socket. An empty password explicitly requests enrollment.
+    // Starts a password or Core-approved enrollment request over the trusted
+    // local authentication socket.
     bool start(
         const std::string& path,
         const char* username,
         const char* password,
+        uid_t expected_uid,
+        std::string_view remote_address = {});
+
+    // Asks Core which single SSH authentication method applies to username.
+    bool start_methods(
+        const std::string& path,
+        const char* username,
         uid_t expected_uid,
         std::string_view remote_address = {});
 
@@ -53,6 +67,7 @@ public:
     std::string challenge_ticket;
     std::string challenge_kind;
     std::vector<Prompt> prompts;
+    bool enrollment_required {false};
 
 private:
     bool connect(const std::string& path, uid_t expected_uid);

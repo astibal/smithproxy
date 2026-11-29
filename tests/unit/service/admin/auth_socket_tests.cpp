@@ -1,6 +1,7 @@
 #include <service/admin/auth_socket.hpp>
 #include <service/admin/auth_challenges.hpp>
 #include <service/admin/cli_tickets.hpp>
+#include <service/httpd/admin_enrollment.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -31,11 +32,13 @@ protected:
         ASSERT_NE(created, nullptr);
         directory_ = created;
         socket_path_ = directory_ / "auth.sock";
+        sx::webserver::AdminEnrollmentStore::instance().clear();
     }
 
     void TearDown() override {
         std::error_code error;
         std::filesystem::remove_all(directory_, error);
+        sx::webserver::AdminEnrollmentStore::instance().clear();
     }
 
     nlohmann::json exchange_payload(const std::string& payload) const {
@@ -69,6 +72,37 @@ protected:
     std::filesystem::path directory_;
     std::filesystem::path socket_path_;
 };
+
+TEST_F(AdminAuthSocketTest, NegotiatesPasswordOrInteractiveForNamedEnrollment) {
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](std::string_view, std::string_view, std::string_view) {
+            return sx::admin::LoginResult{sx::admin::LoginStatus::rejected, {}, {}, false};
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto request = [](std::string username) {
+        return nlohmann::json{
+            {"version", 1},
+            {"operation", "authentication_methods"},
+            {"purpose", "cli"},
+            {"username", std::move(username)},
+        };
+    };
+
+    EXPECT_EQ(exchange(request("alice"))["methods"], nlohmann::json::array({"password"}));
+
+    auto& enrollment = sx::webserver::AdminEnrollmentStore::instance();
+    const auto issued = enrollment.issue("alice");
+    ASSERT_TRUE(issued);
+    EXPECT_EQ(
+        exchange(request("alice"))["methods"],
+        nlohmann::json::array({"keyboard-interactive"}));
+    EXPECT_EQ(exchange(request("bob"))["methods"], nlohmann::json::array({"password"}));
+
+    EXPECT_EQ(enrollment.consume(issued->token), "alice");
+    EXPECT_EQ(exchange(request("alice"))["methods"], nlohmann::json::array({"password"}));
+}
 
 TEST(AdminAuthChallengesTest, BindsTicketToPeerAndConsumesItOnce) {
     auto& challenges = sx::admin::AuthChallenges::instance();

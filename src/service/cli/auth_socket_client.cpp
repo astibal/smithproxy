@@ -47,6 +47,32 @@ bool AuthSocketClient::start(
     return true;
 }
 
+bool AuthSocketClient::start_methods(
+    const std::string& path,
+    const char* username,
+    const uid_t expected_uid,
+    const std::string_view remote_address) {
+    reset();
+    if(!connect(path, expected_uid)) return false;
+
+    nlohmann::json document{
+        {"version", 1},
+        {"operation", "authentication_methods"},
+        {"purpose", "cli"},
+        {"username", username},
+    };
+    if(!remote_address.empty()) {
+        document["source"] = {
+            {"transport", "ssh"},
+            {"remote_address", remote_address},
+        };
+    }
+
+    request_ = document.dump();
+    deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    return true;
+}
+
 bool AuthSocketClient::start_challenge(
     const std::string& path,
     const uid_t expected_uid,
@@ -105,6 +131,16 @@ AuthSocketClient::State AuthSocketClient::poll() {
     }
 
     const auto status = document.value("status", std::string {});
+    if(status == "methods" && document.contains("methods") &&
+       document["methods"].is_array() && document["methods"].size() == 1U &&
+       document["methods"].front().is_string()) {
+        const auto method = document["methods"].front().get<std::string>();
+        const bool password = method == "password";
+        const bool interactive = method == "keyboard-interactive";
+        if(!password && !interactive) return State::unavailable;
+        enrollment_required = interactive;
+        return State::methods_available;
+    }
     if(status == "accepted") {
         ticket = document.value("cli_ticket", std::string {});
         return valid_cli_ticket(ticket) ? State::accepted : State::unavailable;
@@ -133,6 +169,7 @@ void AuthSocketClient::reset() {
     }
     challenge_kind.clear();
     prompts.clear();
+    enrollment_required = false;
 }
 
 bool AuthSocketClient::connect(const std::string& path, const uid_t expected_uid) {

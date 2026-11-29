@@ -51,10 +51,12 @@ LoginResult authenticate(
         };
     }
 
-    // An empty credential explicitly asks for the enrollment conversation.
-    // Offer the same shape for every syntactically valid name; only the later
-    // token check may reveal whether enrollment is possible for that identity.
-    if(password.empty() && valid_name(username)) {
+    // SSH negotiates keyboard-interactive only for an identity with a live
+    // enrollment capability. Recheck here so expiry or concurrent reservation
+    // between method discovery and authentication fails closed.
+    const bool enrollment_available = valid_name(username) &&
+        sx::webserver::AdminEnrollmentStore::instance().available_for(username);
+    if(password.empty() && enrollment_available) {
         return {
             LoginStatus::challenge_required,
             {},
@@ -70,6 +72,9 @@ LoginResult authenticate(
                 },
             },
         };
+    }
+    if(password.empty()) {
+        return {LoginStatus::rejected, {}, {}, false, 0};
     }
 
     // A same-name managed record is authoritative. Parse or storage failures

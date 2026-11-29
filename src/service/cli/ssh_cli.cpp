@@ -120,9 +120,12 @@ struct Bind {
             {{SSH_BIND_OPTIONS_PROCESS_CONFIG, &process_config},
              {SSH_BIND_OPTIONS_BANNER, "OpenSSH"},
              {SSH_BIND_OPTIONS_KEY_EXCHANGE,
-              "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-"
-              "nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-"
-              "sha512,diffie-hellman-group14-sha256"},
+              "mlkem768x25519-sha256,sntrup761x25519-sha512,"
+              "sntrup761x25519-sha512@openssh.com,curve25519-sha256,"
+              "curve25519-sha256@libssh.org,ecdh-sha2-nistp256,"
+              "ecdh-sha2-nistp384,ecdh-sha2-nistp521,"
+              "diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,"
+              "diffie-hellman-group14-sha256"},
              {SSH_BIND_OPTIONS_HOSTKEY_ALGORITHMS, "ssh-ed25519"},
              {SSH_BIND_OPTIONS_CIPHERS_C_S,
               "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"},
@@ -207,6 +210,13 @@ std::string peer_address(const sockaddr_storage &address) {
 }
 
 struct Session {
+    enum class AuthenticationRequest {
+        unknown,
+        none,
+        password,
+        interactive,
+    };
+
     enum class InteractiveStage {
         none,
         credential,
@@ -222,7 +232,11 @@ struct Session {
     AuthSocketClient authentication;
     ssh_message login_message = nullptr;
     InteractiveStage interactive_stage {InteractiveStage::none};
+    AuthenticationRequest authentication_request {AuthenticationRequest::unknown};
     std::string interactive_username;
+    std::string methods_username;
+    bool methods_known = false;
+    bool enrollment_required = false;
     bool handoff_confirmed = false;
     std::string handoff_reply;
 
@@ -293,6 +307,13 @@ struct Session {
         return true;
     }
 
+    bool remove_event_session() {
+        if(!event_added) return true;
+        if(ssh_event_remove_session(event, ssh) != SSH_OK) return false;
+        event_added = false;
+        return true;
+    }
+
     bool request_interactive(
         ssh_message message,
         std::string_view instruction,
@@ -333,6 +354,25 @@ struct Session {
         return answers;
     }
 
+    bool begin_method_discovery(const char* user, AuthenticationRequest request) {
+        const auto length = user ? ::strnlen(user, 129) : 0;
+        const bool valid_user = length > 0 && length <= 128 &&
+            printable_login(std::string_view(user, length), 128);
+        if(!valid_user || admission.blocked(ip, SshClock::now())) {
+            admission.fail(ip, SshClock::now());
+            return finish_authentication(false);
+        }
+
+        interactive_username.assign(user, length);
+        methods_username = interactive_username;
+        authentication_request = request;
+        if(!authentication.start_methods(
+               config.auth_socket_path, user, config.auth_socket_uid, ip)) {
+            return finish_authentication(false);
+        }
+        return remove_event_session();
+    }
+
     bool begin_authentication(const char* user, const char* password) {
         const auto valid = [](const char* value, std::size_t limit, bool allow_empty) {
             const auto length = value ? ::strnlen(value, limit + 1) : 0;
@@ -348,9 +388,13 @@ struct Session {
                config.auth_socket_path, user, password, config.auth_socket_uid, ip)) {
             return finish_authentication(false);
         }
-        if(ssh_event_remove_session(event, ssh) != SSH_OK) return false;
-        event_added = false;
-        return true;
+        return remove_event_session();
+    }
+
+    bool reject_with_methods(int methods) {
+        if(!restore_event_session()) return false;
+        if(ssh_message_auth_set_methods(login_message, methods) != SSH_OK) return false;
+        return finish_authentication(false);
     }
 
     bool poll_authentication() {
@@ -369,61 +413,24 @@ struct Session {
                 login_message = nullptr;
                 return allowed && result == SSH_OK;
             }
-            const bool authentication_request =
+            const bool is_authentication_request =
                 ssh_message_type(login_message) == SSH_REQUEST_AUTH;
-            const int method = authentication_request
+            const int method = is_authentication_request
                 ? ssh_message_subtype(login_message) : 0;
+            const bool none_request = method == SSH_AUTH_METHOD_NONE;
             const bool password_request = method == SSH_AUTH_METHOD_PASSWORD;
             const bool interactive_request = method == SSH_AUTH_METHOD_INTERACTIVE;
-            if((!password_request && !interactive_request) || authenticated) {
+            const bool supported_request = none_request || password_request || interactive_request;
+            if(!supported_request || authenticated) {
                 ssh_message_reply_default(login_message);
                 ssh_message_free(login_message);
                 login_message = nullptr;
                 return true;
             }
             const char* user = ssh_message_auth_user(login_message);
-            if(password_request) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-                const char* password = ssh_message_auth_password(login_message);
-#pragma GCC diagnostic pop
-                return begin_authentication(user, password);
-            }
-
-            const bool response = ssh_message_auth_kbdint_is_response(login_message) == 1;
-            if(!response) {
-                const auto length = user ? ::strnlen(user, 129) : 0;
-                const bool valid_user = length > 0 && length <= 128 &&
-                    printable_login(std::string_view(user, length), 128);
-                if(!valid_user || interactive_stage != InteractiveStage::none) {
-                    return finish_authentication(false);
-                }
-                interactive_username.assign(user, length);
-                const std::vector<AuthSocketClient::Prompt> prompts{
-                    {"credential", "Password (leave empty to enroll):", false},
-                };
-                const bool sent = request_interactive(
-                    login_message,
-                    "Enter the administrator password, or leave it empty to enroll.",
-                    prompts);
-                ssh_message_free(login_message);
-                login_message = nullptr;
-                interactive_stage = InteractiveStage::credential;
-                return sent;
-            }
-
-            if(interactive_stage == InteractiveStage::credential) {
-                auto answers = interactive_answers(1);
-                if(!answers) return finish_authentication(false);
-                const bool started = begin_authentication(
-                    interactive_username.c_str(), answers->front().c_str());
-                if(!answers->front().empty()) {
-                    OPENSSL_cleanse(answers->front().data(), answers->front().size());
-                }
-                return started;
-            }
-
-            if(interactive_stage == InteractiveStage::challenge) {
+            const bool interactive_response = interactive_request &&
+                ssh_message_auth_kbdint_is_response(login_message) == 1;
+            if(interactive_response && interactive_stage == InteractiveStage::challenge) {
                 auto values = interactive_answers(authentication.prompts.size());
                 if(!values) return finish_authentication(false);
                 std::map<std::string, std::string> answers;
@@ -436,18 +443,76 @@ struct Session {
                     (void)id;
                     if(!value.empty()) OPENSSL_cleanse(value.data(), value.size());
                 }
-                if(!started) return finish_authentication(false);
-                if(ssh_event_remove_session(event, ssh) != SSH_OK) return false;
-                event_added = false;
+                if(!started || !remove_event_session()) {
+                    return finish_authentication(false);
+                }
                 return true;
             }
 
-            return finish_authentication(false);
+            AuthenticationRequest request = AuthenticationRequest::none;
+            if(password_request) request = AuthenticationRequest::password;
+            if(interactive_request) request = AuthenticationRequest::interactive;
+            const bool same_identity = user && methods_username == user;
+            if(!methods_known || !same_identity) {
+                methods_known = false;
+                enrollment_required = false;
+                return begin_method_discovery(user, request);
+            }
+
+            const int allowed_method = enrollment_required
+                ? SSH_AUTH_METHOD_INTERACTIVE : SSH_AUTH_METHOD_PASSWORD;
+            if(none_request) {
+                return reject_with_methods(allowed_method);
+            }
+            if(password_request && enrollment_required) {
+                return reject_with_methods(allowed_method);
+            }
+            if(interactive_request && !enrollment_required) {
+                return reject_with_methods(allowed_method);
+            }
+            authentication_request = request;
+            if(password_request) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                const char* password = ssh_message_auth_password(login_message);
+#pragma GCC diagnostic pop
+                return begin_authentication(user, password);
+            }
+
+            interactive_stage = InteractiveStage::credential;
+            return begin_authentication(user, "");
         }
 
         const auto result = authentication.poll();
         if(result == AuthSocketClient::State::pending) {
             return true;
+        }
+        if(result == AuthSocketClient::State::methods_available) {
+            methods_known = true;
+            enrollment_required = authentication.enrollment_required;
+            const int allowed_method = enrollment_required
+                ? SSH_AUTH_METHOD_INTERACTIVE : SSH_AUTH_METHOD_PASSWORD;
+            if(authentication_request == AuthenticationRequest::none) {
+                return reject_with_methods(allowed_method);
+            }
+            if(authentication_request == AuthenticationRequest::password &&
+               enrollment_required) {
+                return reject_with_methods(allowed_method);
+            }
+            if(authentication_request == AuthenticationRequest::interactive &&
+               !enrollment_required) {
+                return reject_with_methods(allowed_method);
+            }
+            if(authentication_request == AuthenticationRequest::password) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                const char* password = ssh_message_auth_password(login_message);
+#pragma GCC diagnostic pop
+                return begin_authentication(interactive_username.c_str(), password);
+            }
+
+            interactive_stage = InteractiveStage::credential;
+            return begin_authentication(interactive_username.c_str(), "");
         }
         if(result == AuthSocketClient::State::rejected) {
             admission.fail(ip, SshClock::now());
@@ -477,6 +542,7 @@ struct Session {
         if(!authenticated) authentication.reset();
         interactive_stage = InteractiveStage::none;
         interactive_username.clear();
+        authentication_request = AuthenticationRequest::unknown;
         if(authenticated && ssh_set_server_callbacks(ssh, &server_callbacks) != SSH_OK) {
             return false;
         }

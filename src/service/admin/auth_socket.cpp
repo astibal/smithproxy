@@ -1,6 +1,7 @@
 #include "auth_socket.hpp"
 #include "auth_challenges.hpp"
 #include "cli_tickets.hpp"
+#include <service/httpd/admin_enrollment.hpp>
 
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
@@ -336,7 +337,26 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
             const bool cli_requested = request.value("purpose", std::string{}) == "cli";
             const auto operation = request.value("operation", std::string{});
 
-            if(valid_version && operation == "authenticate" &&
+            if(valid_version && cli_requested && operation == "authentication_methods" &&
+               request.contains("username") && request["username"].is_string()) {
+                const auto username = request["username"].get<std::string>();
+                const bool valid_username = username.size() <= 128U &&
+                    sx::webserver::AdminEnrollmentStore::valid_administrator(username);
+                const auto source = authentication_source(request, peer);
+                if(valid_username && source) {
+                    valid_request = true;
+                    const bool enrollment_available =
+                        sx::webserver::AdminEnrollmentStore::instance().available_for(username);
+                    response = {
+                        {"version", protocol_version},
+                        {"status", "methods"},
+                        {"methods", nlohmann::json::array({
+                            enrollment_available ? "keyboard-interactive" : "password",
+                        })},
+                    };
+                }
+            }
+            else if(valid_version && operation == "authenticate" &&
                request.contains("username") && request["username"].is_string() &&
                request.contains("password") && request["password"].is_string()) {
                 const auto username = request["username"].get<std::string>();

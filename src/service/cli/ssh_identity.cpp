@@ -23,7 +23,8 @@ struct TextDeleter {
 
 std::optional<std::string> generate_admin_host_key() {
     ssh_key generated = nullptr;
-    if(ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &generated) != SSH_OK || !generated) {
+    if(ssh_pki_generate_key(SSH_KEYTYPE_ED25519, nullptr, &generated) != SSH_OK ||
+       !generated) {
         return std::nullopt;
     }
     const std::unique_ptr<ssh_key_struct, KeyDeleter> key(generated);

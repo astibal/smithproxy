@@ -23,7 +23,7 @@ TEST(SshIdentity, RejectsMissingAndMalformedPrivateKeys) {
     EXPECT_FALSE(sx::comm::cli::valid_admin_host_key("not a private key"));
 
     ssh_key generated = nullptr;
-    ASSERT_EQ(SSH_OK, ssh_pki_generate(SSH_KEYTYPE_RSA, 2048, &generated));
+    ASSERT_EQ(SSH_OK, ssh_pki_generate_key(SSH_KEYTYPE_RSA, nullptr, &generated));
     ASSERT_NE(nullptr, generated);
     char* exported = nullptr;
     ASSERT_EQ(SSH_OK, ssh_pki_export_privkey_base64_format(

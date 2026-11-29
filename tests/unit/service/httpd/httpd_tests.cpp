@@ -492,6 +492,29 @@ TEST_F(AdminEnrollmentStoreTest, ReservationBlocksReuseAndRollsBackWithoutCommit
     EXPECT_FALSE(store.reserve(issued->token, 1002));
 }
 
+TEST_F(AdminEnrollmentStoreTest, AvailabilityTracksNameReservationExpiryAndConsumption) {
+    auto& store = sx::webserver::AdminEnrollmentStore::instance();
+    const auto issued = store.issue("alice", 1000, 60);
+    ASSERT_TRUE(issued);
+
+    EXPECT_TRUE(store.available_for("alice", 1000));
+    EXPECT_FALSE(store.available_for("bob", 1000));
+    EXPECT_FALSE(store.available_for("invalid name", 1000));
+
+    {
+        auto reservation = store.reserve(issued->token, 1001);
+        ASSERT_TRUE(reservation);
+        EXPECT_FALSE(store.available_for("alice", 1001));
+    }
+    EXPECT_TRUE(store.available_for("alice", 1002));
+
+    EXPECT_EQ(store.consume(issued->token, 1003), "alice");
+    EXPECT_FALSE(store.available_for("alice", 1003));
+
+    ASSERT_TRUE(store.issue("alice", 2000, 60));
+    EXPECT_FALSE(store.available_for("alice", 2060));
+}
+
 TEST_F(AdminEnrollmentStoreTest, ClearInvalidatesOutstandingReservation) {
     auto& store = sx::webserver::AdminEnrollmentStore::instance();
     const auto issued = store.issue("security-admin", 1000, 60);
