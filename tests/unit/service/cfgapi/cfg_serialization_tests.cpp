@@ -33,3 +33,24 @@ TEST(CfgSerialization, SnapshotChangesWithConfiguration) {
     ASSERT_TRUE(after);
     EXPECT_NE(*before, *after);
 }
+
+TEST(CfgSerialization, CopiesBooleanWithoutCoercingOtherTypes) {
+    libconfig::Config source;
+    source.readString(
+        "settings = { enabled = true; disabled = false; ignored = 1; };");
+    libconfig::Config destination;
+    auto& settings = destination.getRoot().add("settings", libconfig::Setting::TypeGroup);
+
+    EXPECT_TRUE(cfgapi_detail::copy_boolean_setting(
+        source.lookup("settings"), settings, "enabled"));
+    EXPECT_TRUE(cfgapi_detail::copy_boolean_setting(
+        source.lookup("settings"), settings, "disabled"));
+    EXPECT_FALSE(cfgapi_detail::copy_boolean_setting(
+        source.lookup("settings"), settings, "missing"));
+    EXPECT_FALSE(cfgapi_detail::copy_boolean_setting(
+        source.lookup("settings"), settings, "ignored"));
+
+    EXPECT_TRUE(static_cast<bool>(settings["enabled"]));
+    EXPECT_FALSE(static_cast<bool>(settings["disabled"]));
+    EXPECT_FALSE(settings.exists("ignored"));
+}

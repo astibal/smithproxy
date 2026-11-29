@@ -9,6 +9,20 @@
 
 namespace cfgapi_detail {
 
+// Copy a boolean setting while rejecting accidental type changes.
+inline bool copy_bool(const libconfig::Setting& source,
+                      libconfig::Setting& destination,
+                      const char* name) {
+    if(!source.exists(name)) return false;
+
+    const auto& value = source[name];
+    if(value.getType() != libconfig::Setting::TypeBoolean) return false;
+
+    destination.add(name, libconfig::Setting::TypeBoolean) =
+        static_cast<bool>(value);
+    return true;
+}
+
 // Serialize through libconfig's public writer. The returned bytes are the
 // canonical in-memory representation used by revision hashing and history.
 inline std::optional<std::string> serialize_config(libconfig::Config& config) {

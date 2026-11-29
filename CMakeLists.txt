@@ -751,6 +751,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/cfgapi/cfgvalue.cpp
                 tests/unit/service/cfgapi/cfgvalue_tests.cpp
                 tests/unit/service/cfgapi/cfg_serialization_tests.cpp
+                tests/unit/service/cfgapi/tls_ca_config_tests.cpp
                 src/service/cfgapi/cfg_lease.cpp
                 tests/unit/service/cfgapi/cfg_lease_tests.cpp
                 src/service/cfgapi/cfg_write_gate.cpp

@@ -62,6 +62,7 @@
 #include <service/cfgapi/cfg_save.hpp>
 #include <service/cfgapi/cfg_numeric.hpp>
 #include <service/cfgapi/cfg_serialization.hpp>
+#include <service/cfgapi/tls_ca_config.hpp>
 #include <service/cfgapi/cfgvalue.hpp>
 #include <service/privileged_file.hpp>
 #include <service/gre_broker.hpp>
@@ -5566,7 +5567,7 @@ int CfgFactory::save_content_profiles(Config& ex) const {
 bool CfgFactory::new_tls_ca(Setting& ex, std::string const& name) const {
 
     try {
-        ex.add(name, Setting::TypeGroup);
+        cfgapi_detail::add_tls_ca_config(ex, name);
     }
     catch(libconfig::SettingNameException const& e) {
         _war("cannot add new section %s: %s", name.c_str(), e.what());
@@ -5579,23 +5580,7 @@ bool CfgFactory::new_tls_ca(Setting& ex, std::string const& name) const {
 int CfgFactory::save_tls_ca(Config& ex) const {
 
     std::scoped_lock<std::recursive_mutex> l_(CfgFactory::lock());
-
-    [[maybe_unused]]
-    Setting& objects = ex.getRoot().add("tls_ca", Setting::TypeGroup);
-
-    int n_saved = 0;
-
-//    for (auto it: cfgapi_obj_tls_ca) {
-//        auto name = it.first;
-//        auto obj = it.second;
-//
-//        Setting& item = objects.add(name, Setting::TypeGroup);
-//        item.add("path", Setting::TypeString) = obj.path;
-//
-//        n_saved++;
-//    }
-
-    return n_saved;
+    return cfgapi_detail::serialize_tls_ca_config(cfgapi.getRoot(), ex);
 }
 
 
@@ -6917,6 +6902,13 @@ int save_settings(Config& ex) {
     objects.add("socks_workers", Setting::TypeInt) = CfgFactory::get()->num_workers_socks;
     objects.add("http_connect_port", Setting::TypeString) = CfgFactory::get()->listen_http_connect_port_base;
     objects.add("http_connect_workers", Setting::TypeInt) = CfgFactory::get()->num_workers_http_connect;
+
+    const auto& source_settings = CfgFactory::cfg_root()["settings"];
+    const bool payload_default_preserved = cfgapi_detail::copy_bool(
+        source_settings, objects, "default_write_payload");
+    if(!payload_default_preserved) {
+        objects.add("default_write_payload", Setting::TypeBoolean) = false;
+    }
 
     Setting& socks_objects = objects.add("socks", Setting::TypeGroup);
     socks_objects.add("async_dns", Setting::TypeBoolean) = socksServerCX::global_async_dns;
