@@ -254,6 +254,13 @@ public:
         std::string path,
         std::optional<std::string> content,
         bool executable = false);
+    // Replace one optional root configuration document. Unlike generic
+    // resources, root *.cfg files are parsed and owned by their typed caller.
+    static sx::cfg::ResourceWriteResult write_archive_config(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string path,
+        std::string content);
     // Atomically install a Core-owned runtime resource without replacing an
     // identity that another startup path may have published first.
     static sx::cfg::ResourceWriteResult create_archive_resource_if_missing(

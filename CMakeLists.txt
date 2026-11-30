@@ -497,6 +497,8 @@ add_executable(smithproxy
         src/ext/nltemplate/nltemplate.cpp
         src/service/cmd/config_cli2.cpp
         src/service/cmd/config_cli2_admin.cpp
+        src/service/cmd/config_cli2_document.cpp
+        src/service/cmd/config_cli2_gui.cpp
         src/service/cmd/config_cli2_schema.cpp
         src/service/cmd/config_cli2_smithproxy.cpp
         src/service/cmd/libcli2_socket.cpp

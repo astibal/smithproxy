@@ -5,6 +5,7 @@
 #include "cli_socket_io.hpp"
 #include "config_cli2_smithproxy.hpp"
 #include "config_cli2_admin.hpp"
+#include "config_cli2_gui.hpp"
 #include "libcli2_socket.hpp"
 #include "smith_cli2_commands.hpp"
 
@@ -230,8 +231,12 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.config_access = make_smithproxy_config_access(
         cli_id(), !metadata.authenticated_user.empty());
     if(CfgFactory::get()->using_native_archive()) {
+        const bool authenticated_administrator =
+            !metadata.authenticated_user.empty();
         options.config_documents.push_back(
-            make_admin_config_document(!metadata.authenticated_user.empty()));
+            make_admin_config_document(authenticated_administrator));
+        options.config_documents.push_back(
+            make_gui_config_document(authenticated_administrator));
     }
     options.prompt = prompt;
     options.regular = regular;

@@ -232,6 +232,46 @@ sx::cfg::ResourceWriteResult CfgFactory::write_archive_resource(
                         std::move(path), std::move(content), executable);
 }
 
+sx::cfg::ResourceWriteResult CfgFactory::write_archive_config(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string path,
+    std::string content) {
+    const auto schema = sx::cfg::smithproxy_schema();
+    const bool root_path = path.find('/') == std::string::npos;
+    const bool config_extension =
+        path.size() > 4U && path.substr(path.size() - 4U) == ".cfg";
+    const bool protected_config =
+        path == schema.main_config || path == schema.startup_config;
+    const bool editable_config = root_path && config_extension &&
+        !protected_config && schema.allows(path);
+    if(!editable_config) {
+        return {
+            sx::cfg::ResourceWriteStatus::invalid_resource,
+            board()->revision_state(),
+            {},
+            "invalid root configuration path",
+        };
+    }
+
+    auto factory = get();
+    sx::cfg::CfgResourceWriter writer({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return writer.transform(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        std::move(path),
+        [content = std::move(content)](const std::optional<std::string>&) mutable {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                std::move(content),
+                {},
+            };
+        },
+        false,
+        sx::cfg::ResourceActivation::immediate);
+}
+
 sx::cfg::ResourceWriteResult CfgFactory::create_archive_resource_if_missing(
     std::string path,
     std::string content,
