@@ -20,7 +20,7 @@ TEST_P(OrderedCollectionClassification, IsOrderedObjectCollection) {
     EXPECT_EQ(collection_kind(GetParam()), ConfigCollectionKind::ordered_objects);
 }
 INSTANTIATE_TEST_SUITE_P(AllSmithproxyOrderedCollections, OrderedCollectionClassification,
-    testing::Values("policy", "starttls_signatures", "detection_signatures",
+    testing::Values("policy", "settings.interfaces", "starttls_signatures", "detection_signatures",
                     "content_profiles.web.content_rules", "starttls_signatures.[0].flow",
                     "detection_signatures.[12].flow"));
 
@@ -40,6 +40,7 @@ TEST(ConfigCli2Schema, ClassifiesEverySupportedCollectionAndRejectsValueArrays) 
     EXPECT_EQ(collection_kind("address_objects"), ConfigCollectionKind::named_objects);
     EXPECT_EQ(collection_kind("routing"), ConfigCollectionKind::named_objects);
     EXPECT_EQ(collection_kind("policy"), ConfigCollectionKind::ordered_objects);
+    EXPECT_EQ(collection_kind("settings.interfaces"), ConfigCollectionKind::ordered_objects);
     EXPECT_EQ(collection_kind("detection_signatures"), ConfigCollectionKind::ordered_objects);
     EXPECT_EQ(collection_kind("content_profiles.web.content_rules"), ConfigCollectionKind::ordered_objects);
     EXPECT_EQ(collection_kind("detection_signatures.[2].flow"), ConfigCollectionKind::ordered_objects);

@@ -261,7 +261,7 @@ try:
         text = base.replace('accept_socks = FALSE', 'accept_socks = TRUE').replace('accept_http_connect = FALSE', 'accept_http_connect = TRUE')
         text = text.replace('extended_local_destination_protection = TRUE', 'extended_local_destination_protection = FALSE')
         text = text.replace('settings = {', f'''settings = {{
-    interfaces = ( {{ match = {{ if_name = "lo"; }}; role = "Office"; }} {'' if role_change else ', { match = { if_name = "rv-a"; }; role = "Outside"; }, { match = { if_name = "rv-b"; }; role = "Guest"; }'} );
+    interfaces = ( {{ description = "loopback"; match_type = "if_name"; match = "lo"; role = "Office"; }} {'' if role_change else ', { description = "outside"; match_type = "if_name"; match = "rv-a"; role = "Outside"; }, { description = "guest"; match_type = "if_name"; match = "rv-b"; role = "Guest"; }'} );
     socks_port = "1080";
 ''', 1)
         text = re.sub(r'(socks_workers|plaintext_workers|ssl_workers|udp_workers|dtls_workers) = \d+', r'\1 = 1', text)
@@ -282,7 +282,7 @@ try:
             'tls_verify = false; sift = false; api_override = true; };', 1)
         if label.startswith('quic'):
             text = text.replace('quic_workers = -1', 'quic_workers = 1')
-            text = text.replace('interfaces = (', 'interfaces = ( { match = { if_name = "rv-c"; }; role = "Office"; },', 1)
+            text = text.replace('interfaces = (', 'interfaces = ( { description = "office"; match_type = "if_name"; match = "rv-c"; role = "Office"; },', 1)
         if label == 'quic-engine-views':
             text = text.replace('tls_profile = "default";',
                                 'tls_profile = "default"; detection_profile = "detect"; content_profile = "default";')

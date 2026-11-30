@@ -776,6 +776,26 @@ void CfgValueHelp::init() {
     add("address_objects.[x].value", "value depends on 'type'")
         .may_be_empty(false);
 
+    add("settings.interfaces", "ordered interface-role rules");
+    add("settings.interfaces.[x].description", "administrator-visible rule description")
+        .may_be_empty(true)
+        .value_filter(CfgValue::VALUE_ANY);
+    add("settings.interfaces.[x].match_type", "interface selector type")
+        .may_be_empty(true)
+        .value_filter(is_in_vector(
+            []() -> std::vector<std::string> { return {"if_name", "if_address"}; },
+            "must be if_name or if_address"))
+        .suggestion_generator(
+            [](const std::string&, const std::string&) -> std::vector<std::string> {
+                return {"if_name", "if_address"};
+            });
+    add("settings.interfaces.[x].match", "interface name or address selected by match_type")
+        .may_be_empty(true)
+        .value_filter(CfgValue::VALUE_ANY);
+    add("settings.interfaces.[x].role", "role assigned to matching interfaces")
+        .may_be_empty(true)
+        .value_filter(CfgValue::VALUE_ANY);
+
     add("tls_ca.[x].path", "certificate authority filesystem path")
         .may_be_empty(true)
         .value_filter(CfgValue::VALUE_ANY);

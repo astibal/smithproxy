@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     if(context.route_lookup("not-an-IP")) return 6;
     if(context.route_lookup("203.0.113.1")) return 7; // blackhole route
     sx::net::InterfaceRoleRule rule;
-    rule.if_name = "proxy0"; rule.role = "Office";
+    rule.if_name = "proxy0"; rule.role = "Office"; rule.active = true;
     const auto before_roles = context.snapshot();
     context.set_role_rules({rule});
     const auto after_roles = context.snapshot();

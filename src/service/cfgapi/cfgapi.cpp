@@ -1293,6 +1293,9 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1055) {
         return upgrade_to_1055();
     }
+    else if(upgrade_to_num == 1056) {
+        return upgrade_to_1056();
+    }
 
 
     return false;
@@ -1316,6 +1319,52 @@ bool CfgFactory::upgrade_to_1055() {
     password = std::move(*verifier);
     cfgapi.getRoot()["settings"]["cli"]["enable_password"] = password;
     log.event(NOT, "migrated the legacy CLI enable password to a KDF verifier");
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1056() {
+    auto& root = cfgapi.getRoot();
+    if(!root.exists("settings") || !root["settings"].exists("interfaces")) {
+        log.event(INF, "prepared the flat interface-role configuration schema");
+        return true;
+    }
+
+    auto& interfaces = root["settings"]["interfaces"];
+    for(int index = 0; index < interfaces.getLength(); ++index) {
+        auto& item = interfaces[index];
+        const bool has_legacy_match = item.exists("match") &&
+                                      item["match"].getType() == Setting::TypeGroup;
+        if(!has_legacy_match) {
+            continue;
+        }
+
+        auto& legacy_match = item["match"];
+        std::string interface_name;
+        std::string interface_address;
+        legacy_match.lookupValue("if_name", interface_name);
+        legacy_match.lookupValue("if_address", interface_address);
+
+        const bool has_name = !interface_name.empty();
+        const bool has_address = !interface_address.empty();
+        const bool combined_match = has_name && has_address;
+        if(combined_match) {
+            // The old two-selector rule used AND semantics. Converting it to
+            // either new selector would broaden access, so preserve it exactly.
+            log.event(WAR,
+                "kept combined legacy settings.interfaces.[%d] match unchanged",
+                index);
+            continue;
+        }
+
+        item.remove("match");
+        item.add("description", Setting::TypeString) = "";
+        item.add("match_type", Setting::TypeString) =
+            has_name ? "if_name" : has_address ? "if_address" : "";
+        item.add("match", Setting::TypeString) =
+            has_name ? interface_name : interface_address;
+    }
+
+    log.event(INF, "migrated interface roles to the flat ordered-list schema");
     return true;
 }
 
@@ -6141,6 +6190,9 @@ bool CfgFactory::build_new_entry(Setting& collection,
     else if(section == "routing") {
         return new_routing(collection, entry_name);
     }
+    else if(section == "settings.interfaces") {
+        return sx::net::detail::add_interface_role_template(collection);
+    }
     return false;
 }
 
@@ -6158,6 +6210,7 @@ bool CfgFactory::supports_new_entry(std::string const& section) const {
         "auth_profiles",
         "policy",
         "routing",
+        "settings.interfaces",
     };
     return sections.find(section) != sections.end();
 }
@@ -6185,10 +6238,19 @@ void CfgFactory::build_new_entry_catalog() {
 
     auto& policy = root.add("policy", Setting::TypeList);
     build_new_entry(policy, "policy", "__new__");
+
+    auto& settings = root.add("settings", Setting::TypeGroup);
+    auto& interfaces = settings.add("interfaces", Setting::TypeList);
+    build_new_entry(interfaces, "settings.interfaces", "__new__");
 }
 
 libconfig::Setting const* CfgFactory::new_entry_prototype(
         std::string_view path) const {
+
+    if(path == "settings.interfaces") {
+        auto const& interfaces = new_entry_catalog_.lookup("settings.interfaces");
+        return interfaces.getLength() == 1 ? &interfaces[0] : nullptr;
+    }
 
     const auto separator = path.find('.');
 

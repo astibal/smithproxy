@@ -531,6 +531,27 @@ ConfigCli2Access make_smithproxy_config_access(
         const auto kind = collection_kind(section);
         if (kind == ConfigCollectionKind::none) { error = "add is not supported for this section"; return false; }
 
+        if(section == "settings.interfaces") {
+            if(!arguments.empty()) {
+                error = "interface role add does not accept arguments";
+                return false;
+            }
+
+            auto transaction = CfgFactory::make_transaction(subscriber_id);
+            if(!transaction) {
+                error = transaction.error().detail;
+                return false;
+            }
+
+            auto committed = CfgFactory::get()->commit_new_entry(
+                *transaction, section, {}, "add interface role");
+            if(!committed) {
+                error = committed.error().detail;
+                return false;
+            }
+            return true;
+        }
+
         if (kind == ConfigCollectionKind::named_objects || section == "policy") {
             auto transaction = CfgFactory::make_transaction(subscriber_id);
             if(!transaction) {
@@ -616,11 +637,15 @@ ConfigCli2Access make_smithproxy_config_access(
             return false;
         }
         const std::string section = unmask(std::string(path));
-        if (section != "policy") { error = "move is currently supported only for policy"; return false; }
+        const bool movable = section == "policy" || section == "settings.interfaces";
+        if (!movable) {
+            error = "move is not supported for this section";
+            return false;
+        }
         int from = -1;
         int to = -1;
         if (!list_index(source, from)) { error = "invalid source index"; return false; }
-        const int count = CfgFactory::cfg_root().lookup("policy").getLength();
+        const int count = CfgFactory::cfg_root().lookup(section).getLength();
         if (operation == "up") to = from - 1;
         else if (operation == "down") to = from + 1;
         else if (operation == "top") to = 0;
@@ -630,7 +655,7 @@ ConfigCli2Access make_smithproxy_config_access(
         const auto position = operation == "after" || operation == "down" || operation == "bottom"
                                 ? tx::Position::after : tx::Position::before;
         const std::string description =
-            "move policy " + std::string(source) + " " + std::string(operation) +
+            "move " + section + " " + std::string(source) + " " + std::string(operation) +
             (target.empty() ? std::string{} : " " + std::string(target));
         auto committed = transaction->commit(
             tx::Move {

@@ -198,7 +198,7 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1055;
+    constexpr static inline const int SCHEMA_VERSION  = 1056;
 
     static inline std::atomic_bool LOAD_ERRORS = false;
     static constexpr std::string_view CT_UNAVAILABLE_WARNING =
@@ -660,6 +660,7 @@ public:
     bool upgrade_and_save();
     bool upgrade_schema(int upgrade_to_num);
     bool upgrade_to_1055();
+    bool upgrade_to_1056();
 
     bool upgrade_by_version(std::string const& from);
     bool upgrade_to_0_9_23();
