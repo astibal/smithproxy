@@ -453,6 +453,151 @@ TEST_F(ConfigCli2Test, EndWalksBackThenLeavesConfigurationMode) {
     EXPECT_FALSE(state->active());
 }
 
+TEST_F(ConfigCli2Test, MountedDocumentsShareNavigationWithoutLeakingPathPrefixes) {
+    libconfig::Config admin_config;
+    auto& administrators = admin_config.getRoot().add(
+        "administrators", libconfig::Setting::TypeList);
+    auto& administrator = administrators.add(libconfig::Setting::TypeGroup);
+    administrator.add("name", libconfig::Setting::TypeString) = "alice";
+    administrator.add("enabled", libconfig::Setting::TypeBoolean) = true;
+
+    std::string changed_path;
+    ConfigCli2Access admin_access;
+    admin_access.root = [&admin_config]() -> libconfig::Setting& {
+        return admin_config.getRoot();
+    };
+    admin_access.set = [&changed_path](
+        std::string_view path, std::string_view property,
+        const std::vector<std::string>&, std::string&) {
+        changed_path = std::string(path) + ":" + std::string(property);
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(admin_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure terminal", context));
+    const auto root = mounted_cli.complete("edit a", context);
+    ASSERT_EQ(root.items.size(), 1U);
+    EXPECT_EQ(root.items.front().value, "admin");
+
+    const auto nested = mounted_cli.complete("edit admin adm", context);
+    ASSERT_EQ(nested.items.size(), 1U);
+    EXPECT_EQ(nested.items.front().value, "administrators");
+
+    ASSERT_TRUE(mounted_cli.execute("edit admin administrators alice", context));
+    EXPECT_EQ(state->path(), "admin/administrators.[0]");
+    ASSERT_TRUE(mounted_cli.execute("set enabled false", context));
+    EXPECT_EQ(changed_path, "administrators.[0]:enabled");
+
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    EXPECT_EQ(state->path(), "admin");
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    EXPECT_TRUE(state->active());
+    EXPECT_TRUE(state->path().empty());
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    EXPECT_FALSE(state->active());
+}
+
+TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveReader) {
+    libconfig::Config admin_config;
+    auto& administrators = admin_config.getRoot().add(
+        "administrators", libconfig::Setting::TypeList);
+    auto& administrator = administrators.add(libconfig::Setting::TypeGroup);
+    administrator.add("name", libconfig::Setting::TypeString) = "alice";
+    administrator.add("password", libconfig::Setting::TypeString) = "<hidden>";
+
+    std::vector<std::string> prompts;
+    std::vector<std::string> received_secrets;
+    ConfigCli2Access admin_access;
+    admin_access.root = [&admin_config]() -> libconfig::Setting& {
+        return admin_config.getRoot();
+    };
+    admin_access.can_add = [](std::string_view path) {
+        return path == "administrators";
+    };
+    admin_access.collection_kind = [](std::string_view path) {
+        return path == "administrators"
+            ? ConfigCollectionKind::named_objects : ConfigCollectionKind::none;
+    };
+    admin_access.secure_set = [&received_secrets](
+        std::string_view, std::string_view property,
+        const std::vector<std::string>& values,
+        const ConfigCli2Access::SecretReader& read_secret,
+        std::string&) {
+        if(property != "password" || !values.empty()) return false;
+        std::string secret;
+        if(!read_secret("New password: ", secret)) return false;
+        received_secrets.push_back(std::move(secret));
+        return true;
+    };
+    admin_access.secure_add = [&received_secrets](
+        std::string_view, const std::vector<std::string>&,
+        const ConfigCli2Access::SecretReader& read_secret,
+        std::string&) {
+        std::string secret;
+        if(!read_secret("New password: ", secret)) return false;
+        received_secrets.push_back(std::move(secret));
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(admin_access)}}));
+    state->set_secret_reader([&prompts](std::string_view prompt, std::string& value) {
+        prompts.emplace_back(prompt);
+        value = "not-on-the-command-line";
+        return true;
+    });
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure terminal", context));
+    ASSERT_TRUE(mounted_cli.execute("edit admin administrators alice", context));
+    EXPECT_FALSE(mounted_cli.execute("set password visible-secret", context));
+    ASSERT_TRUE(mounted_cli.execute("set password", context));
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    ASSERT_TRUE(mounted_cli.execute("edit administrators", context));
+    ASSERT_TRUE(mounted_cli.execute("add bob", context));
+
+    EXPECT_EQ(prompts, (std::vector<std::string>{"New password: ", "New password: "}));
+    EXPECT_EQ(received_secrets,
+              (std::vector<std::string>{"not-on-the-command-line", "not-on-the-command-line"}));
+}
+
+TEST_F(ConfigCli2Test, ResetLeavesMountedAndPrimaryDocuments) {
+    libconfig::Config mounted_config;
+    int primary_leaves = 0;
+    int mounted_leaves = 0;
+    access.leave = [&primary_leaves] { ++primary_leaves; };
+
+    ConfigCli2Access mounted_access;
+    mounted_access.root = [&mounted_config]() -> libconfig::Setting& {
+        return mounted_config.getRoot();
+    };
+    mounted_access.leave = [&mounted_leaves] { ++mounted_leaves; };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(mounted_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure terminal", context));
+    ASSERT_TRUE(mounted_cli.execute("edit admin", context));
+    state->reset();
+
+    EXPECT_EQ(mounted_leaves, 1);
+    EXPECT_EQ(primary_leaves, 1);
+    EXPECT_FALSE(state->active());
+}
+
 TEST_F(ConfigCli2Test, ConfigureCannotBeEnteredTwiceAndResetReturnsToExecCommands) {
     ASSERT_TRUE(cli.execute("configure terminal", context));
     EXPECT_FALSE(cli.execute("configure terminal", context));

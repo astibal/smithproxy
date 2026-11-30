@@ -195,7 +195,8 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
         wire += "\r\n";
         sx::cli::write_all(transport, wire);
     };
-    ConfigCli2Session config(std::move(options.config_access));
+    ConfigCli2Session config(
+        std::move(options.config_access), std::move(options.config_documents));
     context.user_data = &config;
     // An installation without an enable password intentionally has no second
     // authentication tier, so authenticated/local sessions start privileged.
@@ -262,6 +263,11 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
         if (!editor.read_line(std::string(prompt), answer)) return false;
         return std::find(accepted_answers.begin(), accepted_answers.end(), answer) != accepted_answers.end();
     };
+    config.set_secret_reader([&editor](std::string_view prompt, std::string& value) {
+        // false disables terminal echo; the value is delivered directly to
+        // the selected configuration adapter rather than the CLI parser.
+        return editor.read_line(std::string(prompt), value, false);
+    });
     if (!options.banner.empty()) sx::cli::write_all(transport, context.decor().heading(options.banner) + "\r\n");
 
     if (options.authenticate) {

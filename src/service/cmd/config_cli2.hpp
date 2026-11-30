@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,7 +30,21 @@ enum class ConfigMutation {
 struct ConfigCli2Access {
     using ValueOperation = std::function<bool(std::string_view path, std::string_view property,
                                               const std::vector<std::string>& values, std::string& error)>;
+    // Supplied by the interactive transport. Secrets never become command
+    // arguments and therefore cannot leak into history or diagnostics.
+    using SecretReader = std::function<bool(std::string_view prompt, std::string& value)>;
+    using SecureValueOperation = std::function<bool(
+        std::string_view path, std::string_view property,
+        const std::vector<std::string>& values,
+        const SecretReader& read_secret,
+        std::string& error)>;
+    using SecureCollectionOperation = std::function<bool(
+        std::string_view path, const std::vector<std::string>& arguments,
+        const SecretReader& read_secret,
+        std::string& error)>;
 
+    // The adapter owns the tree and its persistence semantics. ConfigCli2 only
+    // navigates the returned libconfig shape and delegates every mutation.
     std::function<libconfig::Setting&()> root;
     // Returns the canonical shape for the object at path. Live values remain
     // authoritative; the prototype only supplies absent editable properties.
@@ -48,41 +63,90 @@ struct ConfigCli2Access {
     std::function<bool(std::string_view path, std::string_view member,
                        ConfigMutation mutation, int session_privilege)> authorize_mutation;
     ValueOperation set;
+    SecureValueOperation secure_set;
     std::function<std::string(std::string_view path, std::string_view property,
                               const std::vector<std::string>& values)> set_confirmation;
     ValueOperation toggle;
     std::function<bool(std::string_view path, const std::vector<std::string>& arguments, std::string& error)> add;
+    SecureCollectionOperation secure_add;
     std::function<bool(std::string_view path, const std::vector<std::string>& entries, std::string& error)> remove;
     std::function<bool(std::string_view path, std::string_view source, std::string_view operation,
                        std::string_view target, std::string& error)> move;
     std::function<void()> enter;
     std::function<void()> leave;
+    // Optional document-specific rendering. Mounted documents may expose a
+    // sanitized view rather than the bytes persisted in their backing file.
+    std::function<std::string(std::string_view path)> render;
 };
 
+// Mounts one independently persisted configuration document below the CLI
+// configuration root. The document keeps its own parser, mutation policy and
+// persistence adapter while ConfigCli2Session supplies shared navigation.
+struct ConfigCli2Document {
+    std::string name;
+    std::string description;
+    ConfigCli2Access access;
+};
+
+// Presents one compound configuration tree to the CLI. The primary document
+// remains the root, while independently persisted documents are mounted below
+// it and selected through access(). Navigation is shared; each document keeps
+// its own lifecycle, schema policy and persistence callbacks.
 class ConfigCli2Session {
 public:
-    explicit ConfigCli2Session(ConfigCli2Access access);
+    explicit ConfigCli2Session(
+        ConfigCli2Access access,
+        std::vector<ConfigCli2Document> documents = {});
 
     void register_commands(libcli2::Cli& cli);
-    void reset() noexcept { active_ = false; locations_.clear(); }
+    void set_secret_reader(ConfigCli2Access::SecretReader reader) {
+        read_secret_ = std::move(reader);
+    }
+    void reset() noexcept;
     bool active() const noexcept { return active_; }
     std::string path() const;
+    std::optional<std::string> rendered() const;
     bool can_mutate(int session_privilege, ConfigMutation mutation,
                     std::string_view member = {}) const;
 
 private:
+    // Select the adapter for the current location. No active mount means the
+    // primary smithproxy.cfg document.
+    ConfigCli2Access& access() noexcept;
+    const ConfigCli2Access& access() const noexcept;
+    // Adapter callbacks receive a document-local path. path() adds the mount
+    // name only for the user-facing prompt and `where` output.
+    std::string operation_path() const;
+    bool at_configuration_root() const noexcept;
+    bool enter_document(std::string_view name);
+    void leave_level(libcli2::Context& context);
     libconfig::Setting* current() const;
+    // Resolve selectors relative to an arbitrary adapter root. This is also
+    // used by completion before a mounted document has actually been entered.
+    static libconfig::Setting* resolve_from(
+        libconfig::Setting* setting,
+        const std::vector<std::string>& components);
     libconfig::Setting* resolve(const std::vector<std::string>& components) const;
     bool enter_path(const std::vector<std::string>& components);
     std::vector<libcli2::CompletionItem> children_at(const std::vector<std::string>& components) const;
     std::vector<libcli2::CompletionItem> current_children() const;
     std::vector<libcli2::CompletionItem> children(const libconfig::Setting& setting,
                                                    bool navigation_aliases = false) const;
+    std::vector<libcli2::CompletionItem> children(
+        const libconfig::Setting& setting,
+        const ConfigCli2Access& source,
+        bool navigation_aliases) const;
     bool navigable(const libconfig::Setting& setting) const;
+    static bool navigable(
+        const libconfig::Setting& setting,
+        const ConfigCli2Access& source);
     std::vector<libcli2::CompletionItem> properties() const;
     std::vector<libcli2::CompletionItem> toggle_properties() const;
 
-    ConfigCli2Access access_;
+    ConfigCli2Access primary_access_;
+    std::vector<ConfigCli2Document> documents_;
+    std::optional<std::size_t> mounted_document_;
     bool active_ = false;
     std::vector<std::string> locations_;
+    ConfigCli2Access::SecretReader read_secret_;
 };

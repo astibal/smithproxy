@@ -429,7 +429,10 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
     const auto show_status = [](libcli2::Context& context, const libcli2::Invocation&) {
         if (context.mode != "0") {
             const auto* config = static_cast<const ConfigCli2Session*>(context.user_data);
-            context.print(render_current_config(config ? config->path() : std::string{}));
+            const auto mounted = config ? config->rendered() : std::nullopt;
+            context.print(mounted
+                ? *mounted
+                : render_current_config(config ? config->path() : std::string{}));
         } else {
             context.print(status_text(context.decor()));
         }

@@ -4,6 +4,7 @@
 #include "cli_debug_state.hpp"
 #include "cli_socket_io.hpp"
 #include "config_cli2_smithproxy.hpp"
+#include "config_cli2_admin.hpp"
 #include "libcli2_socket.hpp"
 #include "smith_cli2_commands.hpp"
 
@@ -228,6 +229,10 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.enable_password = std::move(enable_password);
     options.config_access = make_smithproxy_config_access(
         cli_id(), !metadata.authenticated_user.empty());
+    if(CfgFactory::get()->using_native_archive()) {
+        options.config_documents.push_back(
+            make_admin_config_document(!metadata.authenticated_user.empty()));
+    }
     options.prompt = prompt;
     options.regular = regular;
     options.register_commands = [](libcli2::Cli& cli) {
