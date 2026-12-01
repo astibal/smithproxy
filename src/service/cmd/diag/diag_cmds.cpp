@@ -67,6 +67,8 @@
 #include <service/core/fp_reports.hpp>
 #include <service/network_context.hpp>
 #include <service/cmd/diag/diag_cmds.hpp>
+#include <service/cmd/cmdserver.hpp>
+#include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/tpool.hpp>
@@ -1460,6 +1462,146 @@ int cli_diag_sys_ssh_status(DiagCli* cli, const char* command,
         output << "\n  host key detail: " << host_key_error;
     }
     cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_status(DiagCli* cli, const char* command,
+                          char* argv[], int argc) {
+    // Summarize identities and live access without exposing any credential.
+    debug_cli_params(cli, command, argv, argc);
+    const auto administrators = CfgFactory::administrator_config().administrators();
+    const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
+    const auto cli_sessions = administrator_cli_sessions();
+    const auto enrollment_tokens =
+        sx::webserver::AdminEnrollmentStore::instance().snapshots();
+    const auto config = CfgFactory::get();
+    const bool pam_group_configured = !config->admin_group.empty();
+    const bool http_pam_enabled = sx::webserver::HttpSessions::pam_login_enabled();
+
+    const auto enabled = std::count_if(
+        administrators.begin(), administrators.end(),
+        [](const auto& administrator) { return administrator.enabled; });
+
+    std::ostringstream output;
+    output << "Administrator subsystem:\n"
+           << "  configured administrators: " << administrators.size() << "\n"
+           << "  enabled administrators: " << enabled << "\n"
+           << "  PAM administrator group configured: "
+           << yes_no(pam_group_configured) << "\n"
+           << "  HTTP PAM login enabled: " << yes_no(http_pam_enabled) << "\n"
+           << "  HTTP sessions: " << http_sessions.size() << "\n"
+           << "  CLI/SSH sessions: " << cli_sessions.size() << "\n"
+           << "  enrollment tokens: " << enrollment_tokens.size();
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_list(DiagCli* cli, const char* command,
+                        char* argv[], int argc) {
+    // List durable accounts only. PAM membership remains OS-owned and cannot
+    // be enumerated reliably by the proxy.
+    debug_cli_params(cli, command, argv, argc);
+    const auto administrators = CfgFactory::administrator_config().administrators();
+
+    std::ostringstream output;
+    output << "Configured administrators:\n";
+    for(const auto& administrator : administrators) {
+        output << "  name=" << administrator.name
+               << " enabled=" << yes_no(administrator.enabled)
+               << " authentication=local-password\n";
+    }
+    if(administrators.empty()) output << "  none (PAM access may still be available)\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_session_list(DiagCli* cli, const char* command,
+                                char* argv[], int argc) {
+    // Merge HTTP and command-line views into one administrator-oriented list.
+    debug_cli_params(cli, command, argv, argc);
+    const auto now = std::chrono::system_clock::now();
+    const auto now_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        now.time_since_epoch()).count();
+    const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
+    const auto cli_sessions = administrator_cli_sessions();
+
+    std::ostringstream output;
+    output << "Administrator sessions:\n";
+    for(const auto& session : http_sessions) {
+        output << "  HTTP  administrator=" << session.administrator
+               << " principal=" << session.principal
+               << " method=" << session.authentication_method
+               << " managed=" << yes_no(session.managed)
+               << " expires-in="
+               << std::max<std::int64_t>(
+                      0, session.expires_at_unix_seconds - now_seconds)
+               << "s\n";
+    }
+    for(const auto& session : cli_sessions) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+            now - session.connected_at).count();
+        const auto transport = session.transport == sx::comm::cli::Transport::ssh
+            ? "ssh" : "console";
+        output << "  CLI   administrator=" << session.administrator
+               << " transport=" << transport
+               << " broker=" << (session.broker.empty() ? "unknown" : session.broker)
+               << " source=" << (session.source.empty() ? "local" : session.source)
+               << " age=" << std::max<std::int64_t>(0, age) << "s\n";
+    }
+    if(http_sessions.empty() && cli_sessions.empty()) output << "  none\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_session_logout(DiagCli* cli, const char* command,
+                                  char* argv[], int argc) {
+    // Revoke every live transport for one managed or PAM identity.
+    debug_cli_params(cli, command, argv, argc);
+    if(argc != 1 || !sx::admin::valid_name(argv[0])) {
+        cli_print(cli, "usage: diag admin session logout <administrator>");
+        return CLI_ERROR;
+    }
+
+    const std::string administrator = argv[0];
+    const auto http_revoked =
+        sx::webserver::HttpSessions::revoke_administrator_identity_sessions(
+            administrator);
+    const auto cli_revoked = revoke_administrator_cli_sessions(administrator);
+    cli_print(cli,
+              "Administrator %s logged out: HTTP=%zu CLI/SSH=%zu",
+              administrator.c_str(), http_revoked, cli_revoked);
+    return CLI_OK;
+}
+
+int cli_diag_admin_enrollment_list(DiagCli* cli, const char* command,
+                                   char* argv[], int argc) {
+    // Render capability lifecycle only; plaintext and verifier values remain
+    // private to the enrollment store.
+    debug_cli_params(cli, command, argv, argc);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto tokens = sx::webserver::AdminEnrollmentStore::instance().snapshots(now);
+
+    std::ostringstream output;
+    output << "Administrator enrollment tokens:\n";
+    for(const auto& token : tokens) {
+        output << "  administrator=" << token.administrator
+               << " state=" << (token.reserved ? "reserved" : "available")
+               << " expires-in="
+               << std::max<std::int64_t>(0, token.expires_at_unix_seconds - now)
+               << "s\n";
+    }
+    if(tokens.empty()) output << "  none\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
     return CLI_OK;
 }
 
@@ -3620,6 +3762,33 @@ void register_diags(libcli2::Cli& native) {
             diag_register_command(cli, diag_sys_sift, "stats", cli_diag_sys_sift_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display Sift transport and service statistics");
         auto diag_sys_sift_lored = diag_register_command(cli, diag_sys, "sift-lored", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "LoreD enrichment through Sift");
             diag_register_command(cli, diag_sys_sift_lored, "stats", cli_diag_sys_sift_lored_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display LoreD policy and service statistics through Sift");
+    auto diag_admin = diag_register_command(cli, diag, "admin", nullptr,
+                                             PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                             "administrator accounts and active sessions");
+        diag_register_command(cli, diag_admin, "status", cli_diag_admin_status,
+                              PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                              "summarize administrator accounts, sessions and enrollment");
+        diag_register_command(cli, diag_admin, "list", cli_diag_admin_list,
+                              PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                              "list configured managed administrators");
+        auto diag_admin_session = diag_register_command(
+            cli, diag_admin, "session", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC,
+            "active administrator sessions");
+            diag_register_command(cli, diag_admin_session, "list",
+                                  cli_diag_admin_session_list,
+                                  PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                  "list active HTTP, CLI and SSH administrator sessions");
+            diag_register_command(cli, diag_admin_session, "logout",
+                                  cli_diag_admin_session_logout,
+                                  PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                  "logout all sessions for an administrator");
+        auto diag_admin_enrollment = diag_register_command(
+            cli, diag_admin, "enrollment", nullptr, PRIVILEGE_PRIVILEGED,
+            MODE_EXEC, "administrator enrollment capabilities");
+            diag_register_command(cli, diag_admin_enrollment, "list",
+                                  cli_diag_admin_enrollment_list,
+                                  PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                  "list enrollment metadata without token values");
     auto diag_ssl = diag_register_command(cli, diag, "tls", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "ssl related troubleshooting commands");
     auto diag_ssl_cache = diag_register_command(cli, diag_ssl, "cache", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "diagnose ssl certificate cache");
     diag_register_command(cli, diag_ssl_cache, "stats", cli_diag_ssl_cache_stats, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "display ssl cert cache statistics");

@@ -44,6 +44,10 @@ namespace {
 
 struct ActiveAdministratorSession {
     std::string administrator;
+    std::string source;
+    std::string broker;
+    sx::comm::cli::Transport transport;
+    std::chrono::system_clock::time_point connected_at;
     int socket {-1};
 };
 
@@ -52,11 +56,20 @@ std::vector<ActiveAdministratorSession> active_administrator_sessions;
 
 class ActiveAdministratorSessionRegistration {
 public:
-    ActiveAdministratorSessionRegistration(std::string administrator, int socket)
-        : administrator_(std::move(administrator)), socket_(socket) {
+    ActiveAdministratorSessionRegistration(
+        const CliSessionMetadata& metadata,
+        int socket)
+        : administrator_(metadata.authenticated_user), socket_(socket) {
         if(administrator_.empty()) return;
         const auto guard = std::scoped_lock(active_administrator_sessions_lock);
-        active_administrator_sessions.push_back({administrator_, socket_});
+        active_administrator_sessions.push_back({
+            administrator_,
+            metadata.source,
+            metadata.broker,
+            metadata.transport,
+            std::chrono::system_clock::now(),
+            socket_,
+        });
     }
 
     ~ActiveAdministratorSessionRegistration() {
@@ -202,8 +215,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
                                     string_error().c_str());
         return;
     }
-    ActiveAdministratorSessionRegistration active_session(
-        metadata.authenticated_user, client_socket);
+    ActiveAdministratorSessionRegistration active_session(metadata, client_socket);
     std::string admin_group;
     std::string enable_password;
     {
@@ -274,6 +286,22 @@ std::size_t revoke_administrator_cli_sessions(std::string_view administrator) {
         if(::shutdown(session.socket, SHUT_RDWR) == 0) ++revoked;
     }
     return revoked;
+}
+
+std::vector<AdministratorCliSessionSnapshot> administrator_cli_sessions() {
+    const auto guard = std::scoped_lock(active_administrator_sessions_lock);
+    std::vector<AdministratorCliSessionSnapshot> result;
+    result.reserve(active_administrator_sessions.size());
+    for(const auto& session : active_administrator_sessions) {
+        result.push_back({
+            session.administrator,
+            session.source,
+            session.broker,
+            session.transport,
+            session.connected_at,
+        });
+    }
+    return result;
 }
 
 CliSession::CliSession(int fd, CliSessionMetadata metadata)

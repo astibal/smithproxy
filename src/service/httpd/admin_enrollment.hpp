@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sx::webserver {
 
@@ -25,6 +26,14 @@ public:
     struct IssuedToken {
         std::string token;
         std::int64_t expires_at_unix_seconds {0};
+    };
+
+    // Safe diagnostic metadata. Token values and verifiers never leave the
+    // store after issuance.
+    struct Snapshot {
+        std::string administrator;
+        std::int64_t expires_at_unix_seconds {0};
+        bool reserved {false};
     };
 
     // Exclusively reserves one capability while its administrator record is
@@ -184,6 +193,24 @@ public:
         auto guard = std::scoped_lock(lock_);
         prune_locked(now);
         return entries_.size();
+    }
+
+    // Returns only non-secret metadata for administrative diagnostics.
+    std::vector<Snapshot> snapshots(std::int64_t now = unix_seconds()) {
+        auto guard = std::scoped_lock(lock_);
+        prune_locked(now);
+
+        std::vector<Snapshot> result;
+        result.reserve(entries_.size());
+        for(const auto& [verifier, entry] : entries_) {
+            static_cast<void>(verifier);
+            result.push_back({
+                entry.administrator,
+                entry.expires_at_unix_seconds,
+                entry.reservation_id != 0,
+            });
+        }
+        return result;
     }
 
     // Reports whether one unexpired, unreserved capability can enroll name.
