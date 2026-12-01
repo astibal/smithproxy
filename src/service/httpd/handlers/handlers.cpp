@@ -67,6 +67,7 @@ namespace sx::webserver {
         std::string authentication_method {"api_key"};
         bool managed_administrator {false};
         bool expose_auth_token {true};
+        bool gui_service_bound {false};
     };
 
     static void authorize_response(
@@ -98,6 +99,8 @@ namespace sx::webserver {
             TimedOptional(std::string(grant.capabilities.archive ? "1" : "0"), ttl);
         HttpSessions::access_keys[auth_token][HttpSessions::ATT_AUTHENTICATION_METHOD] =
             TimedOptional(std::move(grant.authentication_method), ttl);
+        HttpSessions::access_keys[auth_token][HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional(std::string(grant.gui_service_bound ? "1" : "0"), ttl);
         if(!grant.principal.empty()) {
             HttpSessions::access_keys[auth_token][HttpSessions::ATT_PRINCIPAL] =
                 TimedOptional(grant.principal, ttl);
@@ -113,6 +116,13 @@ namespace sx::webserver {
         Http_JsonResponseParams response;
         response.response = {{"error", "access denied"}};
         response.response_code = MHD_HTTP_UNAUTHORIZED;
+
+        const auto* supplied_api_key = MHD_lookup_connection_value(
+            connection, MHD_HEADER_KIND, "X-API-Key");
+        const auto gui_runtime_key = authorized::gui_runtime_key(connection);
+        const bool invalid_gui_runtime_key = supplied_api_key && *supplied_api_key &&
+            !gui_runtime_key;
+        if(invalid_gui_runtime_key) return response;
 
         const auto login = parse_login_request(request);
         if(!login.request) return response;
@@ -142,11 +152,20 @@ namespace sx::webserver {
             SessionGrant grant;
             grant.capabilities.standard = true;
             grant.capabilities.administrator = true;
+            grant.capabilities.archive = true;
             grant.principal = authentication.identity;
             grant.authentication_method = authentication.authentication_method;
             grant.managed_administrator = authentication.managed_administrator;
-            grant.expose_auth_token = false;
+            grant.gui_service_bound = gui_runtime_key.has_value();
+            grant.expose_auth_token = grant.gui_service_bound;
+            const bool gui_service_login = grant.gui_service_bound;
             authorize_response(response, std::move(grant));
+            if(response.response_code == MHD_HTTP_OK && gui_service_login) {
+                response.response["access_token"] = response.response["auth_token"];
+                response.response.erase("auth_token");
+                response.response.erase("csrf_token");
+                response.headers.clear();
+            }
             return response;
         }
 
@@ -158,6 +177,8 @@ namespace sx::webserver {
 
     static std::string request_auth_token(
         MHD_Connection* connection, const std::string& request) {
+        if(const auto bearer = authorized::bearer_token(connection)) return *bearer;
+
         const auto* cookie = MHD_lookup_connection_value(
             connection, MHD_COOKIE_KIND, HttpSessions::COOKIE_AUTH_TOKEN);
         if(cookie && *cookie) return cookie;
@@ -241,6 +262,28 @@ namespace sx::webserver {
 
     void controller_add_authorization(lmh::WebServer &server) {
         constexpr std::size_t administrator_request_limit = 16U * 1024U;
+
+        auto* gui_health = new Http_Responder(
+            "GET",
+            "/api/gui/health",
+            [](MHD_Connection* connection, const std::string&, const std::string&)
+                -> Http_JsonResponseParams {
+                Http_JsonResponseParams response;
+                response.content_type = "application/json";
+                if(!authorized::gui_runtime_key(connection)) {
+                    response.response_code = MHD_HTTP_UNAUTHORIZED;
+                    response.response = {{"error", "access denied"}};
+                    return response;
+                }
+                response.response_code = MHD_HTTP_OK;
+                response.response = {
+                    {"state", "ready"},
+                    {"gui_authentication", true},
+                };
+                return response;
+            });
+        gui_health->Content_Type = "application/json";
+        server.addController(std::shared_ptr<lmh::Controller>(gui_health));
         auto* authorize_get = new Http_Responder(
                 "GET",
                 "/api/authorize",
@@ -272,7 +315,10 @@ namespace sx::webserver {
                             const auto access_key = document["access_key"].get<std::string>();
                             const auto capabilities =
                                 HttpSessions::key_capabilities(access_key);
-                            const bool recognized_key = capabilities.any();
+                            const bool gui_runtime_key =
+                                HttpSessions::has_admin_key(access_key);
+                            const bool recognized_key = capabilities.any() &&
+                                !gui_runtime_key;
                             if(recognized_key) {
                                 SessionGrant grant;
                                 grant.capabilities = capabilities;
@@ -305,6 +351,14 @@ namespace sx::webserver {
         admin_enrollment->Content_Type = "application/json";
         admin_enrollment->Max_Request_Body_Size = administrator_request_limit;
         server.addController(std::shared_ptr<lmh::Controller>(admin_enrollment));
+
+        auto* admin_enrollment_status = new Http_Responder(
+            "GET",
+            "/api/admin/enrollment/status",
+            administrator_enrollment_status);
+        admin_enrollment_status->Content_Type = "application/json";
+        server.addController(
+            std::shared_ptr<lmh::Controller>(admin_enrollment_status));
 
         for(const auto* method : {"GET", "POST", "DELETE"}) {
             auto* administrators = new Http_Responder(

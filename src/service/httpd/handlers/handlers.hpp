@@ -74,6 +74,29 @@ namespace sx::webserver {
             return {"api-key", "api_key"};
         }
 
+        inline std::optional<std::string> gui_runtime_key(MHD_Connection* connection) {
+            const auto* value = MHD_lookup_connection_value(
+                connection, MHD_HEADER_KIND, "X-API-Key");
+            if(!value || !*value) return std::nullopt;
+            const std::string key(value);
+            return HttpSessions::has_admin_key(key)
+                ? std::optional<std::string>(key)
+                : std::nullopt;
+        }
+
+        inline std::optional<std::string> bearer_token(MHD_Connection* connection) {
+            const auto* value = MHD_lookup_connection_value(
+                connection, MHD_HEADER_KIND, MHD_HTTP_HEADER_AUTHORIZATION);
+            if(!value) return std::nullopt;
+            constexpr std::string_view prefix{"Bearer "};
+            const std::string_view authorization(value);
+            if(authorization.substr(0, prefix.size()) != prefix ||
+               authorization.size() == prefix.size()) {
+                return std::nullopt;
+            }
+            return std::string(authorization.substr(prefix.size()));
+        }
+
         inline const Actor& current_actor() {
             return detail::active_actor();
         }
@@ -125,6 +148,38 @@ namespace sx::webserver::authorized {
         Http_JsonResponseParams ret;
         ret.response = {{"error", "access denied"}};
         ret.response_code = MHD_HTTP_UNAUTHORIZED;
+
+        // GUI runtime credentials identify only the local GUI service. Every
+        // protected operation additionally needs a delegated administrator
+        // bearer issued by Core after user authentication.
+        const auto runtime_key = gui_runtime_key(conn);
+        const auto bearer = bearer_token(conn);
+        if(runtime_key) {
+            HttpSessions::AccessCapabilities required;
+            required.standard = required_access_ == Access::standard ||
+                                required_access_ == Access::administrator;
+            required.administrator = required_access_ == Access::administrator;
+            required.archive = required_access_ == Access::archive;
+            const bool allowed = bearer &&
+                HttpSessions::validate_gui_bearer(*bearer, required);
+            if(!allowed) {
+                Log::get()->events().insert(
+                    ERR,
+                    "GUI service request without a valid administrator bearer from %s",
+                    client_address(conn).c_str());
+                return ret;
+            }
+
+            const ActorScope actor_scope(session_actor(*bearer));
+            if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
+                return Func(conn, meth, req);
+            }
+            else {
+                ret.response = Func(conn, meth, req);
+                ret.response_code = MHD_HTTP_OK;
+                return ret;
+            }
+        }
 
         // Browser sessions require both the requested capability and a valid
         // CSRF pair before the business handler receives control.

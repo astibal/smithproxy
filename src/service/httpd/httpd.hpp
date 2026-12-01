@@ -107,6 +107,14 @@ namespace sx::webserver {
 
 struct HttpSessions {
 
+    struct AdministratorSessionSnapshot {
+        std::string administrator;
+        std::string principal;
+        std::string authentication_method;
+        std::int64_t expires_at_unix_seconds {0};
+        bool managed {false};
+    };
+
     static inline std::mutex lock;
     static inline std::set<std::string> api_keys;
     // Boot-scoped administrator capabilities are never serialized into the
@@ -145,6 +153,7 @@ struct HttpSessions {
     constexpr static const char* ATT_ADMINISTRATOR_ACCESS = "administrator_access";
     constexpr static const char* ATT_ARCHIVE_ACCESS = "archive_access";
     constexpr static const char* ATT_ADMINISTRATOR_NAME = "administrator_name";
+    constexpr static const char* ATT_GUI_SERVICE_BOUND = "gui_service_bound";
 
     struct AccessCapabilities {
         bool standard {false};
@@ -267,12 +276,96 @@ public:
                table_value(auth_token, ATT_STANDARD_ACCESS) == "1";
     }
 
+    // Validates a delegated administrator bearer issued after GUI-mediated
+    // authentication. The caller must independently prove the GUI service
+    // identity with a currently accepted runtime credential.
+    static bool validate_gui_bearer(
+        const std::string& auth_token, const AccessCapabilities required) {
+        if(auth_token.empty()) return false;
+        const bool service_bound =
+            table_value(auth_token, ATT_GUI_SERVICE_BOUND) == "1";
+        if(!service_bound) return false;
+
+        const bool standard_allowed = !required.standard ||
+            table_value(auth_token, ATT_STANDARD_ACCESS) == "1";
+        const bool administrator_allowed = !required.administrator ||
+            table_value(auth_token, ATT_ADMINISTRATOR_ACCESS) == "1";
+        const bool archive_allowed = !required.archive ||
+            table_value(auth_token, ATT_ARCHIVE_ACCESS) == "1";
+        return standard_allowed && administrator_allowed && archive_allowed;
+    }
+
     // Persistent administrator sessions carry their identity so a password
     // change, disable, or removal can revoke exactly that principal. PAM and
     // boot-key sessions intentionally have no managed administrator identity.
     static std::size_t revoke_administrator_sessions(std::string_view administrator) {
         auto guard = std::scoped_lock(lock);
         return revoke_administrator_sessions_locked(administrator);
+    }
+
+    // Copy live managed and PAM administrator session metadata without
+    // exposing session or CSRF tokens.
+    static std::vector<AdministratorSessionSnapshot> administrator_sessions() {
+        auto guard = std::scoped_lock(lock);
+        std::vector<AdministratorSessionSnapshot> result;
+        for(const auto& [auth_token, attributes] : access_keys) {
+            static_cast<void>(auth_token);
+            const auto stored = [&attributes](std::string_view name) {
+                const auto found = attributes.find(std::string(name));
+                return found == attributes.end()
+                    ? std::optional<std::string>{}
+                    : found->second.stored_optional();
+            };
+            const bool administrator_access =
+                stored(ATT_ADMINISTRATOR_ACCESS).value_or("") == "1";
+            if(!administrator_access) continue;
+
+            const auto csrf = attributes.find(ATT_CSRF_TOKEN);
+            const bool session_live = csrf != attributes.end() && !csrf->second.expired();
+            if(!session_live) continue;
+
+            const auto managed_administrator = stored(ATT_ADMINISTRATOR_NAME);
+            const auto principal = stored(ATT_PRINCIPAL).value_or("<service>");
+            const auto administrator = managed_administrator.value_or(principal);
+
+            result.push_back({
+                administrator,
+                principal,
+                stored(ATT_AUTHENTICATION_METHOD).value_or("unknown"),
+                static_cast<std::int64_t>(csrf->second.expired_at()),
+                managed_administrator.has_value(),
+            });
+        }
+        return result;
+    }
+
+    // Revoke every administrator session matching either its managed account
+    // name or authenticated principal. This also covers PAM administrators.
+    static std::size_t revoke_administrator_identity_sessions(
+        std::string_view administrator) {
+        auto guard = std::scoped_lock(lock);
+        std::size_t revoked = 0;
+        for(auto session = access_keys.begin(); session != access_keys.end();) {
+            const auto stored = [&session](std::string_view name) {
+                const auto found = session->second.find(std::string(name));
+                return found == session->second.end()
+                    ? std::optional<std::string>{}
+                    : found->second.stored_optional();
+            };
+            const bool administrator_access =
+                stored(ATT_ADMINISTRATOR_ACCESS).value_or("") == "1";
+            const bool matches_identity =
+                stored(ATT_ADMINISTRATOR_NAME).value_or("") == administrator ||
+                stored(ATT_PRINCIPAL).value_or("") == administrator;
+            if(administrator_access && matches_identity) {
+                session = access_keys.erase(session);
+                ++revoked;
+            }
+            else {
+                ++session;
+            }
+        }
+        return revoked;
     }
 
     static bool revoke_session(std::string_view auth_token) {

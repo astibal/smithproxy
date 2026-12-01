@@ -306,6 +306,13 @@ Http_JsonResponseParams administrator_enrollment(
     // administrator session here would make first-administrator bootstrap
     // impossible. Every other administrator change remains session
     // protected at controller registration.
+    if(!authorized::gui_runtime_key(connection)) {
+        return error_response(
+            "gui_runtime_credential_required",
+            "enrollment requires an accepted GUI runtime credential",
+            MHD_HTTP_UNAUTHORIZED);
+    }
+
     const auto expected = preconditions(connection);
     if(!expected) {
         return error_response(
@@ -353,6 +360,39 @@ Http_JsonResponseParams administrator_enrollment(
     }
     catch(const nlohmann::json::exception&) {
         return invalid_json_request("request body must be valid JSON");
+    }
+}
+
+Http_JsonResponseParams administrator_enrollment_status(
+    MHD_Connection* connection, const std::string&, const std::string&) {
+    if(!authorized::gui_runtime_key(connection)) {
+        return error_response(
+            "gui_runtime_credential_required",
+            "enrollment status requires an accepted GUI runtime credential",
+            MHD_HTTP_UNAUTHORIZED);
+    }
+
+    try {
+        const auto guard = std::scoped_lock(CfgFactory::lock());
+        const auto config = CfgFactory::administrator_config();
+        const auto revision = CfgFactory::board()->revision_state();
+        const auto archive = CfgFactory::get()->archive_info();
+
+        Http_JsonResponseParams response;
+        response.response_code = MHD_HTTP_OK;
+        response.content_type = "application/json";
+        response.response = {
+            {"state", "ready"},
+            {"revision", revision.current_id},
+            {"content_hash", archive.content_hash},
+            {"administrators_configured", !config.administrators().empty()},
+            {"pam_login_available", sx::admin::pam_login_available()},
+        };
+        return response;
+    }
+    catch(const std::exception& error) {
+        return error_response(
+            "administrator_config_unavailable", error.what(), MHD_HTTP_CONFLICT);
     }
 }
 

@@ -106,10 +106,13 @@ void publish_management_api_credentials(
 
 void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
     if(const char* override_path = std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE")) {
-        policy.runtime_credentials.management_api.enabled = true;
-        policy.runtime_credentials.management_api.current_path = override_path;
-        policy.runtime_credentials.management_api.previous_path =
-            std::string(override_path) + ".previous";
+        auto& management_api = policy.runtime_credentials.management_api;
+        // Environment may relocate an enabled credential, but gui.cfg owns
+        // whether the management authentication mechanism exists at all.
+        if(management_api.enabled) {
+            management_api.current_path = override_path;
+            management_api.previous_path = std::string(override_path) + ".previous";
+        }
         ::unsetenv("SMITHPROXY_ADMIN_API_KEY_FILE");
     }
 }

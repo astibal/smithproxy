@@ -92,4 +92,10 @@ Http_JsonResponseParams administrator_enabled(
 Http_JsonResponseParams administrator_enrollment(
     MHD_Connection* connection, const std::string& method, const std::string& request);
 
+// Returns only the optimistic write preconditions and bootstrap state needed
+// before consuming an enrollment capability. The GUI runtime credential may
+// call this endpoint without an administrator bearer.
+Http_JsonResponseParams administrator_enrollment_status(
+    MHD_Connection* connection, const std::string& method, const std::string& request);
+
 }  // namespace sx::webserver
