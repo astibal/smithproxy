@@ -75,10 +75,11 @@ namespace sx::webserver::dispatchers {
 
     void controller_add_status(lmh::WebServer &server) {
 
-        for(auto const& meth: { "GET", "POST" }) {
-            auto* status_ping = new Http_Responder(
-                    meth,
-                    "/api/status/ping",
+        for(const auto id : {
+                ApiEndpointId::status_ping_get,
+                ApiEndpointId::status_ping_post}) {
+            auto* status_ping = make_api_responder(
+                    id,
     #ifndef BUILD_RELEASE
                     authorized::unprotected<json>(
     #else
@@ -99,9 +100,8 @@ namespace sx::webserver::dispatchers {
     }
 
     void controller_add_commons(lmh::WebServer& server) {
-        auto* cacert = new Http_Responder(
-                "GET",
-                "/cacert",
+        auto* cacert = make_api_responder(
+                ApiEndpointId::cacert_get,
                 authorized::unprotected<std::string>(
                         []([[maybe_unused]] MHD_Connection *c, [[maybe_unused]] std::string const &meth,
                            [[maybe_unused]] std::string const &req) -> std::string {
@@ -121,9 +121,11 @@ namespace sx::webserver::dispatchers {
 
     void controller_add_diag(lmh::WebServer &server) {
 
-        for(auto const& method: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                method, "/api/diag/network/interfaces",
+        for(const auto id : {
+                ApiEndpointId::diag_network_interfaces_get,
+                ApiEndpointId::diag_network_interfaces_post}) {
+            auto* handler = make_api_responder(
+                id,
                 authorized::token_protected<json>(
                     []([[maybe_unused]] MHD_Connection* connection,
                        [[maybe_unused]] const std::string& method,
@@ -135,17 +137,20 @@ namespace sx::webserver::dispatchers {
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: { "GET", "POST"}) {
-            auto* handler = new Http_Responder(meth, "/api/diag/ssl/cache/stats",
-                                          authorized::token_protected<json>(json_ssl_cache_stats));
+        for(const auto id : {
+                ApiEndpointId::diag_ssl_cache_stats_get,
+                ApiEndpointId::diag_ssl_cache_stats_post}) {
+            auto* handler = make_api_responder(
+                id, authorized::token_protected<json>(json_ssl_cache_stats));
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/diag/ssl/cache/print",
+        for(const auto id : {
+                ApiEndpointId::diag_ssl_cache_print_get,
+                ApiEndpointId::diag_ssl_cache_print_post}) {
+            auto* handler = make_api_responder(
+                    id,
                     authorized::token_protected<json>(json_ssl_cache_print)
             );
             handler->Content_Type = "application/json";
@@ -153,41 +158,50 @@ namespace sx::webserver::dispatchers {
         }
 
 
-        for (std::string const view : {"client-profile", "rare", "signature-matches"}) {
-            for (auto const& method : {"GET", "POST"}) {
-                auto* handler = new Http_Responder(method,
-                    "/api/diag/proxy/session/fp/" + view,
+        const std::array fingerprint_views {
+            std::pair{ApiEndpointId::diag_proxy_session_fp_client_profile_get, "client-profile"},
+            std::pair{ApiEndpointId::diag_proxy_session_fp_client_profile_post, "client-profile"},
+            std::pair{ApiEndpointId::diag_proxy_session_fp_rare_get, "rare"},
+            std::pair{ApiEndpointId::diag_proxy_session_fp_rare_post, "rare"},
+            std::pair{ApiEndpointId::diag_proxy_session_fp_signature_matches_get, "signature-matches"},
+            std::pair{ApiEndpointId::diag_proxy_session_fp_signature_matches_post, "signature-matches"},
+        };
+        for (const auto& [id, view_name] : fingerprint_views) {
+                const std::string view(view_name);
+                auto* handler = make_api_responder(id,
                     authorized::token_protected<json>(
                         [view](MHD_Connection* connection, std::string const&, std::string const& request) {
                             return json_session_fp_report(connection, request, view);
                         }));
                 handler->Content_Type = "application/json";
                 server.addController(std::shared_ptr<lmh::Controller>(handler));
-            }
         }
 
-        for (auto const& method : {"GET", "POST"}) {
-            auto* handler = new Http_Responder(method,
-                "/api/diag/proxy/session/fp/ja4-clients",
+        for(const auto id : {
+                ApiEndpointId::diag_proxy_session_fp_ja4_clients_get,
+                ApiEndpointId::diag_proxy_session_fp_ja4_clients_post}) {
+            auto* handler = make_api_responder(id,
                 authorized::token_protected<json>(json_proxy_session_ja4_clients));
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/diag/proxy/session/list",
+        for(const auto id : {
+                ApiEndpointId::diag_proxy_session_list_get,
+                ApiEndpointId::diag_proxy_session_list_post}) {
+            auto* handler = make_api_responder(
+                    id,
                     authorized::token_protected<json>(json_proxy_session_list)
             );
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/diag/proxy/listener/stats",
+        for(const auto id : {
+                ApiEndpointId::diag_proxy_listener_stats_get,
+                ApiEndpointId::diag_proxy_listener_stats_post}) {
+            auto* handler = make_api_responder(
+                    id,
                     authorized::token_protected<json>(
                         []([[maybe_unused]] MHD_Connection* connection,
                            [[maybe_unused]] std::string const& method,
@@ -199,20 +213,20 @@ namespace sx::webserver::dispatchers {
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/diag/proxy/neighbor/list",
+        for(const auto id : {
+                ApiEndpointId::diag_proxy_neighbor_list_get,
+                ApiEndpointId::diag_proxy_neighbor_list_post}) {
+            auto* handler = make_api_responder(
+                    id,
                     authorized::token_protected<json>(json_proxy_neighbor_list)
             );
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        for(auto const& meth: {"POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/diag/proxy/neighbor/update",
+        {
+            auto* handler = make_api_responder(
+                    ApiEndpointId::diag_proxy_neighbor_update_post,
                     authorized::token_protected<json>(json_proxy_neighbor_update)
             );
             handler->Content_Type = "application/json";
@@ -220,10 +234,11 @@ namespace sx::webserver::dispatchers {
         }
 
 
-        for(auto const& meth: {"GET", "POST"}) {
-            auto* handler = new Http_Responder(
-                    meth,
-                    "/api/do/ssl/custom/reload",
+        for(const auto id : {
+                ApiEndpointId::do_ssl_custom_reload_get,
+                ApiEndpointId::do_ssl_custom_reload_post}) {
+            auto* handler = make_api_responder(
+                    id,
                     authorized::token_protected<json>(json_do_ssl_custom_reload)
             );
             handler->Content_Type = "application/json";
@@ -234,40 +249,35 @@ namespace sx::webserver::dispatchers {
     }
 
     void controller_add_uni(lmh::WebServer &server) {
-        auto* cfg_state_handler = new Http_Responder(
-            "GET",
-            "/api/config/state",
+        auto* cfg_state_handler = make_api_responder(
+            ApiEndpointId::config_state_get,
             authorized::token_protected<json>(&cfg_state));
         cfg_state_handler->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(cfg_state_handler));
 
-        auto* cfg_archive_download_handler = new Http_Responder(
-            "GET",
-            "/api/config/archive/download",
+        auto* cfg_archive_download_handler = make_api_responder(
+            ApiEndpointId::config_archive_download_get,
             authorized::token_protected<Http_JsonResponseParams>(
                 &cfg_archive_download, authorized::Access::archive));
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_download_handler));
 
-        auto* cfg_archive_previous_download_handler = new Http_Responder(
-            "GET",
-            "/api/config/archive/previous/download",
+        auto* cfg_archive_previous_download_handler = make_api_responder(
+            ApiEndpointId::config_archive_previous_download_get,
             authorized::token_protected<Http_JsonResponseParams>(
                 &cfg_archive_previous_download, authorized::Access::archive));
         server.addController(
             std::shared_ptr<lmh::Controller>(cfg_archive_previous_download_handler));
 
-        auto* cfg_archive_validate_handler = new Http_Responder(
-            "POST",
-            "/api/config/archive/validate",
+        auto* cfg_archive_validate_handler = make_api_responder(
+            ApiEndpointId::config_archive_validate_post,
             authorized::token_protected<Http_JsonResponseParams>(&cfg_archive_validate));
         cfg_archive_validate_handler->Content_Type = "application/json";
         cfg_archive_validate_handler->Max_Request_Body_Size =
             sx::privsep::files::max_config_payload;
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_validate_handler));
 
-        auto* cfg_archive_restore_handler = new Http_Responder(
-            "POST",
-            "/api/config/archive/restore",
+        auto* cfg_archive_restore_handler = make_api_responder(
+            ApiEndpointId::config_archive_restore_post,
             authorized::token_protected<Http_JsonResponseParams>(
                 &cfg_archive_restore, authorized::Access::archive));
         cfg_archive_restore_handler->Content_Type = "application/json";
@@ -275,63 +285,61 @@ namespace sx::webserver::dispatchers {
             sx::privsep::files::max_config_payload;
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_restore_handler));
 
-        auto* cfg_archive_resources_handler = new Http_Responder(
-            "GET", "/api/config/archive/resources",
+        auto* cfg_archive_resources_handler = make_api_responder(
+            ApiEndpointId::config_archive_resources_get,
             authorized::token_protected<Http_JsonResponseParams>(&cfg_archive_resources));
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_resources_handler));
 
-        for(const auto* method : {"GET", "PUT", "DELETE"}) {
-            auto* handler = new Http_Responder(
-                method, "/api/config/archive/resource",
+        for(const auto id : {
+                ApiEndpointId::config_archive_resource_get,
+                ApiEndpointId::config_archive_resource_put,
+                ApiEndpointId::config_archive_resource_delete}) {
+            auto* handler = make_api_responder(
+                id,
                 authorized::token_protected<Http_JsonResponseParams>(
                     &cfg_archive_resource, authorized::Access::archive));
             handler->Max_Request_Body_Size = sx::privsep::files::max_config_payload;
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        auto* cfg_save_handler = new Http_Responder(
-            "POST",
-            "/api/config/save",
+        auto* cfg_save_handler = make_api_responder(
+            ApiEndpointId::config_save_post,
             authorized::token_protected<Http_JsonResponseParams>(&cfg_save));
         cfg_save_handler->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(cfg_save_handler));
 
         const std::array transaction_handlers {
-            std::pair {"/api/config/transaction/begin", &cfg_transaction_begin},
-            std::pair {"/api/config/transaction/prepare", &cfg_transaction_prepare},
-            std::pair {"/api/config/transaction/commit", &cfg_transaction_commit},
-            std::pair {"/api/config/transaction/abort", &cfg_transaction_abort},
+            std::pair {ApiEndpointId::config_transaction_begin_post, &cfg_transaction_begin},
+            std::pair {ApiEndpointId::config_transaction_prepare_post, &cfg_transaction_prepare},
+            std::pair {ApiEndpointId::config_transaction_commit_post, &cfg_transaction_commit},
+            std::pair {ApiEndpointId::config_transaction_abort_post, &cfg_transaction_abort},
         };
-        for(auto const& [path, callback] : transaction_handlers) {
-            auto* handler = new Http_Responder(
-                "POST",
-                path,
+        for(auto const& [id, callback] : transaction_handlers) {
+            auto* handler = make_api_responder(
+                id,
                 authorized::token_protected<Http_JsonResponseParams>(
                     callback, authorized::Access::administrator));
             handler->Content_Type = "application/json";
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 
-        auto* cfg_uni_add = new Http_Responder(
-                "POST",
-                "/api/config/uni/add",
+        auto* cfg_uni_add = make_api_responder(
+                ApiEndpointId::config_uni_add_post,
                 authorized::token_protected<json>(&json_add_section_entry)
         );
         cfg_uni_add->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(cfg_uni_add));
 
-        auto* cfg_uni_set = new Http_Responder(
-                "POST",
-                "/api/config/uni/set",
+        auto* cfg_uni_set = make_api_responder(
+                ApiEndpointId::config_uni_set_post,
                 authorized::token_protected<json>(&json_set_section_entry)
         );
         cfg_uni_set->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(cfg_uni_set));
 
 
-        auto* cfg_uni_get = new Http_Responder(
-                "POST",
-                "/api/config/uni/get",
+        auto* cfg_uni_get = make_api_responder(
+                ApiEndpointId::config_uni_get_post,
                 authorized::token_protected<json>(&json_get_section_entry)
         );
         cfg_uni_get->Content_Type = "application/json";
@@ -339,18 +347,16 @@ namespace sx::webserver::dispatchers {
     }
 
     void controller_add_wh_register(lmh::WebServer& server) {
-        auto* webhook_register = new Http_Responder(
-                    "POST",
-                    "/api/webhook/register",
+        auto* webhook_register = make_api_responder(
+                    ApiEndpointId::webhook_register_post,
                     authorized::token_protected<json>(wh_register)
             );
         webhook_register->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(webhook_register));
     }
     void controller_add_wh_unregister(lmh::WebServer& server) {
-        auto* webhook_unregister = new Http_Responder(
-                "POST",
-                "/api/webhook/unregister",
+        auto* webhook_unregister = make_api_responder(
+                ApiEndpointId::webhook_unregister_post,
                 authorized::token_protected<json>(wh_unregister)
         );
         webhook_unregister->Content_Type = "application/json";
@@ -358,14 +364,14 @@ namespace sx::webserver::dispatchers {
     }
 
     void controller_add_wh_v2(lmh::WebServer& server) {
-        auto* lease = new Http_Responder(
-                "POST", "/api/v2/webhook/lease",
+        auto* lease = make_api_responder(
+                ApiEndpointId::webhook_lease_post,
                 authorized::token_protected<Http_JsonResponseParams>(wh_lease_v2));
         lease->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(lease));
 
-        auto* release = new Http_Responder(
-                "POST", "/api/v2/webhook/lease/release",
+        auto* release = make_api_responder(
+                ApiEndpointId::webhook_lease_release_post,
                 authorized::token_protected<Http_JsonResponseParams>(wh_lease_release_v2));
         release->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(release));

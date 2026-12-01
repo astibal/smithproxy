@@ -15,6 +15,8 @@
 
 namespace sx::webserver {
 
+    constexpr std::size_t administrator_request_limit = 16U * 1024U;
+
     namespace authorized {
 
         std::string client_address(MHD_Connection* mc) {
@@ -152,7 +154,9 @@ namespace sx::webserver {
             SessionGrant grant;
             grant.capabilities.standard = true;
             grant.capabilities.administrator = true;
-            grant.capabilities.archive = true;
+            // Administrator sessions operate on interpreted configuration.
+            // Complete archive operations remain a separate recovery authority.
+            grant.capabilities.archive = false;
             grant.principal = authentication.identity;
             grant.authentication_method = authentication.authentication_method;
             grant.managed_administrator = authentication.managed_administrator;
@@ -256,16 +260,69 @@ namespace sx::webserver {
         return response;
     }
 
+    static Http_JsonResponseParams authorize_method_response(
+        MHD_Connection*, const std::string&, const std::string&) {
+        Http_JsonResponseParams response;
+        response.response = {
+            {"error", "query-string authorization is disabled; use POST"}
+        };
+        response.response_code = MHD_HTTP_METHOD_NOT_ALLOWED;
+        response.headers.emplace_back(MHD_HTTP_HEADER_ALLOW, "POST");
+        return response;
+    }
+
+    static Http_JsonResponseParams service_authorize_response(
+        MHD_Connection* connection, const std::string&, const std::string& request) {
+        Http_JsonResponseParams response;
+        response.response = {{"error", "access denied"}};
+        response.response_code = MHD_HTTP_UNAUTHORIZED;
+        if(request.empty()) return response;
+
+        try {
+            const auto document = json::parse(request);
+            const auto access_key = document["access_key"].get<std::string>();
+            const auto capabilities = HttpSessions::key_capabilities(access_key);
+            const bool gui_runtime_key =
+                HttpSessions::has_gui_runtime_key(access_key);
+            const bool recognized_service_key = capabilities.any() &&
+                !gui_runtime_key;
+            if(recognized_service_key) {
+                SessionGrant grant;
+                grant.capabilities = capabilities;
+                authorize_response(response, std::move(grant));
+            }
+            else {
+                Log::get()->events().insert(
+                    ERR, "unauthorized API access attempt from %s",
+                    authorized::client_address(connection).c_str());
+            }
+        }
+        catch(const nlohmann::json::exception&) {
+            Log::get()->events().insert(
+                ERR, "malformed API request from %s",
+                authorized::client_address(connection).c_str());
+        }
+        return response;
+    }
+
     namespace dispatchers {
 
-    using json = nlohmann::json;
+    void controller_add_service_authorization(lmh::WebServer& server) {
+        auto* authorize_get = make_api_responder(
+            ApiEndpointId::authorize_get, authorize_method_response);
+        authorize_get->Content_Type = "application/json";
+        server.addController(std::shared_ptr<lmh::Controller>(authorize_get));
+
+        auto* authorize = make_api_responder(
+            ApiEndpointId::authorize_post, service_authorize_response);
+        authorize->Content_Type = "application/json";
+        authorize->Max_Request_Body_Size = administrator_request_limit;
+        server.addController(std::shared_ptr<lmh::Controller>(authorize));
+    }
 
     void controller_add_authorization(lmh::WebServer &server) {
-        constexpr std::size_t administrator_request_limit = 16U * 1024U;
-
-        auto* gui_health = new Http_Responder(
-            "GET",
-            "/api/gui/health",
+        auto* gui_health = make_api_responder(
+            ApiEndpointId::gui_health_get,
             [](MHD_Connection* connection, const std::string&, const std::string&)
                 -> Http_JsonResponseParams {
                 Http_JsonResponseParams response;
@@ -284,86 +341,26 @@ namespace sx::webserver {
             });
         gui_health->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(gui_health));
-        auto* authorize_get = new Http_Responder(
-                "GET",
-                "/api/authorize",
-                [](MHD_Connection *, std::string const &, std::string const &) -> Http_JsonResponseParams {
-                    Http_JsonResponseParams ret;
-                    ret.response = {
-                            {"error", "query-string authorization is disabled; use POST"}
-                    };
-                    ret.response_code = MHD_HTTP_METHOD_NOT_ALLOWED;
-                    ret.headers.emplace_back(MHD_HTTP_HEADER_ALLOW, "POST");
-                    return ret;
-                });
-        authorize_get->Content_Type = "application/json";
-        server.addController(std::shared_ptr<lmh::Controller>(authorize_get));
-
-        auto* authorize = new Http_Responder(
-                "POST",
-                "/api/authorize",
-                [](MHD_Connection *conn, std::string const &meth, std::string const &req) -> Http_JsonResponseParams {
-
-                    Http_JsonResponseParams ret;
-                    ret.response = {{"error", "access denied"}};
-                    ret.response_code = MHD_HTTP_UNAUTHORIZED;
-
-                    if (not req.empty()) {
-
-                        try {
-                            const auto document = json::parse(req);
-                            const auto access_key = document["access_key"].get<std::string>();
-                            const auto capabilities =
-                                HttpSessions::key_capabilities(access_key);
-                            const bool gui_runtime_key =
-                                HttpSessions::has_admin_key(access_key);
-                            const bool recognized_key = capabilities.any() &&
-                                !gui_runtime_key;
-                            if(recognized_key) {
-                                SessionGrant grant;
-                                grant.capabilities = capabilities;
-                                authorize_response(ret, std::move(grant));
-                            }
-                            else {
-                                Log::get()->events().insert(
-                                    ERR, "unauthorized API access attempt from %s",
-                                    authorized::client_address(conn).c_str());
-                            }
-                        }
-                        catch(const nlohmann::json::exception&) {
-
-                            Log::get()->events().insert(ERR, "malformed API request from %s",
-                                                        authorized::client_address(conn).c_str());
-                        }
-                    }
-
-                    return ret;
-                }
-        );
-        authorize->Content_Type = "application/json";
-        authorize->Max_Request_Body_Size = administrator_request_limit;
-        server.addController(std::shared_ptr<lmh::Controller>(authorize));
-
-        auto* admin_enrollment = new Http_Responder(
-            "POST",
-            "/api/admin/enrollment/consume",
+        auto* admin_enrollment = make_api_responder(
+            ApiEndpointId::admin_enrollment_consume_post,
             administrator_enrollment);
         admin_enrollment->Content_Type = "application/json";
         admin_enrollment->Max_Request_Body_Size = administrator_request_limit;
         server.addController(std::shared_ptr<lmh::Controller>(admin_enrollment));
 
-        auto* admin_enrollment_status = new Http_Responder(
-            "GET",
-            "/api/admin/enrollment/status",
+        auto* admin_enrollment_status = make_api_responder(
+            ApiEndpointId::admin_enrollment_status_get,
             administrator_enrollment_status);
         admin_enrollment_status->Content_Type = "application/json";
         server.addController(
             std::shared_ptr<lmh::Controller>(admin_enrollment_status));
 
-        for(const auto* method : {"GET", "POST", "DELETE"}) {
-            auto* administrators = new Http_Responder(
-                method,
-                "/api/admin/administrators",
+        for(const auto id : {
+                ApiEndpointId::admin_administrators_get,
+                ApiEndpointId::admin_administrators_post,
+                ApiEndpointId::admin_administrators_delete}) {
+            auto* administrators = make_api_responder(
+                id,
                 authorized::token_protected<Http_JsonResponseParams>(
                     administrator_collection,
                     authorized::Access::administrator));
@@ -372,9 +369,8 @@ namespace sx::webserver {
             server.addController(std::shared_ptr<lmh::Controller>(administrators));
         }
 
-        auto* administrator_password_handler = new Http_Responder(
-            "PUT",
-            "/api/admin/administrators/password",
+        auto* administrator_password_handler = make_api_responder(
+            ApiEndpointId::admin_administrators_password_put,
             authorized::token_protected<Http_JsonResponseParams>(
                 administrator_password,
                 authorized::Access::administrator));
@@ -384,9 +380,8 @@ namespace sx::webserver {
         server.addController(
             std::shared_ptr<lmh::Controller>(administrator_password_handler));
 
-        auto* administrator_enabled_handler = new Http_Responder(
-            "PATCH",
-            "/api/admin/administrators/enabled",
+        auto* administrator_enabled_handler = make_api_responder(
+            ApiEndpointId::admin_administrators_enabled_patch,
             authorized::token_protected<Http_JsonResponseParams>(
                 administrator_enabled,
                 authorized::Access::administrator));
@@ -396,21 +391,21 @@ namespace sx::webserver {
         server.addController(
             std::shared_ptr<lmh::Controller>(administrator_enabled_handler));
 
-        auto* login = new Http_Responder("POST", "/api/login", login_response);
+        auto* login = make_api_responder(ApiEndpointId::login_post, login_response);
         login->Content_Type = "application/json";
         login->Max_Request_Body_Size = administrator_request_limit;
         server.addController(std::shared_ptr<lmh::Controller>(login));
 
-        auto* logout = new Http_Responder(
-            "POST", "/api/logout",
+        auto* logout = make_api_responder(
+            ApiEndpointId::logout_post,
             authorized::token_protected<Http_JsonResponseParams>(
                 logout_response, authorized::Access::authenticated));
         logout->Content_Type = "application/json";
         logout->Max_Request_Body_Size = administrator_request_limit;
         server.addController(std::shared_ptr<lmh::Controller>(logout));
 
-        auto* session = new Http_Responder(
-            "GET", "/api/session",
+        auto* session = make_api_responder(
+            ApiEndpointId::session_get,
             authorized::token_protected<Http_JsonResponseParams>(
                 session_response, authorized::Access::authenticated));
         session->Content_Type = "application/json";

@@ -117,9 +117,10 @@ struct HttpSessions {
 
     static inline std::mutex lock;
     static inline std::set<std::string> api_keys;
-    // Boot-scoped administrator capabilities are never serialized into the
-    // persistent API-key configuration.
-    static inline std::set<std::string> admin_api_keys;
+    // Boot-scoped GUI service identities are never serialized into the
+    // persistent API-key configuration. They identify the local GUI transport,
+    // not an administrator.
+    static inline std::set<std::string> gui_runtime_keys;
     // Archive keys are deliberately separate from ordinary configuration
     // keys: a complete backup contains private keys and startup shell input.
     static inline std::set<std::string> archive_keys;
@@ -383,8 +384,9 @@ public:
         return key_capabilities(key).archive;
     }
 
-    static bool has_admin_key(std::string const& key) {
-        return key_capabilities(key).administrator;
+    static bool has_gui_runtime_key(std::string const& key) {
+        auto guard = std::scoped_lock(lock);
+        return gui_runtime_keys.find(key) != gui_runtime_keys.end();
     }
 
     static bool has_standard_key(std::string const& key) {
@@ -396,10 +398,10 @@ public:
         // ordinary, administrator and archive access remain independently held.
         auto guard = std::scoped_lock(lock);
         const bool ordinary_key = api_keys.find(key) != api_keys.end();
-        const bool administrator_key =
-            admin_api_keys.find(key) != admin_api_keys.end();
+        const bool gui_runtime_key =
+            gui_runtime_keys.find(key) != gui_runtime_keys.end();
         const bool archive_key = archive_keys.find(key) != archive_keys.end();
-        return {ordinary_key || administrator_key, administrator_key, archive_key};
+        return {ordinary_key || gui_runtime_key, gui_runtime_key, archive_key};
     }
 
     static bool has_any_key(std::string const& key) {
@@ -447,17 +449,17 @@ public:
         archive_keys.emplace(std::move(key));
     }
 
-    // Adds one process-lifetime administrator capability without persisting it.
-    static void add_admin_api_key(std::string key) {
+    // Adds one process-lifetime GUI service identity without persisting it.
+    static void add_gui_runtime_key(std::string key) {
         auto lc_ = std::scoped_lock(lock);
-        admin_api_keys.emplace(std::move(key));
+        gui_runtime_keys.emplace(std::move(key));
     }
 
     // Replaces the complete Core-owned GUI credential generation. Existing
     // authenticated sessions remain bounded by their normal session lifetime.
-    static void replace_admin_api_keys(std::set<std::string> keys) {
+    static void replace_gui_runtime_keys(std::set<std::string> keys) {
         auto lc_ = std::scoped_lock(lock);
-        admin_api_keys = std::move(keys);
+        gui_runtime_keys = std::move(keys);
     }
 
     // Load the high-impact backup capability outside the archive it protects.

@@ -101,11 +101,13 @@ void publish_management_api_credentials(
     std::set<std::string> accepted;
     if(snapshot.current) accepted.emplace(*snapshot.current);
     if(snapshot.previous) accepted.emplace(*snapshot.previous);
-    sx::webserver::HttpSessions::replace_admin_api_keys(std::move(accepted));
+    sx::webserver::HttpSessions::replace_gui_runtime_keys(std::move(accepted));
 }
 
 void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
-    if(const char* override_path = std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE")) {
+    const char* override_path = std::getenv("SMITHPROXY_GUI_RUNTIME_KEY_FILE");
+    if(!override_path) override_path = std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE");
+    if(override_path) {
         auto& management_api = policy.runtime_credentials.management_api;
         // Environment may relocate an enabled credential, but gui.cfg owns
         // whether the management authentication mechanism exists at all.
@@ -113,6 +115,7 @@ void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
             management_api.current_path = override_path;
             management_api.previous_path = std::string(override_path) + ".previous";
         }
+        ::unsetenv("SMITHPROXY_GUI_RUNTIME_KEY_FILE");
         ::unsetenv("SMITHPROXY_ADMIN_API_KEY_FILE");
     }
 }

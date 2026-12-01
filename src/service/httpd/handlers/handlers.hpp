@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <service/core/smithproxy.hpp>
+#include <service/httpd/api_endpoints.hpp>
 #include <service/httpd/httpd.hpp>
 
 #include <ext/lmhpp/include/lmhttpd.hpp>
@@ -16,6 +17,15 @@
 namespace sx::webserver {
 
     using json = nlohmann::json;
+
+    template<typename Callable>
+    [[nodiscard]] inline auto* make_api_responder(
+        const ApiEndpointId id, Callable&& callable) {
+        const auto& endpoint = api_endpoint(id);
+        return new Http_Responder(
+            std::string(endpoint.method), std::string(endpoint.path),
+            std::forward<Callable>(callable));
+    }
 
     namespace authorized {
 
@@ -79,7 +89,7 @@ namespace sx::webserver {
                 connection, MHD_HEADER_KIND, "X-API-Key");
             if(!value || !*value) return std::nullopt;
             const std::string key(value);
-            return HttpSessions::has_admin_key(key)
+            return HttpSessions::has_gui_runtime_key(key)
                 ? std::optional<std::string>(key)
                 : std::nullopt;
         }
@@ -136,6 +146,7 @@ namespace sx::webserver {
     }
 
     namespace dispatchers {
+        void controller_add_service_authorization(lmh::WebServer &server);
         void controller_add_authorization(lmh::WebServer &server);
     }
 }
@@ -231,7 +242,7 @@ namespace sx::webserver::authorized {
                     allowed = HttpSessions::has_standard_key(key);
                     break;
                 case Access::administrator:
-                    allowed = HttpSessions::has_admin_key(key);
+                    allowed = HttpSessions::has_gui_runtime_key(key);
                     break;
                 case Access::archive:
                     allowed = HttpSessions::has_archive_key(key);

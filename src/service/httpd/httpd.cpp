@@ -30,7 +30,10 @@ std::thread* create_httpd_thread(
                 SSLFactory::factory().config.def_po_key_str,
                 SSLFactory::factory().config.def_po_cert_str);
 
-        // Direct API-key authentication remains available without the GUI.
+        // Service clients such as Spider exchange their configured API key for
+        // a bounded session independently of the optional GUI surface.
+        dispatchers::controller_add_service_authorization(server);
+
         // Browser sessions, administrator enrollment and administrator CRUD
         // are registered only when the process permits GUI management.
         if(gui_enabled) {
