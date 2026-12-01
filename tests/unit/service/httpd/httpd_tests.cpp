@@ -257,6 +257,63 @@ TEST_F(HttpSessionsTest, AdministratorCapabilityIsIndependentFromOrdinaryAccess)
         "administrator", "administrator-csrf"));
 }
 
+TEST_F(HttpSessionsTest, GuiBearerRequiresServiceBindingAndRequestedCapabilities) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& bound = HttpSessions::access_keys["bound"];
+        bound[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& browser = HttpSessions::access_keys["browser"];
+        browser[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("0", 60);
+        browser[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        browser[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& standard_only = HttpSessions::access_keys["standard-only"];
+        standard_only[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("1", 60);
+        standard_only[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        standard_only[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+        standard_only[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+    }
+
+    HttpSessions::AccessCapabilities authenticated;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", authenticated));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", authenticated));
+
+    HttpSessions::AccessCapabilities standard;
+    standard.standard = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", standard));
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("standard-only", standard));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", standard));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("missing", standard));
+
+    HttpSessions::AccessCapabilities administrator;
+    administrator.standard = true;
+    administrator.administrator = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", administrator));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer(
+        "standard-only", administrator));
+
+    HttpSessions::AccessCapabilities archive;
+    archive.archive = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", archive));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", archive));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("standard-only", archive));
+}
+
 TEST_F(HttpSessionsTest, RevokesOnlySessionsForSelectedManagedAdministrator) {
     {
         auto lock = std::scoped_lock(HttpSessions::lock);
@@ -279,6 +336,64 @@ TEST_F(HttpSessionsTest, RevokesOnlySessionsForSelectedManagedAdministrator) {
               HttpSessions::access_keys.end());
     EXPECT_NE(HttpSessions::access_keys.find("bob"), HttpSessions::access_keys.end());
     EXPECT_NE(HttpSessions::access_keys.find("pam-or-boot"),
+              HttpSessions::access_keys.end());
+}
+
+TEST_F(HttpSessionsTest, DiagnosesAndRevokesManagedAndPamAdministratorSessions) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& managed = HttpSessions::access_keys["managed-secret"];
+        managed[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        managed[HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        managed[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("alice", 60);
+        managed[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("password", 60);
+        managed[HttpSessions::ATT_CSRF_TOKEN] =
+            TimedOptional<std::string>("managed-csrf-secret", 60);
+
+        auto& pam = HttpSessions::access_keys["pam-secret"];
+        pam[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        pam[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("operator", 60);
+        pam[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("pam", 60);
+        pam[HttpSessions::ATT_CSRF_TOKEN] =
+            TimedOptional<std::string>("pam-csrf-secret", 60);
+
+        auto& ordinary = HttpSessions::access_keys["ordinary-secret"];
+        ordinary[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    const auto sessions = HttpSessions::administrator_sessions();
+    ASSERT_EQ(sessions.size(), 2U);
+    const auto pam_session = std::find_if(
+        sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.administrator == "operator";
+        });
+    const auto managed_session = std::find_if(
+        sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.administrator == "alice";
+        });
+    ASSERT_NE(pam_session, sessions.end());
+    ASSERT_NE(managed_session, sessions.end());
+    EXPECT_EQ(pam_session->authentication_method, "pam");
+    EXPECT_FALSE(pam_session->managed);
+    EXPECT_EQ(managed_session->authentication_method, "password");
+    EXPECT_TRUE(managed_session->managed);
+
+    EXPECT_EQ(
+        HttpSessions::revoke_administrator_identity_sessions("operator"), 1U);
+    EXPECT_EQ(
+        HttpSessions::revoke_administrator_identity_sessions("alice"), 1U);
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    EXPECT_EQ(HttpSessions::access_keys.size(), 1U);
+    EXPECT_NE(HttpSessions::access_keys.find("ordinary-secret"),
               HttpSessions::access_keys.end());
 }
 
@@ -490,6 +605,24 @@ TEST_F(AdminEnrollmentStoreTest, ReservationBlocksReuseAndRollsBackWithoutCommit
     ASSERT_TRUE(retry);
     EXPECT_TRUE(retry->commit());
     EXPECT_FALSE(store.reserve(issued->token, 1002));
+}
+
+TEST_F(AdminEnrollmentStoreTest, DiagnosticSnapshotsExposeOnlyMetadata) {
+    auto& store = sx::webserver::AdminEnrollmentStore::instance();
+    const auto issued = store.issue("security-admin", 1000, 60);
+    ASSERT_TRUE(issued);
+
+    auto snapshots = store.snapshots(1001);
+    ASSERT_EQ(snapshots.size(), 1U);
+    EXPECT_EQ(snapshots[0].administrator, "security-admin");
+    EXPECT_EQ(snapshots[0].expires_at_unix_seconds, 1060);
+    EXPECT_FALSE(snapshots[0].reserved);
+
+    auto reservation = store.reserve(issued->token, 1002);
+    ASSERT_TRUE(reservation);
+    snapshots = store.snapshots(1002);
+    ASSERT_EQ(snapshots.size(), 1U);
+    EXPECT_TRUE(snapshots[0].reserved);
 }
 
 TEST_F(AdminEnrollmentStoreTest, AvailabilityTracksNameReservationExpiryAndConsumption) {

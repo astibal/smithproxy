@@ -82,6 +82,150 @@ def api_request(port, method, path, body=None, headers=None):
         connection.close()
 
 
+PUBLIC_ENDPOINTS = (
+    ("GET", "/api/authorize"),
+    ("POST", "/api/authorize"),
+    ("POST", "/api/login"),
+    ("GET", "/api/status/ping"),
+    ("POST", "/api/status/ping"),
+    ("GET", "/cacert"),
+)
+
+RUNTIME_ENDPOINTS = (
+    ("POST", "/api/admin/enrollment/consume"),
+    ("GET", "/api/admin/enrollment/status"),
+    ("GET", "/api/gui/health"),
+)
+
+PROTECTED_ENDPOINTS = (
+    ("GET", "/api/admin/administrators", "administrator"),
+    ("POST", "/api/admin/administrators", "administrator"),
+    ("DELETE", "/api/admin/administrators", "administrator"),
+    ("PATCH", "/api/admin/administrators/enabled", "administrator"),
+    ("PUT", "/api/admin/administrators/password", "administrator"),
+    ("GET", "/api/config/archive/download", "archive"),
+    ("GET", "/api/config/archive/previous/download", "archive"),
+    ("GET", "/api/config/archive/resource", "archive"),
+    ("PUT", "/api/config/archive/resource", "archive"),
+    ("DELETE", "/api/config/archive/resource", "archive"),
+    ("GET", "/api/config/archive/resources", "standard"),
+    ("POST", "/api/config/archive/restore", "archive"),
+    ("POST", "/api/config/archive/validate", "standard"),
+    ("POST", "/api/config/save", "standard"),
+    ("GET", "/api/config/state", "standard"),
+    ("POST", "/api/config/transaction/abort", "administrator"),
+    ("POST", "/api/config/transaction/begin", "administrator"),
+    ("POST", "/api/config/transaction/commit", "administrator"),
+    ("POST", "/api/config/transaction/prepare", "administrator"),
+    ("POST", "/api/config/uni/add", "standard"),
+    ("POST", "/api/config/uni/get", "standard"),
+    ("POST", "/api/config/uni/set", "standard"),
+    ("GET", "/api/diag/network/interfaces", "standard"),
+    ("POST", "/api/diag/network/interfaces", "standard"),
+    ("GET", "/api/diag/proxy/listener/stats", "standard"),
+    ("POST", "/api/diag/proxy/listener/stats", "standard"),
+    ("GET", "/api/diag/proxy/neighbor/list", "standard"),
+    ("POST", "/api/diag/proxy/neighbor/list", "standard"),
+    ("POST", "/api/diag/proxy/neighbor/update", "standard"),
+    ("GET", "/api/diag/proxy/session/fp/client-profile", "standard"),
+    ("POST", "/api/diag/proxy/session/fp/client-profile", "standard"),
+    ("GET", "/api/diag/proxy/session/fp/ja4-clients", "standard"),
+    ("POST", "/api/diag/proxy/session/fp/ja4-clients", "standard"),
+    ("GET", "/api/diag/proxy/session/fp/rare", "standard"),
+    ("POST", "/api/diag/proxy/session/fp/rare", "standard"),
+    ("GET", "/api/diag/proxy/session/fp/signature-matches", "standard"),
+    ("POST", "/api/diag/proxy/session/fp/signature-matches", "standard"),
+    ("GET", "/api/diag/proxy/session/list", "standard"),
+    ("POST", "/api/diag/proxy/session/list", "standard"),
+    ("GET", "/api/diag/ssl/cache/print", "standard"),
+    ("POST", "/api/diag/ssl/cache/print", "standard"),
+    ("GET", "/api/diag/ssl/cache/stats", "standard"),
+    ("POST", "/api/diag/ssl/cache/stats", "standard"),
+    ("GET", "/api/do/ssl/custom/reload", "standard"),
+    ("POST", "/api/do/ssl/custom/reload", "standard"),
+    ("POST", "/api/logout", "authenticated"),
+    ("GET", "/api/session", "authenticated"),
+    ("POST", "/api/v2/webhook/lease", "standard"),
+    ("POST", "/api/v2/webhook/lease/release", "standard"),
+    ("POST", "/api/webhook/register", "standard"),
+    ("POST", "/api/webhook/unregister", "standard"),
+)
+
+
+def assert_endpoint_authorization_contract(port, runtime_key, ordinary_api_key,
+                                           bearer, non_gui_bearer):
+    """Exercise every documented Core route without mutating live state."""
+    all_endpoints = PUBLIC_ENDPOINTS + RUNTIME_ENDPOINTS + tuple(
+        (method, path) for method, path, _ in PROTECTED_ENDPOINTS)
+    documented = {(method, path) for method, path in all_endpoints}
+    paths = {path for _, path in all_endpoints}
+    assert len(paths) == 43, len(paths)
+    assert len(documented) == len(all_endpoints), "duplicate endpoint contract row"
+
+    for method, path in PUBLIC_ENDPOINTS:
+        body = "{}" if method != "GET" else None
+        status, _, _ = api_request(port, method, path, body=body)
+        assert status != 404, (method, path, status)
+
+    runtime_headers = {"X-API-Key": runtime_key}
+    runtime_rejections = (
+        {},
+        {"Authorization": f"Bearer {bearer}"},
+        {"X-API-Key": "wrong-runtime"},
+        {"X-API-Key": ordinary_api_key},
+        {"X-API-Key": "wrong-runtime",
+         "Authorization": f"Bearer {bearer}"},
+    )
+    for method, path in RUNTIME_ENDPOINTS:
+        body = "{}" if method != "GET" else None
+        for headers in runtime_rejections:
+            status, _, _ = api_request(
+                port, method, path, body=body, headers=headers)
+            assert status == 401, (method, path, headers, status)
+        status, _, _ = api_request(
+            port, method, path, body=body, headers=runtime_headers)
+        assert status != 401, (method, path, status)
+
+    protected_rejections = (
+        {},
+        {"X-API-Key": runtime_key},
+        {"Authorization": f"Bearer {bearer}"},
+        {"X-API-Key": "wrong-runtime",
+         "Authorization": f"Bearer {bearer}"},
+        {"X-API-Key": runtime_key,
+         "Authorization": "Bearer wrong-bearer"},
+        {"X-API-Key": runtime_key,
+         "Authorization": f"Bearer {non_gui_bearer}"},
+    )
+    for method, path, capability in PROTECTED_ENDPOINTS:
+        body = "{}" if method != "GET" else None
+        for headers in protected_rejections:
+            status, _, _ = api_request(
+                port, method, path, body=body, headers=headers)
+            assert status == 401, (
+                method, path, capability, headers, status)
+
+    protected_headers = {
+        "X-API-Key": runtime_key,
+        "Authorization": f"Bearer {bearer}",
+    }
+    for method, path in (
+            ("GET", "/api/session"),
+            ("GET", "/api/config/state"),
+            ("GET", "/api/admin/administrators"),
+            ("GET", "/api/config/archive/resources")):
+        status, _, payload = api_request(
+            port, method, path, headers=protected_headers)
+        assert status == 200, (method, path, status, payload)
+
+    for path in paths:
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            if (method, path) in documented:
+                continue
+            status, _, _ = api_request(port, method, path)
+            assert status == 404, ("undocumented method", method, path, status)
+
+
 def wait_for_api(process, port, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -475,12 +619,12 @@ def run(args):
             enrollment_token = enrollment_tokens[0]
 
             status, _, payload = api_request(
-                api_port, "GET", "/api/admin/administrators",
+                api_port, "GET", "/api/admin/enrollment/status",
                 headers={"X-API-Key": administrator_api_key})
             assert status == 200, (status, payload)
             administrator_state = json.loads(payload)
             assert administrator_state["state"] == "ready"
-            assert administrator_state["administrators"] == []
+            assert administrator_state["administrators_configured"] is False
             assert administrator_state["revision"]
             assert administrator_state["content_hash"]
 
@@ -494,6 +638,7 @@ def run(args):
                 body=enrollment_request,
                 headers={
                     "Content-Type": "application/json",
+                    "X-API-Key": administrator_api_key,
                     "X-Smithproxy-Expected-Revision": administrator_state["revision"],
                     "X-Smithproxy-Archive-SHA256": administrator_state["content_hash"],
                 })
@@ -521,6 +666,29 @@ def run(args):
                     value.split(";", 1)[0] for value in administrator_cookies),
                 "csrf_token": login["csrf_token"],
             }
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-admin&password=" +
+                      administrator_password),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "X-API-Key": administrator_api_key,
+                })
+            assert status == 200, (status, payload)
+            delegated_login = json.loads(payload)
+            delegated_bearer = delegated_login["access_token"]
+            assert delegated_bearer
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/authorize",
+                body=json.dumps({"access_key": api_key}),
+                headers={"Content-Type": "application/json"})
+            assert status == 200, (status, payload)
+            non_gui_bearer = json.loads(payload)["auth_token"]
+            assert_endpoint_authorization_contract(
+                api_port, administrator_api_key, api_key,
+                delegated_bearer, non_gui_bearer)
 
             status, _, payload = api_request(
                 api_port, "GET", "/api/admin/administrators",
@@ -696,6 +864,7 @@ def run(args):
                 body=enrollment_request,
                 headers={
                     "Content-Type": "application/json",
+                    "X-API-Key": administrator_api_key,
                     "X-Smithproxy-Expected-Revision": enrollment["revision"],
                     "X-Smithproxy-Archive-SHA256": enrollment["content_hash"],
                 })
@@ -709,7 +878,10 @@ def run(args):
             status, _, payload = api_request(
                 api_port, "POST", "/api/admin/enrollment/consume",
                 body=invalid_enrollment_request,
-                headers={"Content-Type": "application/json"})
+                headers={
+                    "Content-Type": "application/json",
+                    "X-API-Key": administrator_api_key,
+                })
             assert status == 400, (status, payload)
             assert (json.loads(payload)["error"]["code"] ==
                     "missing_administrator_precondition")
@@ -719,6 +891,7 @@ def run(args):
                 body=invalid_enrollment_request,
                 headers={
                     "Content-Type": "application/json",
+                    "X-API-Key": administrator_api_key,
                     "X-Smithproxy-Expected-Revision": "not-a-revision",
                     "X-Smithproxy-Archive-SHA256": "0" * 64,
                 })
