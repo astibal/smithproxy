@@ -29,8 +29,7 @@ constexpr std::string_view default_gui_config = R"(gui = {
 
 } // namespace
 
-ConfigCli2Document make_gui_config_document(
-    const bool authenticated_administrator) {
+ConfigCli2Document make_gui_config_document() {
     return make_config_document(
         "gui",
         "GUI and runtime credential configuration (gui.cfg)",
@@ -40,6 +39,5 @@ ConfigCli2Document make_gui_config_document(
             // Core validates the credential policy it consumes. GUI-specific
             // sections remain syntactically parsed and are preserved intact.
             (void)sx::auth::parse_gui_runtime_credentials(content);
-        },
-        authenticated_administrator);
+        });
 }

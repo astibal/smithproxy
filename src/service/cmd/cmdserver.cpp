@@ -248,7 +248,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
         options.config_documents.push_back(
             make_admin_config_document(authenticated_administrator));
         options.config_documents.push_back(
-            make_gui_config_document(authenticated_administrator));
+            make_gui_config_document());
     }
     options.prompt = prompt;
     options.regular = regular;

@@ -13,5 +13,4 @@ ConfigCli2Document make_config_document(
     std::string description,
     std::string archive_path,
     std::string default_content,
-    std::function<void(std::string_view)> validate,
-    bool authenticated_administrator);
+    std::function<void(std::string_view)> validate);

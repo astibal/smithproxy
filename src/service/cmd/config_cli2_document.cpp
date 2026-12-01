@@ -50,14 +50,12 @@ public:
         std::string description,
         std::string archive_path,
         std::string default_content,
-        std::function<void(std::string_view)> validate,
-        const bool authenticated_administrator)
+        std::function<void(std::string_view)> validate)
         : name_(std::move(name)),
           description_(std::move(description)),
           archive_path_(std::move(archive_path)),
           default_content_(std::move(default_content)),
-          validate_(std::move(validate)),
-          authenticated_administrator_(authenticated_administrator) {
+          validate_(std::move(validate)) {
         refresh();
     }
 
@@ -78,8 +76,7 @@ public:
         };
         access.authorize_mutation = [this](
             std::string_view, std::string_view, ConfigMutation, const int privilege) {
-            return load_error_.empty() &&
-                authenticated_administrator_ && privilege >= 15;
+            return load_error_.empty() && privilege >= 15;
         };
         access.set = [this](
             const std::string_view path, const std::string_view property,
@@ -218,7 +215,6 @@ private:
     std::string archive_path_;
     std::string default_content_;
     std::function<void(std::string_view)> validate_;
-    bool authenticated_administrator_ = false;
     std::recursive_mutex mutex_;
     std::unique_ptr<libconfig::Config> document_;
     std::string load_error_;
@@ -231,12 +227,10 @@ ConfigCli2Document make_config_document(
     std::string description,
     std::string archive_path,
     std::string default_content,
-    std::function<void(std::string_view)> validate,
-    const bool authenticated_administrator) {
+    std::function<void(std::string_view)> validate) {
     auto document = std::make_shared<ConfigDocument>(
         std::move(name), std::move(description), std::move(archive_path),
-        std::move(default_content), std::move(validate),
-        authenticated_administrator);
+        std::move(default_content), std::move(validate));
     auto mount = document->mount();
     const auto root = std::move(mount.access.root);
     mount.access.root = [document, root]() -> libconfig::Setting& { return root(); };
