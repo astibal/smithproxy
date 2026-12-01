@@ -55,6 +55,24 @@ std::string entry_name(const libconfig::Setting& setting) {
     }
 }
 
+std::string document_path(
+    const libconfig::Setting& setting,
+    const ConfigCli2Access& access) {
+    // Mounted adapters may expose a named group instead of the physical
+    // libconfig root. Keep navigation and mutation callbacks mount-local.
+    const auto path = setting.getPath();
+    if(!access.root) return path;
+
+    const auto root_path = access.root().getPath();
+    if(root_path.empty()) return path;
+    if(path == root_path) return {};
+
+    const auto descendant_prefix = root_path + ".";
+    const bool is_descendant =
+        path.compare(0, descendant_prefix.size(), descendant_prefix) == 0;
+    return is_descendant ? path.substr(descendant_prefix.size()) : path;
+}
+
 }  // namespace
 
 ConfigCli2Session::ConfigCli2Session(
@@ -117,7 +135,7 @@ bool ConfigCli2Session::enter_document(const std::string_view name) {
 
 std::string ConfigCli2Session::operation_path() const {
     const auto* setting = current();
-    return setting && !setting->isRoot() ? setting->getPath() : std::string{};
+    return setting ? document_path(*setting, access()) : std::string{};
 }
 
 bool ConfigCli2Session::can_mutate(int session_privilege, ConfigMutation mutation,
@@ -156,7 +174,7 @@ bool ConfigCli2Session::enter_path(const std::vector<std::string>& components) {
                 components.begin() + 1, components.end());
             auto* target = resolve(remainder);
             if(target && navigable(*target)) {
-                locations_.push_back(target->isRoot() ? std::string{} : target->getPath());
+                locations_.push_back(document_path(*target, access()));
                 return true;
             }
             if(access().leave) access().leave();
@@ -169,7 +187,7 @@ bool ConfigCli2Session::enter_path(const std::vector<std::string>& components) {
     if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     auto* target = resolve(components);
     if (!target || !navigable(*target)) return false;
-    locations_.push_back(target->isRoot() ? std::string{} : target->getPath());
+    locations_.push_back(document_path(*target, access()));
     return true;
 }
 
@@ -299,7 +317,8 @@ std::vector<libcli2::CompletionItem> ConfigCli2Session::children(
             }
         }
         if (source.describe_entry) {
-            auto custom_description = source.describe_entry(setting.getPath(), child);
+            auto custom_description = source.describe_entry(
+                document_path(setting, source), child);
             if (!custom_description.empty()) description = std::move(custom_description);
         }
         result.push_back({std::move(selector), std::move(description)});
@@ -318,7 +337,8 @@ bool ConfigCli2Session::navigable(
     if (!setting.isList()) return false;  // Arrays are scalar value collections.
     if (setting.getLength() > 0) return setting[0].isAggregate();
     return source.collection_kind &&
-           source.collection_kind(setting.getPath()) != ConfigCollectionKind::none;
+           source.collection_kind(document_path(setting, source)) !=
+               ConfigCollectionKind::none;
 }
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::properties() const {

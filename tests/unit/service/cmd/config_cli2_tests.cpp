@@ -503,6 +503,41 @@ TEST_F(ConfigCli2Test, MountedDocumentsShareNavigationWithoutLeakingPathPrefixes
     EXPECT_FALSE(state->active());
 }
 
+TEST_F(ConfigCli2Test, MountedDocumentDoesNotRepeatItsNamedRoot) {
+    libconfig::Config gui_config;
+    auto& gui = gui_config.getRoot().add("gui", libconfig::Setting::TypeGroup);
+    auto& smithproxy = gui.add("smithproxy", libconfig::Setting::TypeGroup);
+    smithproxy.add("credential_enabled", libconfig::Setting::TypeBoolean) = true;
+
+    std::string changed_path;
+    ConfigCli2Access gui_access;
+    gui_access.root = [&gui]() -> libconfig::Setting& { return gui; };
+    gui_access.set = [&changed_path](
+        std::string_view path, std::string_view property,
+        const std::vector<std::string>&, std::string&) {
+        changed_path = std::string(path) + ":" + std::string(property);
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"gui", "GUI configuration", std::move(gui_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure terminal", context));
+    const auto nested = mounted_cli.complete("edit gui ", context);
+    ASSERT_EQ(nested.items.size(), 1U);
+    EXPECT_EQ(nested.items.front().value, "smithproxy");
+
+    EXPECT_FALSE(mounted_cli.execute("edit gui gui", context));
+    ASSERT_TRUE(mounted_cli.execute("edit gui smithproxy", context));
+    EXPECT_EQ(state->path(), "gui/smithproxy");
+    ASSERT_TRUE(mounted_cli.execute("set credential_enabled false", context));
+    EXPECT_EQ(changed_path, "smithproxy:credential_enabled");
+}
+
 TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveReader) {
     libconfig::Config admin_config;
     auto& administrators = admin_config.getRoot().add(

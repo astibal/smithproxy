@@ -63,7 +63,7 @@ public:
 
     ConfigCli2Document mount() {
         ConfigCli2Access access;
-        access.root = [this]() -> libconfig::Setting& { return document_->getRoot(); };
+        access.root = [this]() -> libconfig::Setting& { return document_root(); };
         access.mutex = &mutex_;
         access.enter = [this] { refresh(); };
         access.render = [this](std::string_view) {
@@ -90,6 +90,16 @@ public:
     }
 
 private:
+    libconfig::Setting& document_root() const {
+        // A file such as gui.cfg already carries `gui` as its outer group.
+        // Expose that group as the mount root instead of producing gui/gui.
+        auto& root = document_->getRoot();
+        if(!root.exists(name_)) return root;
+
+        auto& named_root = root[name_];
+        return named_root.isGroup() ? named_root : root;
+    }
+
     void refresh() {
         const auto guard = std::scoped_lock(mutex_);
         auto replacement = std::make_unique<libconfig::Config>();
@@ -160,8 +170,8 @@ private:
         const auto guard = std::scoped_lock(mutex_);
         try {
             auto& parent = path.empty()
-                ? document_->getRoot()
-                : document_->lookup(std::string(path));
+                ? document_root()
+                : document_root().lookup(std::string(path));
             if(!parent.exists(std::string(property))) {
                 error = "configuration property does not exist";
                 return false;
