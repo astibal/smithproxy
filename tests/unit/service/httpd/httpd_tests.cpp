@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <service/httpd/httpd.hpp>
+#include <service/httpd/api_endpoints.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 #include <service/httpd/login_throttle.hpp>
@@ -91,7 +92,7 @@ protected:
         auto lock = std::scoped_lock(HttpSessions::lock);
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
-        HttpSessions::admin_api_keys.clear();
+        HttpSessions::gui_runtime_keys.clear();
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = false;
     }
@@ -100,7 +101,7 @@ protected:
         auto lock = std::scoped_lock(HttpSessions::lock);
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
-        HttpSessions::admin_api_keys.clear();
+        HttpSessions::gui_runtime_keys.clear();
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = true;
     }
@@ -172,21 +173,35 @@ TEST(HttpResponderTest, RecognizesEverySupportedBodyBearingMethod) {
     EXPECT_FALSE(request_method_accepts_body("CONNECT"));
 }
 
+TEST(HttpApiEndpointRegistryTest, EveryMethodPathPairIsUniqueAndClassified) {
+    using sx::webserver::api_endpoints;
+    using sx::webserver::ApiEndpointId;
+
+    std::set<std::pair<std::string_view, std::string_view>> routes;
+    for(const auto& endpoint : api_endpoints) {
+        EXPECT_EQ(endpoint.id, static_cast<ApiEndpointId>(routes.size()));
+        EXPECT_TRUE(endpoint.path == "/cacert" || endpoint.path.substr(0, 5) == "/api/");
+        EXPECT_TRUE(routes.emplace(endpoint.method, endpoint.path).second)
+            << endpoint.method << ' ' << endpoint.path;
+    }
+    EXPECT_EQ(routes.size(), static_cast<std::size_t>(ApiEndpointId::count));
+}
+
 TEST_F(HttpSessionsTest, ApiKeyCapabilitiesRemainIndependent) {
     HttpSessions::replace_api_keys({"ordinary"});
-    HttpSessions::replace_admin_api_keys({"management"});
+    HttpSessions::replace_gui_runtime_keys({"management"});
     HttpSessions::replace_archive_keys({"backup"});
 
     EXPECT_TRUE(HttpSessions::has_standard_key("ordinary"));
-    EXPECT_FALSE(HttpSessions::has_admin_key("ordinary"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("ordinary"));
     EXPECT_FALSE(HttpSessions::has_archive_key("ordinary"));
 
     EXPECT_TRUE(HttpSessions::has_standard_key("management"));
-    EXPECT_TRUE(HttpSessions::has_admin_key("management"));
+    EXPECT_TRUE(HttpSessions::has_gui_runtime_key("management"));
     EXPECT_FALSE(HttpSessions::has_archive_key("management"));
 
     EXPECT_FALSE(HttpSessions::has_standard_key("backup"));
-    EXPECT_FALSE(HttpSessions::has_admin_key("backup"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("backup"));
     EXPECT_TRUE(HttpSessions::has_archive_key("backup"));
     EXPECT_TRUE(HttpSessions::has_any_key("backup"));
     EXPECT_EQ(HttpSessions::archive_keys_snapshot(),
@@ -463,7 +478,7 @@ TEST_F(HttpSessionsTest, ArchiveKeyLoadsOnceFromEnvironmentAndIsRemoved) {
     EXPECT_EQ(::getenv("SMITHPROXY_ARCHIVE_API_KEY"), nullptr);
     EXPECT_TRUE(HttpSessions::has_archive_key(secret));
     EXPECT_FALSE(HttpSessions::has_standard_key(secret));
-    EXPECT_FALSE(HttpSessions::has_admin_key(secret));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key(secret));
 }
 
 TEST_F(HttpSessionsTest, ShortArchiveEnvironmentKeyIsRejectedAndRemoved) {

@@ -1213,6 +1213,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
             find_package(Python3 COMPONENTS Interpreter)
             if(Python3_Interpreter_FOUND)
+                add_test(NAME unit.core_api_registry
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/httpapi/core_api_registry_test.py
+                        --source ${PROJECT_SOURCE_DIR})
+                set_tests_properties(unit.core_api_registry PROPERTIES
+                        LABELS "native;unit;api;security")
                 add_test(NAME unit.quic_build_defaults
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/packaging/test_quic_build.py)

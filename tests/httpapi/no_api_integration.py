@@ -52,7 +52,7 @@ def run(args):
             env={
                 **os.environ,
                 "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),
-                "SMITHPROXY_ADMIN_API_KEY_FILE": str(runtime_key),
+                "SMITHPROXY_GUI_RUNTIME_KEY_FILE": str(runtime_key),
             },
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

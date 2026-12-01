@@ -25,6 +25,8 @@ CLI_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "cli"
 sys.path.insert(0, str(CLI_HELPERS))
 from libcli2_process_e2e import Cli, wait_for_port
 
+from core_api_contract import assert_registration_coverage, assert_registry_contract
+
 
 class HoldingTlsOrigin:
     def __init__(self, certificate, key):
@@ -82,90 +84,29 @@ def api_request(port, method, path, body=None, headers=None):
         connection.close()
 
 
-PUBLIC_ENDPOINTS = (
-    ("GET", "/api/authorize"),
-    ("POST", "/api/authorize"),
-    ("POST", "/api/login"),
-    ("GET", "/api/status/ping"),
-    ("POST", "/api/status/ping"),
-    ("GET", "/cacert"),
-)
-
-RUNTIME_ENDPOINTS = (
-    ("POST", "/api/admin/enrollment/consume"),
-    ("GET", "/api/admin/enrollment/status"),
-    ("GET", "/api/gui/health"),
-)
-
-PROTECTED_ENDPOINTS = (
-    ("GET", "/api/admin/administrators", "administrator"),
-    ("POST", "/api/admin/administrators", "administrator"),
-    ("DELETE", "/api/admin/administrators", "administrator"),
-    ("PATCH", "/api/admin/administrators/enabled", "administrator"),
-    ("PUT", "/api/admin/administrators/password", "administrator"),
-    ("GET", "/api/config/archive/download", "archive"),
-    ("GET", "/api/config/archive/previous/download", "archive"),
-    ("GET", "/api/config/archive/resource", "archive"),
-    ("PUT", "/api/config/archive/resource", "archive"),
-    ("DELETE", "/api/config/archive/resource", "archive"),
-    ("GET", "/api/config/archive/resources", "standard"),
-    ("POST", "/api/config/archive/restore", "archive"),
-    ("POST", "/api/config/archive/validate", "standard"),
-    ("POST", "/api/config/save", "standard"),
-    ("GET", "/api/config/state", "standard"),
-    ("POST", "/api/config/transaction/abort", "administrator"),
-    ("POST", "/api/config/transaction/begin", "administrator"),
-    ("POST", "/api/config/transaction/commit", "administrator"),
-    ("POST", "/api/config/transaction/prepare", "administrator"),
-    ("POST", "/api/config/uni/add", "standard"),
-    ("POST", "/api/config/uni/get", "standard"),
-    ("POST", "/api/config/uni/set", "standard"),
-    ("GET", "/api/diag/network/interfaces", "standard"),
-    ("POST", "/api/diag/network/interfaces", "standard"),
-    ("GET", "/api/diag/proxy/listener/stats", "standard"),
-    ("POST", "/api/diag/proxy/listener/stats", "standard"),
-    ("GET", "/api/diag/proxy/neighbor/list", "standard"),
-    ("POST", "/api/diag/proxy/neighbor/list", "standard"),
-    ("POST", "/api/diag/proxy/neighbor/update", "standard"),
-    ("GET", "/api/diag/proxy/session/fp/client-profile", "standard"),
-    ("POST", "/api/diag/proxy/session/fp/client-profile", "standard"),
-    ("GET", "/api/diag/proxy/session/fp/ja4-clients", "standard"),
-    ("POST", "/api/diag/proxy/session/fp/ja4-clients", "standard"),
-    ("GET", "/api/diag/proxy/session/fp/rare", "standard"),
-    ("POST", "/api/diag/proxy/session/fp/rare", "standard"),
-    ("GET", "/api/diag/proxy/session/fp/signature-matches", "standard"),
-    ("POST", "/api/diag/proxy/session/fp/signature-matches", "standard"),
-    ("GET", "/api/diag/proxy/session/list", "standard"),
-    ("POST", "/api/diag/proxy/session/list", "standard"),
-    ("GET", "/api/diag/ssl/cache/print", "standard"),
-    ("POST", "/api/diag/ssl/cache/print", "standard"),
-    ("GET", "/api/diag/ssl/cache/stats", "standard"),
-    ("POST", "/api/diag/ssl/cache/stats", "standard"),
-    ("GET", "/api/do/ssl/custom/reload", "standard"),
-    ("POST", "/api/do/ssl/custom/reload", "standard"),
-    ("POST", "/api/logout", "authenticated"),
-    ("GET", "/api/session", "authenticated"),
-    ("POST", "/api/v2/webhook/lease", "standard"),
-    ("POST", "/api/v2/webhook/lease/release", "standard"),
-    ("POST", "/api/webhook/register", "standard"),
-    ("POST", "/api/webhook/unregister", "standard"),
-)
-
-
 def assert_endpoint_authorization_contract(port, runtime_key, ordinary_api_key,
-                                           bearer, non_gui_bearer):
+                                           bearer, non_gui_bearer, endpoints):
     """Exercise every documented Core route without mutating live state."""
-    all_endpoints = PUBLIC_ENDPOINTS + RUNTIME_ENDPOINTS + tuple(
-        (method, path) for method, path, _ in PROTECTED_ENDPOINTS)
-    documented = {(method, path) for method, path in all_endpoints}
-    paths = {path for _, path in all_endpoints}
-    assert len(paths) == 43, len(paths)
-    assert len(documented) == len(all_endpoints), "duplicate endpoint contract row"
+    documented = {endpoint.route for endpoint in endpoints}
+    paths = {endpoint.path for endpoint in endpoints}
+    public_endpoints = tuple(
+        endpoint for endpoint in endpoints
+        if endpoint.access == "public_pre_auth")
+    runtime_endpoints = tuple(
+        endpoint for endpoint in endpoints
+        if endpoint.access == "runtime_credential")
+    protected_endpoints = tuple(
+        endpoint for endpoint in endpoints
+        if endpoint.access == "runtime_and_session")
+    build_dependent_endpoints = tuple(
+        endpoint for endpoint in endpoints
+        if endpoint.access == "build_dependent")
 
-    for method, path in PUBLIC_ENDPOINTS:
-        body = "{}" if method != "GET" else None
-        status, _, _ = api_request(port, method, path, body=body)
-        assert status != 404, (method, path, status)
+    for endpoint in public_endpoints + build_dependent_endpoints:
+        body = "{}" if endpoint.method != "GET" else None
+        status, _, _ = api_request(
+            port, endpoint.method, endpoint.path, body=body)
+        assert status != 404, (endpoint.route, status)
 
     runtime_headers = {"X-API-Key": runtime_key}
     runtime_rejections = (
@@ -176,15 +117,17 @@ def assert_endpoint_authorization_contract(port, runtime_key, ordinary_api_key,
         {"X-API-Key": "wrong-runtime",
          "Authorization": f"Bearer {bearer}"},
     )
-    for method, path in RUNTIME_ENDPOINTS:
-        body = "{}" if method != "GET" else None
+    for endpoint in runtime_endpoints:
+        body = "{}" if endpoint.method != "GET" else None
         for headers in runtime_rejections:
             status, _, _ = api_request(
-                port, method, path, body=body, headers=headers)
-            assert status == 401, (method, path, headers, status)
+                port, endpoint.method, endpoint.path,
+                body=body, headers=headers)
+            assert status == 401, (endpoint.route, headers, status)
         status, _, _ = api_request(
-            port, method, path, body=body, headers=runtime_headers)
-        assert status != 401, (method, path, status)
+            port, endpoint.method, endpoint.path,
+            body=body, headers=runtime_headers)
+        assert status != 401, (endpoint.route, status)
 
     protected_rejections = (
         {},
@@ -197,13 +140,14 @@ def assert_endpoint_authorization_contract(port, runtime_key, ordinary_api_key,
         {"X-API-Key": runtime_key,
          "Authorization": f"Bearer {non_gui_bearer}"},
     )
-    for method, path, capability in PROTECTED_ENDPOINTS:
-        body = "{}" if method != "GET" else None
+    for endpoint in protected_endpoints:
+        body = "{}" if endpoint.method != "GET" else None
         for headers in protected_rejections:
             status, _, _ = api_request(
-                port, method, path, body=body, headers=headers)
+                port, endpoint.method, endpoint.path,
+                body=body, headers=headers)
             assert status == 401, (
-                method, path, capability, headers, status)
+                endpoint.route, endpoint.capability, headers, status)
 
     protected_headers = {
         "X-API-Key": runtime_key,
@@ -246,6 +190,8 @@ def wait_for_api(process, port, timeout=15):
 def run(args):
     executable = args.smithproxy.resolve()
     source = args.source.resolve()
+    endpoints = assert_registry_contract(source)
+    assert_registration_coverage(source, endpoints)
     with tempfile.TemporaryDirectory(prefix="smithproxy-http-api-") as temp:
         runtime = pathlib.Path(temp)
         config = runtime / "smithproxy.cfg"
@@ -298,7 +244,7 @@ def run(args):
             cwd=source,
             env={**os.environ,
                  "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),
-                 "SMITHPROXY_ADMIN_API_KEY_FILE": str(administrator_key_file),
+                 "SMITHPROXY_GUI_RUNTIME_KEY_FILE": str(administrator_key_file),
                  "SMITHPROXY_ARCHIVE_API_KEY": archive_api_key},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -666,6 +612,18 @@ def run(args):
                     value.split(";", 1)[0] for value in administrator_cookies),
                 "csrf_token": login["csrf_token"],
             }
+            status, _, payload = api_request(
+                api_port, "GET", "/api/session", headers=managed_headers)
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["capabilities"] == {
+                "standard": True,
+                "administrator": True,
+                "archive": False,
+            }
+            status, _, payload = api_request(
+                api_port, "GET", "/api/config/archive/download",
+                headers=managed_headers)
+            assert status == 401, (status, payload)
 
             status, _, payload = api_request(
                 api_port, "POST", "/api/login",
@@ -688,7 +646,7 @@ def run(args):
             non_gui_bearer = json.loads(payload)["auth_token"]
             assert_endpoint_authorization_contract(
                 api_port, administrator_api_key, api_key,
-                delegated_bearer, non_gui_bearer)
+                delegated_bearer, non_gui_bearer, endpoints)
 
             status, _, payload = api_request(
                 api_port, "GET", "/api/admin/administrators",

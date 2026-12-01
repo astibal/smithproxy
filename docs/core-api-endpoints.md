@@ -1,9 +1,16 @@
 # Smithproxy Core HTTP API endpoint contract
 
-This document is the normative access-control contract for every HTTP endpoint
-registered by Smithproxy Core. The table is exhaustive. An implementation that
+The one-line registry in `src/service/httpd/api_endpoints.def` is the normative,
+machine-readable access-control contract for every HTTP endpoint registered by
+Smithproxy Core. This document renders and explains that registry. The table is
+exhaustive. An implementation that
 registers an undocumented endpoint, omits a documented endpoint, or applies a
 different access class or capability is defective.
+
+The exact one-row-per-method inventory is generated in
+[`core-api-endpoints.generated.md`](core-api-endpoints.generated.md). The native
+test gate rejects a stale generated inventory, an unregistered registry row,
+or a controller that bypasses the registry.
 
 Changes to this contract and the corresponding implementation must be made in
 the same reviewed change. A new endpoint must be classified before it is
@@ -120,12 +127,11 @@ credential as a general API key.
 
 ## Enforcement requirement
 
-CI must compare the registered Core HTTP controllers with this contract,
-including method, path, access class, required capability and build variant.
-The comparison must fail for both undocumented implementation routes and stale
-documentation rows. Source-code text matching is not sufficient; the check
-must use endpoint metadata collected from the actual controller registration
-path.
+Every controller obtains its method and path from the compiled registry through
+`make_api_responder`; handlers cannot independently spell a route. CI compares
+the registry with the exhaustive integration matrix, including access class,
+required capability, GUI availability and build variant. It fails for both
+unregistered contract rows and implementation routes absent from the contract.
 
 The standard `integration.core-api` P8/CTest scenario exercises all 43 paths
 and all 60 documented method/path pairs against a real Core process. It also
