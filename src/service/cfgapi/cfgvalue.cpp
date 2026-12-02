@@ -118,8 +118,12 @@ void CfgValueHelp::init() {
 
 
     add("settings.certs_ctlog", "file containing certificate transparency log list")
-            .help_quick("<string>: runtime CT log data (default: /var/smithproxy/data/ct_log_list.cnf)")
-            .value_filter(CfgValue::VALUE_FILE);
+            .help_quick("<string>: local CT log-list file; empty disables CT validation")
+            .may_be_empty(true);
+
+    add("settings.certs_ctlog_url", "optional source for automatic CT log-list updates")
+            .help_quick("<string>: URL downloaded into settings.certs_ctlog; empty uses the local file")
+            .may_be_empty(true);
 
     add("settings.certs_ca_key_password", "TLS-resigning CA private key protection password")
             .help_quick("<string>: enter string value");

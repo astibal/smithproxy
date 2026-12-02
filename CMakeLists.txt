@@ -446,6 +446,8 @@ add_executable(smithproxy
         src/service/dnsupd/smithdnsupd.cpp
         src/service/core/smithproxy.hpp
         src/service/core/smithproxy.cpp
+        src/service/ctlog.cpp
+        src/service/file_download.cpp
         src/service/core/smithproxy_objapi.hpp
         src/service/core/smithproxy_objapi.cpp
         src/service/core/sessionlist.hpp
@@ -648,6 +650,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/netservice.cpp
                 src/service/network_context.cpp
                 src/service/core/authpam.cpp
+                src/service/ctlog.cpp
 
                 tests/unit/utils/str_test.cpp
                 tests/unit/utils/fs_test.cpp
@@ -734,6 +737,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/core/live_listener_lifecycle_tests.cpp
                 src/service/cfgapi/cfgvalue.cpp
                 tests/unit/service/cfgapi/cfgvalue_tests.cpp
+                tests/unit/service/ctlog_tests.cpp
                 tests/unit/service/cfgapi/cfg_serialization_tests.cpp
                 src/service/cfgapi/cfg_lease.cpp
                 tests/unit/service/cfgapi/cfg_lease_tests.cpp
@@ -804,6 +808,18 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 sxcftar::sxcftar gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
                 nlohmann_json::nlohmann_json pthread curl crypto ssl)
         add_test(NAME unit.webhook_lifetime COMMAND sx_gtests_webhook_lifetime)
+
+        add_executable(sx_gtests_file_download
+                tests/unit/service/file_download_tests.cpp
+                src/service/file_download.cpp
+                src/service/http/request.cpp)
+        target_compile_options(sx_gtests_file_download PRIVATE
+                -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
+        target_link_libraries(sx_gtests_file_download PRIVATE
+                gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
+                pthread curl crypto ssl)
+        add_test(NAME unit.file_download COMMAND sx_gtests_file_download)
+        set_tests_properties(unit.file_download PROPERTIES LABELS "native;unit" TIMEOUT 15)
 
         add_executable(sx_gtests_http1
                 tests/unit/proxy/connection_start_test.cpp

@@ -117,7 +117,7 @@ def main():
 
         boot('upgrade')
         upgraded = contents(archive)
-        assert re.search(rb'schema\s*=\s*1054', upgraded['smithproxy.cfg'])
+        assert re.search(rb'schema\s*=\s*1055', upgraded['smithproxy.cfg'])
         options = re.search(rb'captures\s*[:=]\s*\{.*?options\s*[:=]\s*\{([^}]*)',
                             upgraded['smithproxy.cfg'], re.S)
         assert options, 'capture options were not saved'
@@ -202,7 +202,7 @@ def main():
         result = subprocess.run(check, cwd=root, env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode != 0, 'current-schema corruption was silently repaired'
         assert archive.read_bytes() == damaged
-    print(f'PASS: {args.schema} -> 1054 resource upgrade and external custom certificate persistence, read-only check, custom templates, restart, maintenance CLI and strict current schema')
+    print(f'PASS: {args.schema} -> 1055 resource upgrade and external custom certificate persistence, read-only check, custom templates, restart, maintenance CLI and strict current schema')
 
 
 if __name__ == '__main__':

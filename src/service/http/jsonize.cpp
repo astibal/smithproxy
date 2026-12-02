@@ -78,8 +78,9 @@ namespace jsonize {
 
                 if (scts_len > 0 and verbosity >= iDIA) {
                     nlohmann::json sct_entries;
-                    const CTLOG_STORE *log_store = SSL_CTX_get0_ctlog_store(
-                            SSLFactory::factory().default_tls_client_cx());
+                    auto* connection_context = SSL_get_SSL_CTX(ssl);
+                    const CTLOG_STORE *log_store = connection_context
+                        ? SSL_CTX_get0_ctlog_store(connection_context) : nullptr;
 
                     for (int i = 0; i < scts_len; i++) {
                         nlohmann::json sct_detail;

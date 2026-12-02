@@ -118,8 +118,8 @@ int regular(libcli2::Context& context) {
         const auto d = context.decor();
         context.print(d.warning(std::string("Warning: ") +
                       CfgFactory::CT_UNAVAILABLE_WARNING.data()) +
-                      "\n    - download it using " +
-                      d.command("sx_download_ctlog") + " and restart service");
+                      "\n    - verify settings.certs_ctlog and settings.certs_ctlog_url; "
+                      "the maintenance task will retry automatically");
         CliGlobals::ct_warning_next = now + ct_warning_interval;
     } else if(!ct_unavailable) {
         CliGlobals::ct_warning_next = {};

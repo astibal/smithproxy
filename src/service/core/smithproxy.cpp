@@ -54,6 +54,7 @@
 #include <service/cli/cli_broker.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/ctlog.hpp>
 #include <service/network_context.hpp>
 #include <service/quic/worker_dispatcher.hpp>
 #include "service/http/webhooks.hpp"
@@ -749,6 +750,8 @@ void SmithProxy::run() {
     unsigned int wh_nbr_seconds = 0;
     bool wh_hostname_snapshot_sent = false;
     auto next_state_save = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    sx::ctlog::Worker ctlog_worker;
+    ctlog_worker.start();
 
 
 
@@ -845,6 +848,8 @@ void SmithProxy::run() {
         }
 #endif
     }
+
+    ctlog_worker.stop();
 
     auto bail_it = [this]{
         kill_proxies();

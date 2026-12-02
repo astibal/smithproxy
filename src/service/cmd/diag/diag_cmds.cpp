@@ -2298,9 +2298,9 @@ auto get_tls_info(MitmHostCX const* lf, MitmHostCX const* rg, int sl_flags, int 
                     tls_ss << "\n    sct: " << scts_len << " entries";
 
                     if (scts_len > 0 and verbosity > iDIA) {
-                        auto* default_context = SSLFactory::factory().default_tls_client_cx();
-                        const CTLOG_STORE *log_store = default_context
-                                                           ? SSL_CTX_get0_ctlog_store(default_context)
+                        auto* connection_context = SSL_get_SSL_CTX(ssl);
+                        const CTLOG_STORE *log_store = connection_context
+                                                           ? SSL_CTX_get0_ctlog_store(connection_context)
                                                            : nullptr;
 
                         for (int i = 0; i < scts_len; i++) {

@@ -196,7 +196,12 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1054;
+    constexpr static inline const int SCHEMA_VERSION  = 1055;
+
+    static constexpr std::string_view DEFAULT_CTLOG_FILE =
+        "/var/smithproxy/data/ct_log_list.cnf";
+    static constexpr std::string_view DEFAULT_CTLOG_URL =
+        "https://ctlog.smithproxy.org/ct_log_list.cnf";
 
     static inline std::atomic_bool LOAD_ERRORS = false;
     static constexpr std::string_view CT_UNAVAILABLE_WARNING =
@@ -318,6 +323,8 @@ public:
     std::string configured_certs_path;
     std::string configured_ca_bundle_path;
     std::string configured_ca_bundle_file;
+    std::string configured_ctlog_file;
+    std::string configured_ctlog_url;
     std::string dir_msg_templates;
 
     bool config_file_check_only = false;

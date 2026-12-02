@@ -222,7 +222,8 @@ sx::cfg::ResourceWriteResult CfgFactory::write_archive_resource(
 }
 
 bool CfgFactory::ct_requested() const {
-    return std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
+    return !configured_ctlog_file.empty() &&
+        std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
         [](const auto& entry) {
             const auto profile =
                 std::dynamic_pointer_cast<ProfileTls>(entry.second);
@@ -1074,6 +1075,38 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
         log.event(INF, "added independent capture block options (disabled by default)");
         return true;
     }
+    else if(upgrade_to_num == 1055) {
+        auto& root = cfgapi.getRoot();
+        if(!root.exists("settings")) root.add("settings", Setting::TypeGroup);
+        auto& settings = root["settings"];
+
+        constexpr std::string_view original_default = "ct_log_list.cnf";
+        constexpr std::string_view previous_default =
+            "/etc/smithproxy/ct_log_list.cnf";
+        std::string configured_file = std::string(DEFAULT_CTLOG_FILE);
+        const bool has_file = load_if_exists_or_keep(
+            settings, "certs_ctlog", configured_file);
+        const bool uses_historical_default =
+            configured_file == std::string(original_default) ||
+            configured_file == std::string(DEFAULT_CTLOG_FILE) ||
+            configured_file == std::string(previous_default);
+        const bool uses_default = !has_file || uses_historical_default;
+
+        if(!has_file) {
+            settings.add("certs_ctlog", Setting::TypeString) =
+                std::string(DEFAULT_CTLOG_FILE);
+        }
+        else if(uses_default && configured_file != std::string(DEFAULT_CTLOG_FILE)) {
+            settings["certs_ctlog"] = std::string(DEFAULT_CTLOG_FILE);
+        }
+
+        if(!settings.exists("certs_ctlog_url")) {
+            settings.add("certs_ctlog_url", Setting::TypeString) =
+                uses_default ? std::string(DEFAULT_CTLOG_URL) : std::string{};
+        }
+        log.event(INF, "added optional automatic CT log-list source");
+        return true;
+    }
 
 
     return false;
@@ -1452,14 +1485,17 @@ bool CfgFactory::load_settings () {
         "certs_ca_key_password",
         SSLFactory::factory().certs_password());
 
-    const bool ct_log_loaded = load_if_exists_or_keep(
+    configured_ctlog_file = std::string(DEFAULT_CTLOG_FILE);
+    load_if_exists_or_keep(
         cfgapi.getRoot()["settings"],
         "certs_ctlog",
-        SSLFactory::factory().ctlogfile());
-
-    if(!ct_log_loaded) {
-        SSLFactory::factory().ctlogfile() = "/var/smithproxy/data/ct_log_list.cnf";
-    }
+        configured_ctlog_file);
+    configured_ctlog_url.clear();
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "certs_ctlog_url",
+        configured_ctlog_url);
+    SSLFactory::factory().configure_ctlog_file(configured_ctlog_file);
 
 
     load_if_exists_or_keep(
@@ -4829,7 +4865,7 @@ bool CfgFactory::policy_apply_tls (const std::shared_ptr<ProfileTls> &pt, baseCo
         sslcom->opt.ocsp.stapling_mode = pt->ocsp_stapling_mode;
 
         // certificate transparency
-        sslcom->opt.ct_enable = pt->opt_ct_enable;
+        sslcom->opt.ct_enable = pt->opt_ct_enable && !configured_ctlog_file.empty();
 
         // alpn alpn
         sslcom->opt.alpn_block = pt->opt_alpn_block;
@@ -6752,7 +6788,10 @@ int save_settings(Config& ex) {
         SSLFactory::factory().custom_cert_fallback_dir();
 
     objects.add("certs_ca_key_password", Setting::TypeString) = SSLFactory::factory().certs_password();
-    objects.add("certs_ctlog", Setting::TypeString) = SSLFactory::factory().ctlogfile();
+    objects.add("certs_ctlog", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_file;
+    objects.add("certs_ctlog_url", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_url;
     // Preserve external operating-system trust locations. Product-managed
     // trust below /etc/smithproxy is stored in CFtar and has no path setting.
     const auto& ca_path = CfgFactory::get()->configured_ca_bundle_path;
