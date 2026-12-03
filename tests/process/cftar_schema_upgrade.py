@@ -19,6 +19,13 @@ from libcli2_process_e2e import Cli, require, replace_or_add_setting
 PREFIX = 'templates/replacement/en/'
 
 
+def current_schema():
+    header = (SOURCE / 'src/service/cfgapi/cfgapi.hpp').read_text()
+    match = re.search(r'SCHEMA_VERSION\s*=\s*(\d+)', header)
+    assert match, 'cannot determine current configuration schema'
+    return int(match[1])
+
+
 def contents(archive):
     with tarfile.open(archive) as tar:
         return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
@@ -117,7 +124,10 @@ def main():
 
         boot('upgrade')
         upgraded = contents(archive)
-        assert re.search(rb'schema\s*=\s*1055', upgraded['smithproxy.cfg'])
+        expected_schema = str(current_schema()).encode()
+        assert re.search(
+            rb'schema\s*=\s*' + expected_schema + rb'\b',
+            upgraded['smithproxy.cfg'])
         verifier = re.search(
             rb'enable_password\s*=\s*"([^"\\]*(?:\\.[^"\\]*)*)"',
             upgraded['smithproxy.cfg'])

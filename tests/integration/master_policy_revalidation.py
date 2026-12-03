@@ -363,7 +363,9 @@ try:
                 response = cli('configure terminal\nedit settings\nset policy_fail_open false\nend')
                 (root / 'settings-apply.txt').write_text(response)
             elif label in ('role-reload-drop', 'policy-reload-drop', 'tls-policy-reload-drop'):
-                changed = text.replace('}; role = "Outside";', '}; role = "Blocked";') if label.startswith('role') else text.replace('action = "accept";', 'action = "deny";')
+                changed = (text.replace('role = "Outside";', 'role = "Blocked";', 1)
+                           if label.startswith('role') else
+                           text.replace('action = "accept";', 'action = "deny";', 1))
                 assert changed != text
                 cfg.write_text(changed)
                 from cftar_fixture import publish_config

@@ -280,7 +280,7 @@ namespace sx::webserver {
 
         try {
             const auto document = json::parse(request);
-            const auto access_key = document["access_key"].get<std::string>();
+            const auto access_key = document.at("access_key").get<std::string>();
             const auto capabilities = HttpSessions::key_capabilities(access_key);
             const bool gui_runtime_key =
                 HttpSessions::has_gui_runtime_key(access_key);
