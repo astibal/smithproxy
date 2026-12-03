@@ -687,6 +687,21 @@ def run(args):
             assert peer_state["state"] == "created"
             assert peer_state["changed"] is True
 
+            status, peer_login_headers, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-peer&password=" + peer_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 200, (status, payload)
+            peer_login = json.loads(payload)
+            peer_session_before_disable = {
+                "Content-Type": "application/json",
+                "Cookie": "; ".join(
+                    value.split(";", 1)[0]
+                    for name, value in peer_login_headers
+                    if name.lower() == "set-cookie"),
+                "csrf_token": peer_login["csrf_token"],
+            }
+
             self_lockout_headers = {
                 **managed_headers,
                 "X-Smithproxy-Expected-Revision": peer_state["revision"],
@@ -721,6 +736,11 @@ def run(args):
             assert peer_state["changed"] is True
 
             status, _, payload = api_request(
+                api_port, "GET", "/api/session",
+                headers=peer_session_before_disable)
+            assert status == 401, (status, payload)
+
+            status, _, payload = api_request(
                 api_port, "POST", "/api/login",
                 body=("username=integration-peer&password=" + peer_password),
                 headers={"Content-Type": "application/x-www-form-urlencoded"})
@@ -739,6 +759,21 @@ def run(args):
             peer_state = json.loads(payload)
             assert peer_state["changed"] is True
 
+            status, peer_login_headers, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=("username=integration-peer&password=" + peer_password),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 200, (status, payload)
+            peer_login = json.loads(payload)
+            peer_session_before_password_change = {
+                "Content-Type": "application/json",
+                "Cookie": "; ".join(
+                    value.split(";", 1)[0]
+                    for name, value in peer_login_headers
+                    if name.lower() == "set-cookie"),
+                "csrf_token": peer_login["csrf_token"],
+            }
+
             peer_password = "integration-peer-replacement-password"
             password_headers = {
                 **managed_headers,
@@ -753,6 +788,11 @@ def run(args):
             peer_state = json.loads(payload)
             assert peer_state["state"] == "password_changed"
             assert peer_state["changed"] is True
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/session",
+                headers=peer_session_before_password_change)
+            assert status == 401, (status, payload)
 
             status, peer_login_headers, payload = api_request(
                 api_port, "POST", "/api/login",
@@ -810,6 +850,10 @@ def run(args):
             removed = json.loads(payload)
             assert removed["state"] == "removed"
             assert removed["changed"] is True
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/session", headers=peer_headers)
+            assert status == 401, (status, payload)
 
             status, _, payload = api_request(
                 api_port, "POST", "/api/login",

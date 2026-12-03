@@ -1,5 +1,6 @@
 #include "config_cli2_admin.hpp"
 
+#include <service/admin/access_revocation.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/cfgapi/cfg_serialization.hpp>
 #include <utils/crypto.hpp>
@@ -186,8 +187,11 @@ private:
         const auto name = administrator_name(path, error);
         const auto generation = current_generation(error);
         if(!name || !generation) return false;
-        return finish(CfgFactory::set_administrator_enabled(
-            generation->revision, generation->archive_hash, *name, enabled), error);
+        const auto result = CfgFactory::set_administrator_enabled(
+            generation->revision, generation->archive_hash, *name, enabled);
+        const bool disabled = result.ok() && result.changed && !enabled;
+        if(disabled) sx::admin::revoke_administrator_access(*name);
+        return finish(result, error);
     }
 
     static bool read_new_password(
@@ -226,8 +230,11 @@ private:
         if(!name || !read_new_password(read_secret, password, error)) return false;
         const auto generation = current_generation(error);
         if(!generation) return false;
-        return finish(CfgFactory::change_administrator_password(
-            generation->revision, generation->archive_hash, *name, password), error);
+        const auto result = CfgFactory::change_administrator_password(
+            generation->revision, generation->archive_hash, *name, password);
+        const bool password_changed = result.ok() && result.changed;
+        if(password_changed) sx::admin::revoke_administrator_access(*name);
+        return finish(result, error);
     }
 
     bool add(
@@ -265,8 +272,11 @@ private:
         }
         const auto generation = current_generation(error);
         if(!generation) return false;
-        return finish(CfgFactory::remove_administrator(
-            generation->revision, generation->archive_hash, name), error);
+        const auto result = CfgFactory::remove_administrator(
+            generation->revision, generation->archive_hash, name);
+        const bool removed = result.ok() && result.changed;
+        if(removed) sx::admin::revoke_administrator_access(name);
+        return finish(result, error);
     }
 
     bool authenticated_administrator_ = false;

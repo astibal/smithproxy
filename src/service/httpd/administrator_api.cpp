@@ -1,9 +1,9 @@
 #include "administrator_api.hpp"
 
+#include <service/admin/access_revocation.hpp>
 #include <service/admin/administrator_authenticator.hpp>
 #include <service/admin/cli_tickets.hpp>
 #include <service/cfgapi/cfgapi.hpp>
-#include <service/cmd/cmdserver.hpp>
 #include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 
@@ -64,22 +64,6 @@ bool is_active_managed_administrator(std::string_view administrator) {
     const bool password_session = actor.authentication_method == "password";
     const bool same_administrator = actor.principal == administrator;
     return password_session && same_administrator;
-}
-
-void revoke_administrator_access(std::string_view administrator) {
-    const auto http_sessions =
-        HttpSessions::revoke_administrator_sessions(administrator);
-    const auto cli_sessions =
-        revoke_administrator_cli_sessions(administrator);
-    const auto cli_tickets =
-        sx::admin::CliTickets::instance().revoke(administrator);
-
-    Log::get()->events().insert(
-        NOT,
-        "administrator %.*s access revoked: HTTP sessions=%zu CLI sessions=%zu "
-        "CLI tickets=%zu",
-        static_cast<int>(administrator.size()), administrator.data(),
-        http_sessions, cli_sessions, cli_tickets);
 }
 
 Http_JsonResponseParams change_response(
@@ -224,7 +208,7 @@ Http_JsonResponseParams administrator_collection(
                     expected.revision, expected.archive_hash, decoded.name);
             },
             [](const AdministratorRemoveRequest& decoded) {
-                revoke_administrator_access(decoded.name);
+                sx::admin::revoke_administrator_access(decoded.name);
             },
             "removed",
             [](const AdministratorRemoveRequest& decoded)
@@ -274,7 +258,11 @@ Http_JsonResponseParams administrator_password(
             return CfgFactory::change_administrator_password(
                 expected.revision, expected.archive_hash, decoded.name, decoded.password);
         },
-        [](const AdministratorPasswordRequest&) {},
+        // A successful password replacement invalidates every session and
+        // pending CLI handoff established with the previous credential.
+        [](const AdministratorPasswordRequest& decoded) {
+            sx::admin::revoke_administrator_access(decoded.name);
+        },
         "password_changed");
 }
 
@@ -287,7 +275,8 @@ Http_JsonResponseParams administrator_enabled(
                 expected.revision, expected.archive_hash, decoded.name, decoded.enabled);
         },
         [](const AdministratorEnabledRequest& decoded) {
-            if(!decoded.enabled) revoke_administrator_access(decoded.name);
+            if(!decoded.enabled)
+                sx::admin::revoke_administrator_access(decoded.name);
         },
         "enabled_changed",
         [](const AdministratorEnabledRequest& decoded)
