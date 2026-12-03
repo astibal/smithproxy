@@ -809,6 +809,13 @@ script_profiles = {
                 "", upgraded_text, count=1)
             if removed_options != 1:
                 raise AssertionError("cannot prepare pre-capture-options migration fixture")
+            # An implicit resolver fallback must never become explicit trust
+            # when migration serializes the running settings.
+            upgraded_text, replacements = re.subn(
+                r"nameservers\s*=\s*(?:\[[^]]*\]|\([^)]*\))\s*;?",
+                "nameservers = [ ];", upgraded_text, count=1)
+            if replacements != 1:
+                raise AssertionError("cannot prepare empty resolver migration fixture")
             config.write_text(upgraded_text)
             # Re-enter through the legacy migration boundary deliberately: the
             # downgrade fixture validates schema upgrades, while ordinary save
@@ -833,6 +840,10 @@ script_profiles = {
                 r"(?m)^\s*schema\s*=\s*(\d+)\s*;?\s*$", saved_config)
             if schema is None or int(schema.group(1)) <= 1000:
                 raise AssertionError("schema migration did not persist its result")
+            migrated_resolvers = re.search(
+                r"nameservers\s*=\s*\[([^]]*)\]", saved_config)
+            if migrated_resolvers is None or migrated_resolvers.group(1).strip():
+                raise AssertionError("migration promoted implicit DNS fallback to configured trust")
             migrated_options = re.search(
                 r"options\s*=\s*\{(?P<body>[^}]*\bprotocol_events[^}]*)\}", saved_config)
             if migrated_options is None:

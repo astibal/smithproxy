@@ -956,7 +956,7 @@ int cli_diag_dns_cache_list(DiagCli *cli, const char *command, char *argv[], int
         auto lc_ = std::scoped_lock(DNS::get_dns_lock());
 
 
-        out << "\nDNS cache populated from traffic: \n";
+        out << "\nDNS cache for reporting (not routing): \n";
 
         for (auto const& [ key, resp ]: DNS::get_dns_cache().cache()) {
 
@@ -980,18 +980,21 @@ int cli_diag_dns_cache_stats(DiagCli *cli, const char *command, char *argv[], in
 
     std::stringstream out;
     std::size_t cache_size = 0;
+    std::size_t routing_size = 0;
     int max_size = 0;
 
     {
-        auto lc_ = std::scoped_lock(DNS::get_dns_lock());
+        auto lc_ = std::scoped_lock(DNS::get_dns_lock(), DNS::get_routing_cache().getlock());
 
         out << "\nDNS cache statistics: \n";
         cache_size = DNS::get_dns_cache().cache().size();
+        routing_size = DNS::get_routing_cache().cache().size();
         max_size = DNS::get_dns_cache().max_size();
     }
 
     out << string_format("  Current size: %5d\n", cache_size);
     out << string_format("  Maximum size: %5d\n", max_size);
+    out << string_format("  Routing size: %5d (maximum %d)\n", routing_size, max_size);
 
     cli_print(cli, "%s", out.str().c_str());
     return CLI_OK;
@@ -1004,6 +1007,7 @@ int cli_diag_dns_cache_clear(DiagCli *cli, const char *command, char *argv[], in
     {
         auto lc_ = std::scoped_lock(DNS::get_dns_lock());
         DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
     }
 
     cli_print(cli,"\nDNS cache cleared.");

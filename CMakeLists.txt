@@ -1087,7 +1087,17 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
         if(BUILD_TESTING)
             add_test(NAME unit.core COMMAND sx_gtests
-                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*)
+                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*:ResolverSetTest.*:DnsCacheTrust.*)
+            # Separate processes give Full P8 independent scheduling slots;
+            # these loopback-only cases bind ephemeral ports and share no fixtures.
+            add_test(NAME unit.dns_resolvers COMMAND sx_gtests
+                    --gtest_filter=ResolverSetTest.*)
+            add_test(NAME integration.dns_cache COMMAND sx_gtests
+                    --gtest_filter=DnsCacheTrust.*)
+            set_tests_properties(unit.dns_resolvers PROPERTIES
+                    LABELS "native;unit;dns;security" TIMEOUT 30)
+            set_tests_properties(integration.dns_cache PROPERTIES
+                    LABELS "native;integration;dns;security" TIMEOUT 60)
             add_test(NAME unit.listener_lifecycle COMMAND sx_gtests
                     --gtest_filter=Libcli2.*Confirmation*:ConfigCli2Test.*Confirmation*:CfgValue.CopyAssignment*:CfgValue.LiveListenerMetadata*:CfgValue.LiveWorkerMetadata*:LiveListenerLifecycle.*:ThreadedWorkerLifecycle.*:QuicListenerService.*Drain*)
             # Mandatory regression for CLI log-target churn. Keep this named

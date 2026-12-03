@@ -8,6 +8,8 @@
 #include <openssl/rand.h>
 
 #include <inspect/engine.hpp>
+#include <inspect/dns.hpp>
+#include <inspect/dnsinspector.hpp>
 #include <inspect/engine/http.hpp>
 #include <inspect/fp/ja4.hpp>
 #include <ext/hpack/hpack.hpp>
@@ -4286,6 +4288,15 @@ TEST(HTTP2, ReassemblesDohResponseAcrossDataFrames) {
         0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
         192, 0, 2, 1
     };
+    DNS::get_dns_cache().clear();
+    DNS::get_domain_cache().clear();
+    unsigned observations = 0;
+    DNS_Inspector::set_hostname_observer(
+        [&observations](auto const&, auto const& addresses, auto const& hostname) {
+            EXPECT_EQ(hostname, "x.test");
+            EXPECT_EQ(addresses, std::vector<std::string>{"192.0.2.1"});
+            ++observations;
+        });
     sx::engine::EngineCtx ctx;
     ctx.state_data = std::make_any<v2::Http2Connection>();
     auto app = std::make_shared<app_HttpRequest>();
@@ -4310,6 +4321,11 @@ TEST(HTTP2, ReassemblesDohResponseAcrossDataFrames) {
     EXPECT_EQ(app->http_data.sub_proto, "dns");
     EXPECT_FALSE(stream.response_invalid_);
     EXPECT_TRUE(stream.doh_response_finished_);
+    DNS_Inspector::set_hostname_observer({});
+    EXPECT_EQ(observations, 1U);
+    EXPECT_NE(DNS::get_dns_cache().get("A:x.test"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:x.test"), nullptr);
+    EXPECT_EQ(DNS::get_domain_cache().get("x.test"), nullptr);
 }
 
 TEST(HTTP2, DohRequiresExactlyOneDnsResponseMessage) {

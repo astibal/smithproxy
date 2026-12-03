@@ -1672,7 +1672,7 @@ namespace sx::engine::http {
                 return false;
             }
 
-            if (!ctx.protocol_only) DNS_Inspector::store(response);
+            if (!ctx.protocol_only) DNS_Inspector::observe(response);
             if(auto http = std::dynamic_pointer_cast<app_HttpRequest>(
                    ctx.application_data)) {
                 http->http_data.sub_proto = "dns";

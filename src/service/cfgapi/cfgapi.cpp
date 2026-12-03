@@ -1398,15 +1398,11 @@ bool CfgFactory::load_settings () {
     sx::tp::ThreadPool::collect_tasks_info = collect_val;
 
 
+    // Keep only explicit configuration here. choose_dns_server() provides a
+    // connection-local fallback, which must not become trusted after a save.
+    db_nameservers.clear();
+    ReceiverRedirectMap::instance().map_clear();
     if(cfgapi.getRoot()["settings"].exists("nameservers")) {
-
-        if(!db_nameservers.empty()) {
-            _deb("load_settings: clearing existing entries in: nameservers");
-            db_nameservers.clear();
-        }
-
-        // receiver proxy will use nameservers for redirected ports
-        ReceiverRedirectMap::instance().map_clear();
 
         const int num = cfgapi.getRoot()["settings"]["nameservers"].getLength();
         for(int i = 0; i < num; i++) {
@@ -1451,18 +1447,13 @@ bool CfgFactory::load_settings () {
                     ReceiverRedirectMap::redir_target_t(ns, 53));
             }
         }
-        if(db_nameservers.empty()) {
-            _cri("NO NAMESERVERS set - using defaults (Cloudflare)");
-            AddressInfo ai;
-            ai.family = AF_INET;
-            ai.str_host = "1.1.1.1";
-            ai.port = 53;
-            if(ai.pack()) {
-                db_nameservers.push_back(ai);
-            }
-            Log::get()->events().insert(NOT, "CONFIG: settings.nameservers: empty, using 1.1.1.1");
-        }
     }
+
+    std::set<std::string> resolver_endpoints;
+    for(auto const& nameserver : db_nameservers) {
+        resolver_endpoints.insert(SockOps::ss_str(nameserver.as_ss()));
+    }
+    DNS::get().set_resolvers(std::move(resolver_endpoints));
 
     // Start every load from the historical standalone defaults. A legacy
     // configuration may legitimately omit these optional settings, and a

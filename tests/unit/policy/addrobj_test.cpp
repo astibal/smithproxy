@@ -52,7 +52,7 @@ TEST(CidrAddressTest, MatchesOnlyAddressesInsideNetwork) {
 }
 
 TEST(FqdnAddressTest, MissingOrInvalidLookupFailsClosed) {
-    DNS::get_dns_cache().clear();
+    DNS::get_routing_cache().clear();
     FqdnAddress address("x.test");
     CidrAddress::unique_cidr ip4(cidr_from_str("192.0.2.1"));
 
@@ -76,7 +76,7 @@ TEST(FqdnAddressTest, MatchesCachedAddressAnswers) {
                   sizeof(response_bytes), false);
     auto response = std::make_shared<DNS_Response>();
     ASSERT_TRUE(response->load(&packet).has_value());
-    DNS::get_dns_cache().set("A:x.test", response);
+    DNS::get_routing_cache().set("A:x.test", response);
 
     FqdnAddress address("x.test");
     CidrAddress::unique_cidr matching(cidr_from_str("192.0.2.1"));
@@ -95,5 +95,5 @@ TEST(FqdnAddressTest, MatchesCachedAddressAnswers) {
     EXPECT_FALSE(address.match(matching.get()));
     EXPECT_TRUE(response->get_a_anwsers().empty());
 
-    DNS::get_dns_cache().clear();
+    DNS::get_routing_cache().clear();
 }

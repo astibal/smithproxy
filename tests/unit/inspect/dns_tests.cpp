@@ -198,6 +198,55 @@ const unsigned char qname_parse_fail_end1[] = {
 
 };
 
+// Exercise the real connected-UDP request/receive boundary, without external DNS.
+std::shared_ptr<DNS_Response> configured_dns_response(bool trusted = true,
+                                                     bool correlated = true,
+                                                     int family = AF_INET) {
+    auto server = raw::unique<int>(::socket(family, SOCK_DGRAM, 0), raw::deleter::close);
+    if(server.value < 0) return nullptr;
+
+    AddressInfo endpoint(family, family == AF_INET ? "127.0.0.1" : "::1", 0);
+    if(!endpoint.pack()) return nullptr;
+    if(::bind(server.value, reinterpret_cast<sockaddr*>(endpoint.as_ss()),
+              sizeof(sockaddr_storage)) != 0) return nullptr;
+
+    sockaddr_storage bound{};
+    socklen_t size = sizeof(bound);
+    if(::getsockname(server.value, reinterpret_cast<sockaddr*>(&bound), &size) != 0)
+        return nullptr;
+
+    std::string address;
+    unsigned short port = 0;
+    SockOps::ss_address_unpack(&bound, &address, &port);
+    AddressInfo resolver(family, address, port);
+    resolver.pack();
+    DNS::get().set_resolvers(trusted
+        ? std::set<std::string>{SockOps::ss_str(&bound)} : std::set<std::string>{});
+
+    uint16_t id = 0;
+    auto client = raw::unique<int>(DNSFactory::get().send_dns_request(
+        "pcdn.brave.com", A, resolver, &id), raw::deleter::close);
+    if(client.value < 0) return nullptr;
+
+    unsigned char request[512];
+    sockaddr_storage sender{};
+    size = sizeof(sender);
+    if(::recvfrom(server.value, request, sizeof(request), 0,
+                  reinterpret_cast<sockaddr*>(&sender), &size) <= 0) return nullptr;
+
+    buffer reply;
+    reply.append(dns_response1, sizeof(dns_response1));
+    reply.set_at<uint16_t>(0, htons(id));
+    if(::sendto(server.value, reply.data(), reply.size(), 0,
+                reinterpret_cast<sockaddr*>(&sender), size) !=
+       static_cast<ssize_t>(reply.size())) return nullptr;
+
+    auto received = DNSFactory::get().recv_dns_response(client.value, 1,
+        correlated ? std::optional<uint16_t>(id) : std::nullopt,
+        "pcdn.brave.com", A);
+    return std::shared_ptr<DNS_Response>(received.first);
+}
+
 TEST(DNS_Packet, repeated_load_replaces_prior_packet_state) {
     buffer first;
     buffer second;
@@ -324,21 +373,19 @@ TEST(DNS_Packet, rejects_malformed_compression_in_resource_record_names) {
 TEST(DNS_Inspector, CacheIdentityCanonicalizesDnsCaseAndRootDot) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
-    buffer packet(const_cast<unsigned char*>(dns_response1), sizeof(dns_response1),
-                  sizeof(dns_response1), false);
-    auto response = std::make_shared<DNS_Response>();
-    ASSERT_TRUE(response->load(&packet).has_value());
+    auto response = configured_dns_response();
+    ASSERT_NE(response, nullptr);
     ASSERT_EQ(response->questions().size(), 1U);
     response->questions().front().rec_str = "PCDN.BrAvE.CoM.";
 
     EXPECT_EQ(response->question_str_0(), "A:PCDN.BrAvE.CoM.");
     EXPECT_EQ(response->cache_key_0(), "A:pcdn.brave.com");
     ASSERT_TRUE(DNS_Inspector::store(response));
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), response);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), response);
 
     FqdnAddress configured("PcDn.Brave.Com.");
     auto address = cidr::cidr_from_str("172.65.10.226");
@@ -347,7 +394,7 @@ TEST(DNS_Inspector, CacheIdentityCanonicalizesDnsCaseAndRootDot) {
     cidr::cidr_free(address);
 
     auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-    DNS::get_dns_cache().clear();
+    DNS::get_routing_cache().clear();
     DNS::get_domain_cache().clear();
 }
 
@@ -362,11 +409,11 @@ TEST(DNS_Inspector, TruncatedResponseCannotPopulateAddressCache) {
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
     EXPECT_FALSE(DNS_Inspector::store(response));
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
 
     // A nonzero RCODE likewise makes any attached address data unusable even
     // when the rest of the packet is structurally parseable.
@@ -377,22 +424,18 @@ TEST(DNS_Inspector, TruncatedResponseCannotPopulateAddressCache) {
     ASSERT_TRUE(failed->load(&failed_packet).has_value());
     ASSERT_FALSE(failed->get_a_anwsers().empty());
     EXPECT_FALSE(DNS_Inspector::store(failed));
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
 }
 
 TEST(DNS_Inspector, cached_tcp_reply_queues_a_short_write_suffix) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
-    buffer cached_wire(const_cast<unsigned char*>(dns_response1),
-                       sizeof(dns_response1), sizeof(dns_response1), false);
-    auto cached = std::make_shared<DNS_Response>();
-    ASSERT_TRUE(cached->load(&cached_wire).has_value());
-    cached->cached_packet = std::make_unique<buffer>();
-    cached->cached_packet->append(cached_wire);
+    auto cached = configured_dns_response();
+    ASSERT_NE(cached, nullptr);
     ASSERT_TRUE(DNS_Inspector::store(cached));
 
     auto* com = new DNSInspectorTestCom();
@@ -419,7 +462,7 @@ TEST(DNS_Inspector, cached_tcp_reply_queues_a_short_write_suffix) {
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 }
@@ -442,7 +485,7 @@ TEST(DNS_Inspector, DropsUnmatchedUdpResponseWithoutKillingFlow) {
 TEST(DNS_Inspector, RejectsTrailingBytesInUdpDatagram) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
     auto* com = new DNSInspectorTestCom();
@@ -468,7 +511,7 @@ TEST(DNS_Inspector, RejectsTrailingBytesInUdpDatagram) {
     // The malformed datagram must not consume the transaction or become
     // policy/cache authority merely because its first message was valid.
     EXPECT_NE(inspector.find_request(0xf31a), nullptr);
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
     EXPECT_NE(inspector.to_string(iINF).find("valid responses: 0"),
               std::string::npos);
 }
@@ -695,7 +738,7 @@ TEST(DNS_Inspector, ParsesTcpBurstsBeyondLegacyTenMessageLimit) {
 TEST(DNS_Inspector, does_not_alias_multi_question_transactions_in_cache) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
@@ -713,7 +756,8 @@ TEST(DNS_Inspector, does_not_alias_multi_question_transactions_in_cache) {
     inspector.update(&host);
     host.flow().append('w', dns_response1, sizeof(dns_response1));
     inspector.update(&host);
-    ASSERT_NE(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(configured_dns_response()));
 
     buffer multiple;
     DNSFactory::get().generate_dns_request(
@@ -731,25 +775,23 @@ TEST(DNS_Inspector, does_not_alias_multi_question_transactions_in_cache) {
     EXPECT_EQ(inspector.verdict(), Inspector::OK);
     EXPECT_EQ(inspector.verdict_response(), nullptr);
 
-    buffer response_packet(const_cast<unsigned char*>(dns_response1),
-                           sizeof(dns_response1), sizeof(dns_response1), false);
-    auto response = std::make_shared<DNS_Response>();
-    ASSERT_TRUE(response->load(&response_packet).has_value());
+    auto response = configured_dns_response();
+    ASSERT_NE(response, nullptr);
     response->questions().push_back(
         DNS_Question{"other.example", A, 1});
-    DNS::get_dns_cache().clear();
+    DNS::get_routing_cache().clear();
     EXPECT_FALSE(DNS_Inspector::store(response));
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
 
     response->questions().resize(1);
     response->questions().front().rec_class = 3;
     EXPECT_TRUE(response->get_a_anwsers().empty());
     EXPECT_FALSE(DNS_Inspector::store(response));
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 }
@@ -944,14 +986,12 @@ TEST(DNS_Packet, loads_an_uncompressed_answer_name) {
 TEST(DNS_Inspector, stores_address_responses_and_domain_hierarchy) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
-    buffer packet(const_cast<unsigned char*>(dns_response1), sizeof(dns_response1),
-                  sizeof(dns_response1), false);
-    auto response = std::make_shared<DNS_Response>();
-    ASSERT_TRUE(response->load(&packet).has_value());
+    auto response = configured_dns_response();
+    ASSERT_NE(response, nullptr);
 
     std::vector<std::tuple<std::string, std::vector<std::string>, std::string>> hostnames;
     DNS_Inspector::set_hostname_observer(
@@ -965,7 +1005,7 @@ TEST(DNS_Inspector, stores_address_responses_and_domain_hierarchy) {
     EXPECT_EQ(std::get<0>(hostnames.front()), "dns");
     EXPECT_EQ(std::get<1>(hostnames.front()), std::vector<std::string>({"172.65.10.226"}));
     EXPECT_EQ(std::get<2>(hostnames.front()), "pcdn.brave.com");
-    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), response);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), response);
 
     auto domain = DNS::get_domain_cache().get("brave.com");
     ASSERT_NE(domain, nullptr);
@@ -976,12 +1016,14 @@ TEST(DNS_Inspector, stores_address_responses_and_domain_hierarchy) {
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 }
 
 TEST(DNS_Inspector, PublishesClientScopedDnsObservationAfterValidatedResponse) {
+    DNS::get_routing_cache().clear();
+    DNS::get_domain_cache().clear();
     auto* com = new DNSInspectorTestCom();
     com->l4_proto(SOCK_DGRAM);
     com->nonlocal_dst_port() = 53;
@@ -1004,7 +1046,8 @@ TEST(DNS_Inspector, PublishesClientScopedDnsObservationAfterValidatedResponse) {
     inspector.update(&host);
     DNS_Inspector::set_dns_observer({});
 
-    ASSERT_NE(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_domain_cache().get("brave.com"), nullptr);
     ASSERT_TRUE(observed.has_value());
     EXPECT_EQ(observed->client_address, "10.0.0.42");
     EXPECT_EQ(observed->hostname, "pcdn.brave.com");
@@ -1026,14 +1069,14 @@ TEST(DNS_Inspector, rejects_non_address_response_and_unknown_transaction) {
     DNS_Inspector inspector;
     EXPECT_EQ(inspector.find_request(response->id()), nullptr);
     EXPECT_FALSE(inspector.validate_response(response));
-    EXPECT_NE(inspector.to_string(iINF).find("requests: 0 valid responses: 0 stored: 0"),
+    EXPECT_NE(inspector.to_string(iINF).find("requests: 0 valid responses: 0"),
               std::string::npos);
 }
 
 TEST(DNS_Inspector, tracks_request_response_and_serves_cached_udp_reply) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
@@ -1054,8 +1097,11 @@ TEST(DNS_Inspector, tracks_request_response_and_serves_cached_udp_reply) {
 
     host.flow().append('w', dns_response1, sizeof(dns_response1));
     inspector.update(&host);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(configured_dns_response()));
+
     EXPECT_FALSE(host.error());
-    EXPECT_NE(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_NE(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
 
     buffer cached_request;
     DNSFactory::get().generate_dns_request(0x1234, cached_request, "pcdn.brave.com", A);
@@ -1070,7 +1116,7 @@ TEST(DNS_Inspector, tracks_request_response_and_serves_cached_udp_reply) {
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 }
@@ -1212,7 +1258,7 @@ TEST(DNS_Inspector, waits_for_complete_tcp_frames_and_parses_each_length_prefix)
 TEST(DNS_Inspector, serves_cached_response_with_tcp_length_prefix) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
@@ -1232,6 +1278,9 @@ TEST(DNS_Inspector, serves_cached_response_with_tcp_length_prefix) {
                     sizeof(dns_response1), false);
     host.flow().append('w', dns_tcp_frame(response));
     inspector.update(&host);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(configured_dns_response()));
+
     ASSERT_FALSE(host.error());
 
     buffer cached_request;
@@ -1250,7 +1299,7 @@ TEST(DNS_Inspector, serves_cached_response_with_tcp_length_prefix) {
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 }
@@ -1258,7 +1307,7 @@ TEST(DNS_Inspector, serves_cached_response_with_tcp_length_prefix) {
 TEST(DNS_Inspector, does_not_reuse_cached_verdict_after_expiry_miss_or_other_type) {
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
 
@@ -1279,12 +1328,15 @@ TEST(DNS_Inspector, does_not_reuse_cached_verdict_after_expiry_miss_or_other_typ
     send_request(0xf31a, A);
     host.flow().append('w', dns_response1, sizeof(dns_response1));
     inspector.update(&host);
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(configured_dns_response()));
+
 
     send_request(0x1001, A);
     ASSERT_EQ(inspector.verdict(), Inspector::CACHED);
     ASSERT_NE(inspector.verdict_response(), nullptr);
 
-    auto cached = DNS::get_dns_cache().get("A:pcdn.brave.com");
+    auto cached = DNS::get_routing_cache().get("A:pcdn.brave.com");
     ASSERT_NE(cached, nullptr);
     cached->loaded_at = time(nullptr) - 301;
     send_request(0x1002, A);
@@ -1296,12 +1348,12 @@ TEST(DNS_Inspector, does_not_reuse_cached_verdict_after_expiry_miss_or_other_typ
     ASSERT_EQ(inspector.verdict(), Inspector::CACHED);
     ASSERT_NE(inspector.verdict_response(), nullptr);
 
-    DNS::get_dns_cache().clear();
+    DNS::get_routing_cache().clear();
     send_request(0x1004, A);
     EXPECT_EQ(inspector.verdict(), Inspector::OK);
     EXPECT_EQ(inspector.verdict_response(), nullptr);
 
-    DNS::get_dns_cache().set("A:pcdn.brave.com", cached);
+    DNS::get_routing_cache().set("A:pcdn.brave.com", cached);
     send_request(0x1005, A);
     ASSERT_EQ(inspector.verdict(), Inspector::CACHED);
     send_request(0x1006, NS);
@@ -1310,7 +1362,204 @@ TEST(DNS_Inspector, does_not_reuse_cached_verdict_after_expiry_miss_or_other_typ
 
     {
         auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
-        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
         DNS::get_domain_cache().clear();
     }
+}
+
+// Every cache-isolation case also runs alone in the Full P8 integration slice.
+class DnsCacheTrust : public ::testing::Test {
+protected:
+    void SetUp() override { reset_dns(); }
+    void TearDown() override { reset_dns(); }
+
+    static void reset_dns() {
+
+        DNS_Inspector::set_hostname_observer({});
+        DNS::get().set_resolvers({});
+        auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
+        DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
+        DNS::get_domain_cache().clear();
+    }
+};
+
+TEST_F(DnsCacheTrust, ObservedAnswersCannotPoisonRoutingOrWildcardCaches) {
+    auto trusted = configured_dns_response();
+    ASSERT_NE(trusted, nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(trusted));
+    auto observed = std::make_shared<DNS_Response>();
+    buffer packet;
+    packet.append(dns_response1, sizeof(dns_response1));
+    ASSERT_TRUE(observed->load(&packet));
+    observed->answers().back().data_.set_at<uint32_t>(0, htonl(0xc0000263));
+    EXPECT_TRUE(DNS_Inspector::observe(observed));
+    EXPECT_FALSE(DNS_Inspector::store(observed));
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), trusted);
+    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), observed);
+    EXPECT_EQ(observed->provenance(), DNS_Response::Provenance::observed);
+
+    FqdnAddress policy_address("pcdn.brave.com");
+    auto attacker = cidr::cidr_from_str("192.0.2.99");
+    ASSERT_NE(attacker, nullptr);
+    EXPECT_FALSE(policy_address.match(attacker));
+    cidr::cidr_free(attacker);
+    DNS::get().set_resolvers({});
+    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), observed);
+    EXPECT_EQ(policy_address.find_dns_response(CIDR_IPV4), nullptr);
+}
+
+TEST_F(DnsCacheTrust, EmptyAllowlistAndUncorrelatedRepliesNeverPublish) {
+    auto fallback = configured_dns_response(false);
+    ASSERT_NE(fallback, nullptr);
+    EXPECT_FALSE(DNS_Inspector::store(fallback));
+    EXPECT_EQ(fallback->provenance(), DNS_Response::Provenance::observed);
+    auto uncorrelated = configured_dns_response(true, false);
+    ASSERT_NE(uncorrelated, nullptr);
+    EXPECT_FALSE(DNS_Inspector::store(uncorrelated));
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_domain_cache().get("brave.com"), nullptr);
+    DNS::get().set_resolvers({});
+}
+
+TEST_F(DnsCacheTrust, RevocationClearsBothCachesAndRejectsRetainedResponse) {
+    auto response = configured_dns_response();
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->provenance(), DNS_Response::Provenance::configured);
+    ASSERT_TRUE(DNS_Inspector::store(response));
+    DNS::get().set_resolvers({response->resolver_endpoint()});
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), response);
+    DNS::get().set_resolvers({});
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_domain_cache().get("brave.com"), nullptr);
+    EXPECT_FALSE(DNS_Inspector::store(response));
+    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), response);
+}
+
+TEST_F(DnsCacheTrust, ConfiguredIpv6ResolverCanPublish) {
+    auto response = configured_dns_response(true, true, AF_INET6);
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(DNS_Inspector::store(response));
+    EXPECT_EQ(DNS::get_routing_cache().get("A:pcdn.brave.com"), response);
+    DNS::get().set_resolvers({});
+}
+
+TEST(ResolverSetTest, ReplacesWholeSetAndCachesItsSize) {
+    ResolverSet resolvers;
+    EXPECT_EQ(resolvers.count(), 0U);
+    EXPECT_FALSE(resolvers.contains("ip4/192.0.2.1:53"));
+    EXPECT_TRUE(resolvers.set({"ip4/192.0.2.1:53", "ip6/2001:db8::1:53"}));
+    EXPECT_EQ(resolvers.count(), 2U);
+    EXPECT_TRUE(resolvers.contains("ip4/192.0.2.1:53"));
+    EXPECT_FALSE(resolvers.contains("ip4/192.0.2.1:5353"));
+    EXPECT_FALSE(resolvers.set({"ip6/2001:db8::1:53", "ip4/192.0.2.1:53"}));
+    EXPECT_EQ(resolvers.count(), 2U);
+    EXPECT_TRUE(resolvers.set({"ip4/192.0.2.2:53"}));
+    EXPECT_EQ(resolvers.count(), 1U);
+    EXPECT_FALSE(resolvers.contains("ip4/192.0.2.1:53"));
+    EXPECT_TRUE(resolvers.set({}));
+    EXPECT_EQ(resolvers.count(), 0U);
+    EXPECT_FALSE(resolvers.contains("ip4/192.0.2.2:53"));
+}
+
+// Exercise the actual updater cleanup over both independently bounded caches.
+
+TEST_F(DnsCacheTrust, CleanupExpiresReportingAndRoutingIndependently) {
+    auto fresh = configured_dns_response();
+    ASSERT_NE(fresh, nullptr);
+    auto expired = std::make_shared<DNS_Response>();
+    buffer packet;
+    packet.append(dns_response1, sizeof(dns_response1));
+    ASSERT_TRUE(expired->load(&packet));
+    expired->loaded_at = time(nullptr) - 86400;
+    fresh->answers().front().ttl_ = 120;
+    fresh->loaded_at = time(nullptr);
+
+    auto lock = std::scoped_lock(DNS::get_dns_lock());
+    for(auto* cache : {&DNS::get_dns_cache(), &DNS::get_routing_cache()}) {
+        cache->clear();
+        cache->set("A:live.test", fresh);
+        cache->set("A:expired.test", expired);
+    }
+    const auto next_cleanup = DNS::get().cleanup();
+    EXPECT_LE(next_cleanup, 130U);
+    EXPECT_GE(next_cleanup, 125U);
+    for(auto* cache : {&DNS::get_dns_cache(), &DNS::get_routing_cache()}) {
+        EXPECT_EQ(cache->get("A:live.test"), fresh);
+        EXPECT_EQ(cache->get("A:expired.test"), nullptr);
+        cache->clear();
+    }
+    DNS::get().set_resolvers({});
+}
+
+TEST_F(DnsCacheTrust, ObservedOnlyCannotSupplyPolicyOrDnsReplay) {
+
+    auto active = configured_dns_response();
+    ASSERT_NE(active, nullptr);
+    // Even with the resolver configured, parsing its traffic is only observation.
+    auto observed = std::make_shared<DNS_Response>();
+    buffer packet;
+    packet.append(dns_response1, sizeof(dns_response1));
+    ASSERT_TRUE(observed->load(&packet));
+    ASSERT_TRUE(DNS_Inspector::observe(observed));
+    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), observed);
+
+    FqdnAddress policy_address("pcdn.brave.com");
+    EXPECT_EQ(policy_address.find_dns_response(CIDR_IPV4), nullptr);
+    EXPECT_EQ(DNS::get_domain_cache().get("brave.com"), nullptr);
+
+    auto* com = new DNSInspectorTestCom();
+    com->l4_proto(SOCK_DGRAM);
+    com->nonlocal_dst_port() = 53;
+    DNSInspectorTestHost host(com);
+    DNS_Inspector inspector;
+    inspector.opt_cached_responses = true;
+    auto request = [&](uint16_t id) {
+        buffer wire;
+        DNSFactory::get().generate_dns_request(id, wire, "pcdn.brave.com", A);
+        host.flow().append('r', wire);
+        inspector.update(&host);
+    };
+
+    request(0x7201);
+    EXPECT_EQ(inspector.verdict(), Inspector::OK);
+    EXPECT_EQ(inspector.verdict_response(), nullptr);
+
+    // Only publishing the correlated active answer enables both consumers.
+    ASSERT_TRUE(DNS_Inspector::store(active));
+    EXPECT_EQ(policy_address.find_dns_response(CIDR_IPV4), active);
+    request(0x7202);
+    EXPECT_EQ(inspector.verdict(), Inspector::CACHED);
+    ASSERT_NE(inspector.verdict_response(), nullptr);
+}
+
+TEST_F(DnsCacheTrust, ReportingChurnCannotEvictRoutingAnswer) {
+
+    auto active = configured_dns_response();
+    ASSERT_NE(active, nullptr);
+    ASSERT_TRUE(DNS_Inspector::store(active));
+
+    // Full valid responses go through observe(), not direct cache seeding.
+    const unsigned char answer[] = {
+        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+        0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 192, 0, 2, 99
+    };
+    for(unsigned int i = 0; i <= 2 * DNS::cache_size; ++i) {
+        const auto hostname = "observed-" + std::to_string(i) + ".test";
+        buffer wire;
+        DNSFactory::get().generate_dns_request(0x7300, wire, hostname, A);
+        wire.set_at<uint16_t>(2, htons(0x8180));
+        wire.set_at<uint16_t>(6, htons(1));
+        wire.append(answer, sizeof(answer));
+        auto observed = std::make_shared<DNS_Response>();
+        ASSERT_TRUE(observed->load(&wire)) << hostname;
+        ASSERT_TRUE(DNS_Inspector::observe(observed)) << hostname;
+    }
+
+    EXPECT_LE(DNS::get_dns_cache().size(), DNS::cache_size);
+    EXPECT_EQ(DNS::get_dns_cache().get("A:pcdn.brave.com"), nullptr);
+    EXPECT_EQ(DNS::get_routing_cache().size(), 1U);
+    FqdnAddress policy_address("pcdn.brave.com");
+    EXPECT_EQ(policy_address.find_dns_response(CIDR_IPV4), active);
+    EXPECT_NE(DNS::get_domain_cache().get("brave.com"), nullptr);
 }
