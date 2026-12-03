@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
     }
 
     options.plain.preamble = sx::comm::cli::handshake();
-    const auto *ssh = options.ssh_requested ? &options.ssh : nullptr;
+    auto *ssh = options.ssh_requested ? &options.ssh : nullptr;
     const int result = sx::comm::cli::run_brokers(std::move(options.plain), ssh);
     if(result != 0) {
         std::cerr << "CLI broker failed (code=" << result << "): " << std::strerror(errno) << '\n';

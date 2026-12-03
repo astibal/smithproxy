@@ -3,11 +3,13 @@
 #include <array>
 #include <cstdint>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <openssl/rand.h>
 #include <sys/types.h>
 
@@ -15,33 +17,41 @@
 
 namespace sx::admin {
 
-// Bind a new CLI connection to an administrator authenticated on a separate socket.
-// After a successful purpose="cli" login, Core's AuthSocket issues an opaque ticket
-// to the SSH frontend. The frontend sends it before terminal data to the public
-// Unix CLI listener; BrokerServer forwards it to Core with the frontend's kernel-
-// supplied peer UID. Core consumes the ticket, copies Identity into
-// CliSessionMetadata and acknowledges the handoff.
+// Bind a new CLI connection to an administrator authenticated through SSH or
+// GUI. SSH obtains its ticket from AuthSocket; GUI obtains one from the
+// administrator-only HTTP endpoint. The frontend sends it before terminal data
+// to the public Unix listener, which forwards it to Core with component metadata.
+// Core consumes the ticket, copies Identity into CliSessionMetadata and
+// acknowledges the handoff.
 // The identity survives for the session lifetime; the ticket is single-use.
 //
-// Unix peer UID checks already restrict access to trusted local processes. Tickets
-// additionally identify the authenticated administrator behind each connection,
-// without forwarding passwords through the CLI stream or trusting a claimed name.
-// This Core-only store binds tickets to the requesting UID, expires them after
-// 30 seconds and holds at most 256 outstanding entries. The wire token contains
-// only random bytes encoded as hex; administrator metadata stays in this store.
+// Unix peer checks already restrict access to trusted local processes. Tickets
+// additionally identify the authenticated administrator without forwarding a
+// password or trusting a claimed name. This Core-only store binds each ticket to
+// its frontend component and, for SSH, its kernel UID. Tickets expire after 30
+// seconds and the store holds at most 256 outstanding entries. The wire value is
+// random hex; administrator metadata remains in Core.
 class CliTickets {
 public:
     using Clock = std::chrono::steady_clock;
+    using ClockSource = std::function<Clock::time_point()>;
     struct Identity {
         std::string username;
     };
+
+    explicit CliTickets(ClockSource clock = [] { return Clock::now(); })
+        : clock_(std::move(clock)) {}
 
     static CliTickets& instance() {
         static CliTickets tickets;
         return tickets;
     }
 
-    std::optional<std::string> issue(uid_t uid, Identity identity, Clock::time_point now = Clock::now()) {
+    std::optional<std::string> issue(
+        const sx::comm::cli::HandoffComponent component,
+        std::optional<uid_t> uid,
+        Identity identity) {
+        const auto now = clock_();
         const auto guard = std::scoped_lock(mutex_);
         for(auto it = entries_.begin(); it != entries_.end();) {
             if(it->second.expires <= now) {
@@ -66,23 +76,38 @@ public:
             ticket += hex[byte & 15];
         }
         const auto inserted = entries_.emplace(ticket, Entry{
-            uid, std::move(identity), now + std::chrono::seconds(30)}).second;
+            component, uid, std::move(identity), now + std::chrono::seconds(30)}).second;
         return inserted ? std::optional<std::string>(ticket) : std::nullopt;
     }
 
-    std::optional<Identity> consume(const std::string& ticket, uid_t uid, Clock::time_point now = Clock::now()) {
+    std::optional<std::string> issue(const uid_t uid, Identity identity) {
+        return issue(
+            sx::comm::cli::HandoffComponent::ssh, uid, std::move(identity));
+    }
+
+    std::optional<Identity> consume(
+        const std::string& ticket,
+        const sx::comm::cli::HandoffComponent component,
+        const std::optional<uid_t> uid) {
+        const auto now = clock_();
         const auto guard = std::scoped_lock(mutex_);
         const auto it = entries_.find(ticket);
         if(it == entries_.end()) {
             return std::nullopt;
         }
-        const bool valid = it->second.uid == uid && it->second.expires > now;
+        const bool valid = it->second.component == component &&
+            it->second.uid == uid && it->second.expires > now;
         if(!valid) {
             return std::nullopt;
         }
         auto identity = std::move(it->second.identity);
         entries_.erase(it);
         return identity;
+    }
+
+    std::optional<Identity> consume(const std::string& ticket, const uid_t uid) {
+        return consume(
+            ticket, sx::comm::cli::HandoffComponent::ssh, uid);
     }
 
     std::size_t revoke(std::string_view username) {
@@ -102,10 +127,12 @@ public:
 
 private:
     struct Entry {
-        uid_t uid;
+        sx::comm::cli::HandoffComponent component;
+        std::optional<uid_t> uid;
         Identity identity;
         Clock::time_point expires;
     };
+    ClockSource clock_;
     std::mutex mutex_;
     std::unordered_map<std::string, Entry> entries_;
 };

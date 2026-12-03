@@ -70,6 +70,9 @@ Options:
                      Include benchmark-shaped tests in native/coverage profiles.
   --include-extended Include long-running soak tests in native/coverage profiles.
   --include-platform Include the Docker distro matrix in native/coverage profiles.
+  --full-admin-gui-root DIR
+                     Build this paired GUI checkout and include its API and
+                     WebSocket console security tests in the native P8 gate.
   --preflight-only   Validate target access and required privileges, then exit.
   --skip-build       Use an existing executable BUILD_DIR/smithproxy.
   --quiet            Print only verdict lines. Complete output remains in logs.
@@ -88,6 +91,8 @@ Common environment variables:
   PATCH_TEST_LIFECYCLE_PRIVILEGED
                                  Use the privileged backend for a standalone
                                  lifecycle profile (default: 0/rootless).
+  PATCH_TEST_FULL_ADMIN_GUI_ROOT  Paired GUI checkout included in the native
+                                 full-admin security gate.
   MATCH                           Comma-separated corpus case-name globs
                                   to include (default: *).
   EXCLUDE                         Comma-separated corpus case-name globs to skip.
@@ -189,6 +194,7 @@ PREFLIGHT_ONLY=0
 TARGETS=()
 REQUESTED_FUZZ_SEED=
 PROXY_NIGHTMARE_ROOT=${PROXY_NIGHTMARE_ROOT:-}
+FULL_ADMIN_GUI_ROOT=${PATCH_TEST_FULL_ADMIN_GUI_ROOT:-}
 
 REMOTE=
 SHARED_BINARY=
@@ -215,6 +221,7 @@ while (($#)); do
         --include-benchmarks) INCLUDE_BENCHMARKS=1; shift ;;
         --include-extended) INCLUDE_EXTENDED=1; shift ;;
         --include-platform) INCLUDE_PLATFORM=1; shift ;;
+        --full-admin-gui-root) FULL_ADMIN_GUI_ROOT=${2:?missing GUI root}; shift 2 ;;
         --preflight-only) PREFLIGHT_ONLY=1; shift ;;
         --env)
             [[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || {
@@ -268,6 +275,24 @@ fi
     echo '--proxy-nightmare-root must be an absolute path' >&2
     exit 2
 }
+if [[ -n $FULL_ADMIN_GUI_ROOT ]]; then
+    [[ $FULL_ADMIN_GUI_ROOT == /* ]] || {
+        echo '--full-admin-gui-root must be an absolute path' >&2
+        exit 2
+    }
+    [[ -f $FULL_ADMIN_GUI_ROOT/CMakeLists.txt ]] || {
+        echo "Not a Smithproxy GUI source root: $FULL_ADMIN_GUI_ROOT" >&2
+        exit 2
+    }
+    [[ $PROFILE == native || $PROFILE == full ]] || {
+        echo '--full-admin-gui-root requires the native or full profile' >&2
+        exit 2
+    }
+    if [[ $PROFILE == full && ! " ${TARGETS[*]} " =~ [[:space:]]local[[:space:]] ]]; then
+        echo '--full-admin-gui-root with full requires a local execution target' >&2
+        exit 2
+    fi
+fi
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || { echo "Invalid job count: $JOBS" >&2; exit 2; }
 [[ $BUILD_TYPE == Debug || $BUILD_TYPE == Release || $BUILD_TYPE == RelWithDebInfo || $BUILD_TYPE == MinSizeRel ]] || {
     echo "Invalid PATCH_TEST_BUILD_TYPE: $BUILD_TYPE" >&2
@@ -547,6 +572,7 @@ run_native_tests() {
     ((INCLUDE_BENCHMARKS == 0)) || native_args+=(--include-benchmarks)
     ((INCLUDE_EXTENDED == 0)) || native_args+=(--include-extended)
     ((INCLUDE_PLATFORM == 0)) || native_args+=(--include-platform)
+    [[ -z $FULL_ADMIN_GUI_ROOT ]] || native_args+=(--full-admin-gui-root "$FULL_ADMIN_GUI_ROOT")
     "$HERE/native-tests.sh" "${native_args[@]}"
 }
 
@@ -1393,7 +1419,7 @@ printf -v NOT_RUN_GROUPS_TEXT '%s, ' "${NOT_RUN_GROUPS[@]}"
 NOT_RUN_GROUPS_TEXT=${NOT_RUN_GROUPS_TEXT%, }
 [[ -n $ONLY_SUITE ]] && SELECTED_SCOPE="$PROFILE/$ONLY_SUITE" || SELECTED_SCOPE=$PROFILE
 if [[ $PROFILE == native || $PROFILE == coverage || ( $PROFILE == full && -z $ONLY_SUITE ) ]]; then
-    OPTIONAL_LAYERS_TEXT="external=$([[ $INCLUDE_EXTERNAL == 1 ]] && echo included || echo not-requested), benchmarks=$([[ $INCLUDE_BENCHMARKS == 1 ]] && echo included || echo not-requested), extended=$([[ $INCLUDE_EXTENDED == 1 ]] && echo included || echo not-requested), platform=$([[ $INCLUDE_PLATFORM == 1 ]] && echo included || echo not-requested)"
+    OPTIONAL_LAYERS_TEXT="external=$([[ $INCLUDE_EXTERNAL == 1 ]] && echo included || echo not-requested), benchmarks=$([[ $INCLUDE_BENCHMARKS == 1 ]] && echo included || echo not-requested), extended=$([[ $INCLUDE_EXTENDED == 1 ]] && echo included || echo not-requested), platform=$([[ $INCLUDE_PLATFORM == 1 ]] && echo included || echo not-requested), full-admin-gui=$([[ -n $FULL_ADMIN_GUI_ROOT ]] && echo included || echo not-requested)"
 else
     OPTIONAL_LAYERS_TEXT='not applicable to the selected scope'
 fi

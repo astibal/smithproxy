@@ -98,4 +98,9 @@ Http_JsonResponseParams administrator_enrollment(
 Http_JsonResponseParams administrator_enrollment_status(
     MHD_Connection* connection, const std::string& method, const std::string& request);
 
+// Issues a component-bound, short-lived, single-use ticket for one GUI CLI
+// connection. The enclosing responder has already authenticated the actor.
+Http_JsonResponseParams administrator_cli_ticket(
+    MHD_Connection* connection, const std::string& method, const std::string& request);
+
 }  // namespace sx::webserver

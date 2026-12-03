@@ -396,4 +396,29 @@ Http_JsonResponseParams administrator_enrollment_status(
     }
 }
 
+Http_JsonResponseParams administrator_cli_ticket(
+    MHD_Connection*, const std::string&, const std::string&) {
+    const auto actor = authorized::current_actor();
+    const auto ticket = sx::admin::CliTickets::instance().issue(
+        sx::comm::cli::HandoffComponent::gui,
+        std::nullopt,
+        {actor.principal});
+    if(!ticket) {
+        return error_response(
+            "cli_ticket_unavailable",
+            "a CLI session ticket could not be issued",
+            MHD_HTTP_SERVICE_UNAVAILABLE);
+    }
+
+    Http_JsonResponseParams response;
+    response.response_code = MHD_HTTP_OK;
+    response.content_type = "application/json";
+    response.response = {
+        {"state", "ready"},
+        {"ticket", *ticket},
+        {"expires_in_seconds", 30},
+    };
+    return response;
+}
+
 }  // namespace sx::webserver

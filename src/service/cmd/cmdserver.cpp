@@ -185,26 +185,74 @@ int regular(libcli2::Context& context) {
     return 0;
 }
 
-// Complete the handoff after the internal SSH transport header was decoded.
-// The trusted broker supplies the public Unix peer UID; the ticket resolves to
-// Core-owned administrator metadata. Consume it once, reject revoked identities,
-// and retain the identity on the CLI session before acknowledging the frontend.
-bool accept_ssh_handoff(int client, CliSessionMetadata& metadata) {
+struct HandoffContext {
+    sx::comm::cli::HandoffComponent component;
+    std::optional<uid_t> bound_uid;
+};
+
+struct CliTransportContext {
+    const char* broker;
+    bool requires_authenticated_handoff;
+};
+
+std::optional<CliTransportContext> cli_transport_context(
+    const sx::comm::cli::Transport transport) {
+    switch(transport) {
+        case sx::comm::cli::Transport::telnet:
+            return CliTransportContext{"comm broker", false};
+        case sx::comm::cli::Transport::gui:
+            return CliTransportContext{"GUI broker", true};
+        case sx::comm::cli::Transport::ssh:
+            return CliTransportContext{"SSH broker", true};
+    }
+    return std::nullopt;
+}
+
+std::optional<HandoffContext> handoff_context(
+    const sx::comm::cli::Transport transport,
+    const std::string_view proof,
+    const uid_t peer_uid) {
+    switch(transport) {
+        case sx::comm::cli::Transport::gui:
+            if(sx::webserver::HttpSessions::has_gui_runtime_proof(proof)) {
+                return HandoffContext{
+                    sx::comm::cli::HandoffComponent::gui, std::nullopt};
+            }
+            break;
+        case sx::comm::cli::Transport::ssh:
+            return HandoffContext{
+                sx::comm::cli::HandoffComponent::ssh, peer_uid};
+        case sx::comm::cli::Transport::telnet:
+            break;
+    }
+    return std::nullopt;
+}
+
+// Complete an authenticated public-Unix handoff after its transport header was
+// decoded. GUI proves its current runtime credential to Core; SSH proof was
+// already checked by the broker. The component-bound ticket supplies identity.
+bool accept_cli_handoff(int client, CliSessionMetadata& metadata) {
     std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
     if(!sx::comm::cli::receive_exact(client, handoff.data(), handoff.size(), 1000)) {
         return false;
     }
     std::uint32_t uid = 0;
     std::memcpy(&uid, handoff.data(), sizeof(uid));
+    const std::string_view proof(
+        handoff.data() + sizeof(uid), sx::comm::cli::component_proof_size);
+    const std::string ticket(
+        handoff.data() + sizeof(uid) + sx::comm::cli::component_proof_size,
+        sx::comm::cli::cli_ticket_size);
+    const auto context = handoff_context(metadata.transport, proof, ntohl(uid));
+    if(!context) return false;
+
     const auto identity = sx::admin::CliTickets::instance().consume(
-        std::string(
-            handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size),
-        ntohl(uid));
+        ticket, context->component, context->bound_uid);
     if(!identity) {
         return false;
     }
     metadata.authenticated_user = identity->username;
-    const auto ack = sx::comm::cli::ssh_handoff_ack;
+    const auto ack = sx::comm::cli::handoff_ack;
     return ::send(client, ack.data(), ack.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(ack.size());
 }
 
@@ -325,17 +373,27 @@ void cli_loop(int server) {
         if (poller.wait(1000) <= 0) continue;
         const int client = accept4(server, nullptr, nullptr, SOCK_CLOEXEC);
         if (client >= 0) {
+            if(!sx::comm::cli::ingress_peer_allowed(client)) {
+                _war("rejected CLI ingress from a process other than the active broker");
+                ::close(client);
+                continue;
+            }
+
             auto finished = std::make_shared<std::atomic_bool>(false);
             clients.push_back({
                 std::thread([client, finished] {
                     try {
                         sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
                         if(sx::comm::cli::receive_handshake(client, 5000, &transport)) {
-                            const char* broker = transport == sx::comm::cli::Transport::ssh
-                                ? "SSH broker" : "comm broker";
-                            CliSessionMetadata metadata{{}, {}, broker, transport};
-                            if(transport == sx::comm::cli::Transport::ssh &&
-                               !accept_ssh_handoff(client, metadata)) {
+                            const auto context = cli_transport_context(transport);
+                            if(!context) {
+                                ::close(client);
+                                finished->store(true, std::memory_order_release);
+                                return;
+                            }
+                            CliSessionMetadata metadata{{}, {}, context->broker, transport};
+                            if(context->requires_authenticated_handoff &&
+                               !accept_cli_handoff(client, metadata)) {
                                 ::close(client);
                                 finished->store(true, std::memory_order_release);
                                 return;

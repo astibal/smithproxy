@@ -391,6 +391,15 @@ namespace sx::webserver {
         server.addController(
             std::shared_ptr<lmh::Controller>(administrator_enabled_handler));
 
+        auto* cli_ticket = make_api_responder(
+            ApiEndpointId::admin_cli_ticket_post,
+            authorized::token_protected<Http_JsonResponseParams>(
+                administrator_cli_ticket,
+                authorized::Access::administrator));
+        cli_ticket->Content_Type = "application/json";
+        cli_ticket->Max_Request_Body_Size = administrator_request_limit;
+        server.addController(std::shared_ptr<lmh::Controller>(cli_ticket));
+
         auto* login = make_api_responder(ApiEndpointId::login_post, login_response);
         login->Content_Type = "application/json";
         login->Max_Request_Body_Size = administrator_request_limit;

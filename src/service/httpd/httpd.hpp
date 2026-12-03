@@ -55,6 +55,7 @@
 #include <nlohmann/json.hpp>
 #include <main.hpp>
 #include <common/display.hpp>
+#include <utils/crypto.hpp>
 
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
@@ -387,6 +388,19 @@ public:
     static bool has_gui_runtime_key(std::string const& key) {
         auto guard = std::scoped_lock(lock);
         return gui_runtime_keys.find(key) != gui_runtime_keys.end();
+    }
+
+    static bool has_gui_runtime_proof(const std::string_view proof) {
+        if(proof.size() != 64U) return false;
+        auto guard = std::scoped_lock(lock);
+        for(const auto& key : gui_runtime_keys) {
+            const auto digest = sx::crypto::sha256(key);
+            if(digest && digest->size() == proof.size() &&
+               CRYPTO_memcmp(digest->data(), proof.data(), proof.size()) == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static bool has_standard_key(std::string const& key) {

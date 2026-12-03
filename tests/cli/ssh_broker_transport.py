@@ -189,6 +189,14 @@ class Lab:
             if ssh:
                 if header != b'\0SXSSH1\n':
                     return
+                proof = b''
+                while len(proof) < 64:
+                    part = client.recv(64 - len(proof))
+                    if not part:
+                        return
+                    proof += part
+                if any(value not in b'0123456789abcdef' for value in proof):
+                    return
                 ticket = b''
                 while len(ticket) < 64:
                     part = client.recv(64 - len(ticket))

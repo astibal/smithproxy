@@ -35,6 +35,7 @@ struct BrokerConfig {
     uid_t unix_socket_owner = static_cast<uid_t>(-1);
     gid_t unix_socket_group = static_cast<gid_t>(-1);
     bool tcp_enabled = true;
+    std::shared_ptr<sx::comm::cli::RotatingComponentCredential> ssh_component_credential;
 };
 
 // One named counter per catch-all site; no allocation or logging on failure.
@@ -131,14 +132,14 @@ using CliBrokerServer = sx::comm::stream::BrokerServer;
 using BrokerConfig = sx::comm::stream::BrokerConfig;
 
 // Transport metadata only; it must never grant authentication or privileges.
-enum class Transport : std::uint8_t { telnet = 0, ssh = 1 };
+enum class Transport : std::uint8_t { telnet = 0, ssh = 1, gui = 2 };
 
 std::string handshake(Transport transport = Transport::telnet);
 
-int run_brokers(BrokerConfig config, const SshConfig* ssh = nullptr, int stop_fd = -1,
+int run_brokers(BrokerConfig config, SshConfig* ssh = nullptr, int stop_fd = -1,
                 sx::comm::stream::SharedStats* stats = nullptr);
-int start_internal_broker(std::uint16_t port, const SshConfig* ssh = nullptr);
-int start_internal_broker(BrokerConfig config, const SshConfig* ssh = nullptr);
+int start_internal_broker(std::uint16_t port, SshConfig* ssh = nullptr);
+int start_internal_broker(BrokerConfig config, SshConfig* ssh = nullptr);
 int start_internal_broker(std::uint16_t port, std::string public_socket_path,
                           uid_t public_socket_owner = static_cast<uid_t>(-1),
                           gid_t public_socket_group = static_cast<gid_t>(-1),
@@ -146,6 +147,7 @@ int start_internal_broker(std::uint16_t port, std::string public_socket_path,
 int prepare_external_ingress(const std::string& path);
 int stop_broker();
 int ingress_fd();
+bool ingress_peer_allowed(int fd) noexcept;
 bool receive_handshake(int fd, int timeout_ms = 5000, Transport* transport = nullptr);
 void set_internal_failure_handler(std::function<void()> handler);
 pid_t internal_broker_pid() noexcept;

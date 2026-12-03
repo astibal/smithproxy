@@ -32,6 +32,12 @@
 #include <unistd.h>
 
 namespace sx::comm::cli {
+
+bool SshConfig::init_component_credential() {
+    component_credential = RotatingComponentCredential::create();
+    return static_cast<bool>(component_credential);
+}
+
 namespace {
 constexpr std::size_t buffer_limit = 65536;
 constexpr auto login_timeout = std::chrono::seconds(30);
@@ -674,7 +680,11 @@ struct Session {
         if(result < 0 && !connecting) {
             return false;
         }
+        if(!config.component_credential) return false;
+        const auto proof = config.component_credential->current();
+        if(!proof) return false;
         to_core.assign(ssh_handoff_magic.data(), ssh_handoff_magic.size());
+        to_core += *proof;
         to_core += authentication.ticket;
         authentication.reset();
         return true;
@@ -877,13 +887,13 @@ struct Session {
             }
             std::array<char, 8> reply{};
             const auto count = ::recv(core.value, reply.data(),
-                ssh_handoff_ack.size() - handoff_reply.size(), MSG_DONTWAIT);
+                handoff_ack.size() - handoff_reply.size(), MSG_DONTWAIT);
             if(count > 0) {
                 handoff_reply.append(reply.data(), static_cast<std::size_t>(count));
-                if(ssh_handoff_ack.substr(0, handoff_reply.size()) != handoff_reply) {
+                if(handoff_ack.substr(0, handoff_reply.size()) != handoff_reply) {
                     return false;
                 }
-                handoff_confirmed = handoff_reply == ssh_handoff_ack;
+                handoff_confirmed = handoff_reply == handoff_ack;
             } else if(count == 0 || !retryable_io()) {
                 return false;
             }

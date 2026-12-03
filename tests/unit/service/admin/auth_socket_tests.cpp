@@ -482,28 +482,47 @@ TEST_F(AdminAuthSocketTest, RejectsUnsafeDirectoryWithoutChangingItsMode) {
 } // namespace
 
 TEST(CliTickets, BoundUidSingleUseAndDeadline) {
-    sx::admin::CliTickets tickets;
-    const auto now = sx::admin::CliTickets::Clock::now();
-    const auto token = tickets.issue(1000, {"alice"}, now);
+    auto now = sx::admin::CliTickets::Clock::now();
+    sx::admin::CliTickets tickets([&now] { return now; });
+    const auto token = tickets.issue(1000, {"alice"});
     ASSERT_TRUE(token);
-    EXPECT_FALSE(tickets.consume(*token, 1001, now));
-    const auto identity = tickets.consume(*token, 1000, now);
+    EXPECT_FALSE(tickets.consume(*token, 1001));
+    const auto identity = tickets.consume(*token, 1000);
     ASSERT_TRUE(identity);
     EXPECT_EQ(identity->username, "alice");
-    EXPECT_FALSE(tickets.consume(*token, 1000, now));
-    const auto expired = tickets.issue(1000, {"alice"}, now);
+    EXPECT_FALSE(tickets.consume(*token, 1000));
+    const auto expired = tickets.issue(1000, {"alice"});
     ASSERT_TRUE(expired);
-    EXPECT_FALSE(tickets.consume(*expired, 1000, now + std::chrono::seconds(30)));
+    now += std::chrono::seconds(30);
+    EXPECT_FALSE(tickets.consume(*expired, 1000));
+}
+
+TEST(CliTickets, ComponentBindingPreventsCrossFrontendUse) {
+    sx::admin::CliTickets tickets;
+    const auto token = tickets.issue(
+        sx::comm::cli::HandoffComponent::gui,
+        std::nullopt,
+        {"alice"});
+    ASSERT_TRUE(token);
+    EXPECT_FALSE(tickets.consume(
+        *token, sx::comm::cli::HandoffComponent::ssh, 1000));
+    const auto identity = tickets.consume(
+        *token, sx::comm::cli::HandoffComponent::gui, std::nullopt);
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+    EXPECT_FALSE(tickets.consume(
+        *token, sx::comm::cli::HandoffComponent::gui, std::nullopt));
 }
 
 TEST(CliTickets, CapacityIsBoundedAndExpiredTicketsAreReclaimed) {
-    sx::admin::CliTickets tickets;
-    const auto now = sx::admin::CliTickets::Clock::now();
+    auto now = sx::admin::CliTickets::Clock::now();
+    sx::admin::CliTickets tickets([&now] { return now; });
     for(unsigned i = 0; i < 256; ++i) {
-        ASSERT_TRUE(tickets.issue(1000, {"alice"}, now));
+        ASSERT_TRUE(tickets.issue(1000, {"alice"}));
     }
-    EXPECT_FALSE(tickets.issue(1000, {"alice"}, now));
-    EXPECT_TRUE(tickets.issue(1000, {"alice"}, now + std::chrono::seconds(30)));
+    EXPECT_FALSE(tickets.issue(1000, {"alice"}));
+    now += std::chrono::seconds(30);
+    EXPECT_TRUE(tickets.issue(1000, {"alice"}));
 }
 
 TEST(CliTickets, RevokesOnlyTicketsForSelectedAdministrator) {

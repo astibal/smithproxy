@@ -225,6 +225,20 @@ int connect_unix_socket(const std::string& path) {
     return -1;
 }
 
+void expect_public_unix_rejection(
+    const std::string& socket_path,
+    const std::string_view request) {
+
+    const int client = connect_unix_socket(socket_path);
+    ASSERT_GE(client, 0);
+    ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+    ASSERT_EQ(::shutdown(client, SHUT_WR), 0);
+    std::array<char, 8> response{};
+    EXPECT_EQ(::recv(client, response.data(), response.size(), 0), 0);
+    ::close(client);
+}
+
 TEST(CliBrokerTest, InternalBrokerRelaysBothDirections) {
     const auto port = unused_loopback_port();
     ASSERT_NE(port, 0);
@@ -289,7 +303,25 @@ TEST(CliBrokerPeerTest, EmptyAllowListRejectsValidPeer) {
     EXPECT_FALSE(sx::comm::stream::unix_peer_allowed(42, 0, {}));
 }
 
-TEST(CliBrokerTest, PublicUnixSocketRelaysWhileTcpConsoleIsDisabled) {
+TEST(CliBrokerComponentCredential, RotatesWithBoundedOverlap) {
+    using Credential = sx::comm::cli::RotatingComponentCredential;
+    const auto now = Credential::Clock::now();
+    const auto credential = Credential::create(now);
+    ASSERT_TRUE(credential);
+    const auto first = credential->current(now);
+    ASSERT_TRUE(first);
+    EXPECT_TRUE(credential->accepts(*first, now));
+
+    const auto rotation = now + std::chrono::minutes(5);
+    const auto second = credential->current(rotation);
+    ASSERT_TRUE(second);
+    EXPECT_NE(*first, *second);
+    EXPECT_TRUE(credential->accepts(*first, rotation + std::chrono::seconds(29)));
+    EXPECT_FALSE(credential->accepts(*first, rotation + std::chrono::seconds(30)));
+    EXPECT_TRUE(credential->accepts(*second, rotation + std::chrono::seconds(30)));
+}
+
+TEST(CliBrokerTest, PublicUnixGuiHandoffRelaysWhileTcpConsoleIsDisabled) {
     char directory_template[] = "./smithproxy-cli-public-test-XXXXXX";
     char* directory = ::mkdtemp(directory_template);
     ASSERT_NE(directory, nullptr);
@@ -299,15 +331,40 @@ TEST(CliBrokerTest, PublicUnixSocketRelaysWhileTcpConsoleIsDisabled) {
     ASSERT_EQ(sx::comm::cli::start_internal_broker(
         port, socket_path, ::geteuid(), ::getegid(), false), 0);
 
+    EXPECT_EQ(connect_loopback(port), -1);
     const int client = connect_unix_socket(socket_path);
     ASSERT_GE(client, 0);
-    EXPECT_EQ(connect_loopback(port), -1);
+
+    const std::string proof(sx::comm::cli::component_proof_size, 'a');
+    const std::string ticket(sx::comm::cli::cli_ticket_size, 'b');
+    const auto& magic = sx::comm::cli::gui_handoff_magic;
+    const std::string request =
+        std::string(magic.data(), magic.size()) + proof + ticket;
+    ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
 
     const int listener = sx::comm::cli::ingress_fd();
     ASSERT_GE(listener, 0);
     const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     ASSERT_GE(core, 0);
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(core));
+    sx::comm::cli::Transport transport;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
+    EXPECT_EQ(transport, sx::comm::cli::Transport::gui);
+    std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(
+        core, handoff.data(), handoff.size(), 1000));
+    EXPECT_EQ(std::string_view(
+        handoff.data() + sizeof(std::uint32_t), proof.size()), proof);
+    EXPECT_EQ(std::string_view(
+        handoff.data() + sizeof(std::uint32_t) + proof.size(), ticket.size()), ticket);
+    const auto ack = sx::comm::cli::handoff_ack;
+    ASSERT_EQ(::send(core, ack.data(), ack.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(ack.size()));
+    std::array<char, 8> response{};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(
+        client, response.data(), ack.size(), 1000));
+    EXPECT_EQ(std::string_view(response.data(), ack.size()), ack);
+
     ASSERT_EQ(::send(client, "unix", 4, MSG_NOSIGNAL), 4);
     std::array<char, 8> data {};
     ASSERT_EQ(::read(core, data.data(), data.size()), 4);
@@ -329,7 +386,8 @@ TEST(CliBrokerTest, PublicUnixSocketRelaysWhileTcpConsoleIsDisabled) {
     EXPECT_EQ(::rmdir(directory), 0);
 }
 
-TEST(CliBrokerTest, PublicUnixSshHandoffUsesKernelUidAndDoesNotForwardClientHeader) {
+TEST(CliBrokerTest, PublicUnixSocketRejectsMalformedAndUntrustedPreambles) {
+
     char directory_template[] = "./smithproxy-cli-handoff-test-XXXXXX";
     char* directory = ::mkdtemp(directory_template);
     ASSERT_NE(directory, nullptr);
@@ -337,36 +395,54 @@ TEST(CliBrokerTest, PublicUnixSshHandoffUsesKernelUidAndDoesNotForwardClientHead
     const auto port = unused_loopback_port();
     ASSERT_EQ(sx::comm::cli::start_internal_broker(
         port, socket_path, ::geteuid(), ::getegid(), false), 0);
-    const int client = connect_unix_socket(socket_path);
-    ASSERT_GE(client, 0);
-    const auto& magic = sx::comm::cli::ssh_handoff_magic;
-    const std::string ticket(sx::comm::cli::cli_ticket_size, 'a');
-    const std::string request = std::string(magic.data(), magic.size()) + ticket;
-    ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
-              static_cast<ssize_t>(request.size()));
-    const int listener = sx::comm::cli::ingress_fd();
-    const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-    ::close(listener);
-    ASSERT_GE(core, 0);
-    sx::comm::cli::Transport transport;
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
-    EXPECT_EQ(transport, sx::comm::cli::Transport::ssh);
-    std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
-    ASSERT_TRUE(sx::comm::cli::receive_exact(core, handoff.data(), handoff.size(), 1000));
-    std::uint32_t uid = 0;
-    std::memcpy(&uid, handoff.data(), sizeof(uid));
-    EXPECT_EQ(ntohl(uid), ::geteuid());
-    EXPECT_EQ(std::string(
-        handoff.data() + sizeof(uid), sx::comm::cli::cli_ticket_size), ticket);
-    const auto ack = sx::comm::cli::ssh_handoff_ack;
-    ASSERT_EQ(::send(core, ack.data(), ack.size(), MSG_NOSIGNAL), static_cast<ssize_t>(ack.size()));
-    std::array<char, 8> response{};
-    ASSERT_TRUE(sx::comm::cli::receive_exact(client, response.data(), ack.size(), 1000));
-    EXPECT_EQ(std::string_view(response.data(), ack.size()), ack);
-    ::close(core);
-    ::close(client);
+
+    const std::string proof(sx::comm::cli::component_proof_size, 'a');
+    const std::string ticket(sx::comm::cli::cli_ticket_size, 'b');
+    const std::string gui_magic(
+        sx::comm::cli::gui_handoff_magic.data(),
+        sx::comm::cli::gui_handoff_magic.size());
+    const std::string ssh_magic(
+        sx::comm::cli::ssh_handoff_magic.data(),
+        sx::comm::cli::ssh_handoff_magic.size());
+
+    expect_public_unix_rejection(socket_path, "unix");
+    expect_public_unix_rejection(
+        socket_path, std::string("\0BROKEN\n", 8) + proof + ticket);
+    expect_public_unix_rejection(
+        socket_path, gui_magic + std::string(proof.size(), 'g') + ticket);
+    expect_public_unix_rejection(
+        socket_path, gui_magic + proof + std::string(ticket.size(), 'g'));
+    expect_public_unix_rejection(
+        socket_path, ssh_magic + proof + ticket);
+
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_EQ(::rmdir(directory), 0);
+}
+
+TEST(CliBrokerTest, InternalIngressAcceptsBrokerPidAndRejectsOtherProcess) {
+
+    const auto port = unused_loopback_port();
+    ASSERT_NE(port, 0);
+    ASSERT_EQ(sx::comm::cli::start_internal_broker(port), 0);
+
+    const int tcp = connect_loopback(port);
+    ASSERT_GE(tcp, 0);
+    const int listener = sx::comm::cli::ingress_fd();
+    ASSERT_GE(listener, 0);
+    const int broker_peer = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    ASSERT_GE(broker_peer, 0);
+    EXPECT_TRUE(sx::comm::cli::ingress_peer_allowed(broker_peer));
+
+    int direct[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, direct), 0);
+    EXPECT_FALSE(sx::comm::cli::ingress_peer_allowed(direct[0]));
+
+    ::close(direct[0]);
+    ::close(direct[1]);
+    ::close(broker_peer);
+    ::close(listener);
+    ::close(tcp);
+    EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
 }
 
 TEST(CliBrokerTest, PublicUnixSocketRejectsForeignUidAfterConnect) {
@@ -560,6 +636,7 @@ TEST(CliBrokerTest, ExternalBrokerUsesFilesystemCommSocket) {
     ASSERT_GE(listener, 0);
     const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     ASSERT_GE(core, 0);
+    EXPECT_TRUE(sx::comm::cli::ingress_peer_allowed(core));
     EXPECT_TRUE(sx::comm::cli::receive_handshake(core));
     ASSERT_EQ(::send(tcp, "external", 8, MSG_NOSIGNAL), 8);
     std::array<char, 16> data{};
@@ -629,7 +706,7 @@ TEST_F(CliHandshakeTest, LegacyReaderRejectsSshInsteadOfEnablingTelnet) {
 
 TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata) {
     using sx::comm::cli::Transport;
-    for(const auto type : {Transport::telnet, Transport::ssh}) {
+    for(const auto type : {Transport::telnet, Transport::ssh, Transport::gui}) {
         const auto valid = sx::comm::cli::handshake(type);
         for(std::size_t index = 0; index < valid.size(); ++index) {
             for(unsigned byte = 0; byte < 256; ++byte) {
@@ -643,6 +720,12 @@ TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata
             }
         }
     }
+}
+
+TEST_F(CliHandshakeTest, UnknownTransportCannotProduceAHandshake) {
+
+    using sx::comm::cli::Transport;
+    EXPECT_TRUE(sx::comm::cli::handshake(static_cast<Transport>(255)).empty());
 }
 
 TEST_F(CliHandshakeTest, TruncatedHeaderIsRejected) {

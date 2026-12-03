@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <optional>
 #include <unistd.h>
@@ -13,9 +14,13 @@ class SharedStats;
 
 namespace sx::comm::cli {
 
+class RotatingComponentCredential;
+
 inline constexpr char admin_host_key[] = "pki/admin/ssh/hostkeys/ed25519";
 
 struct SshConfig {
+    bool init_component_credential();
+
     std::string listen_address = "127.0.0.1";
     unsigned port_base = 2200;
     unsigned tenant_index = 0;
@@ -23,6 +28,7 @@ struct SshConfig {
     std::string auth_socket_path;
     uid_t auth_socket_uid = ::geteuid();
     std::string cli_socket_path;
+    std::shared_ptr<RotatingComponentCredential> component_credential;
     // Runtime-only native resource; never serialized into settings.
     std::optional<std::string> host_key_pem;
     std::size_t max_sessions = 64;
