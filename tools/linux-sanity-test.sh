@@ -41,8 +41,8 @@ BUILD_JOBS="${BUILD_JOBS}" "${WORK_DIR}/tools/linux-build.sh"
 # A Git checkout must retain its source identity through the root-owned
 # container copy. Source archives legitimately have no .git metadata.
 if [ -e "${WORK_DIR}/.git" ]; then
-    grep -Eq '^#define SX_GIT_COMMIT_HASH "[0-9a-f]+"$' \
-        "${WORK_DIR}/src/smithproxy_version.h"
+    grep -Eq '^inline constexpr char smithproxy_commit\[\] = "[0-9a-f]+";$' \
+        "${WORK_DIR}/build/generated/status_build_info.hpp"
     if [ "${SMITHPROXY_ENABLE_NGTCP2:-ON}" = ON ]; then
         grep -Eq '^inline constexpr auto ngtcp2_commit = "[0-9a-f]{40}";$' \
             "${WORK_DIR}/build/generated/dependency_build_info.hpp"
