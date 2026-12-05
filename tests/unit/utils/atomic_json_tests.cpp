@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 #include <utils/atomic_json.hpp>
 
+#include <grp.h>
+#include <sys/wait.h>
+
 namespace {
 class AtomicJson : public testing::Test {
 protected:
@@ -30,6 +33,8 @@ protected:
 };
 
 TEST_F(AtomicJson, ReplacesCompleteJsonAndPreservesPermissions) {
+    struct stat previous{};
+    ASSERT_EQ(::stat(target.c_str(), &previous), 0);
     ASSERT_EQ(::chmod(target.c_str(), 0640), 0);
     sx::atomic_json::replace(target, [](FILE* file) {
         sx::atomic_json::write(file, "[{\"new\":18446744073709551615}]");
@@ -38,6 +43,8 @@ TEST_F(AtomicJson, ReplacesCompleteJsonAndPreservesPermissions) {
     struct stat st{};
     ASSERT_EQ(::stat(target.c_str(), &st), 0);
     EXPECT_EQ(st.st_mode & 0777, 0640);
+    EXPECT_EQ(st.st_uid, previous.st_uid);
+    EXPECT_EQ(st.st_gid, previous.st_gid);
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory),
                             std::filesystem::directory_iterator()), 1);
 }
@@ -112,5 +119,46 @@ TEST_F(AtomicJson, RenameFailureCleansTemporaryFile) {
     EXPECT_TRUE(std::filesystem::is_directory(blocked));
     std::filesystem::remove(blocked);
     expect_original();
+}
+// Run this test as root in an isolated test environment. The writer child
+// drops all privileges; the parent only prepares and inspects temporary files.
+TEST_F(AtomicJson, UnprivilegedWriterHandlesRootOwnedSnapshots) {
+    if (::geteuid() != 0) GTEST_SKIP() << "requires root to prepare ownership and drop privileges";
+    constexpr uid_t service_uid = 65534;
+    constexpr gid_t service_gid = 65534;
+    ASSERT_EQ(::chown(directory.c_str(), service_uid, service_gid), 0);
+    for (mode_t mode: {0664, 0644, 0640}) {
+        SCOPED_TRACE(mode);
+        std::ofstream(target) << "[{\"old\":true}]";
+        ASSERT_EQ(::chown(target.c_str(), 0, service_gid), 0);
+        ASSERT_EQ(::chmod(target.c_str(), mode), 0);
+        const pid_t child = ::fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            if (::setgroups(0, nullptr) || ::setgid(service_gid) || ::setuid(service_uid)) ::_exit(10);
+            try {
+                sx::atomic_json::replace(target, [](FILE* file) { sx::atomic_json::write(file, "[]"); });
+                ::_exit(mode == 0664 ? 0 : 11);
+            }
+            catch (std::system_error const& e) {
+                std::fprintf(stderr, "%s\n", e.what());
+                const bool expected_denial = mode != 0664 && e.code().value() == EPERM;
+                ::_exit(expected_denial ? 0 : 12);
+            }
+            catch (...) { ::_exit(13); }
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+        struct stat saved{};
+        ASSERT_EQ(::stat(target.c_str(), &saved), 0);
+        EXPECT_EQ(saved.st_uid, mode == 0664 ? service_uid : 0);
+        EXPECT_EQ(saved.st_gid, service_gid);
+        EXPECT_EQ(saved.st_mode & 0777, mode);
+        EXPECT_EQ(contents(), mode == 0664 ? "[]" : "[{\"old\":true}]");
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory),
+                                std::filesystem::directory_iterator()), 1);
+    }
 }
 } // namespace

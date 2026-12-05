@@ -933,7 +933,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_atomic_json PRIVATE
                 gtest gtest_main nlohmann_json::nlohmann_json pthread)
         target_link_options(sx_gtests_atomic_json PRIVATE
-                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename)
+                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename
+                -Wl,--wrap=lstat -Wl,--wrap=fstat -Wl,--wrap=fchown)
 
         add_executable(custom_cert_fallback_tests tests/tls/custom_cert_fallback_tests.cpp)
         target_link_libraries(custom_cert_fallback_tests gtest gtest_main socle_lib pthread crypto ssl)
