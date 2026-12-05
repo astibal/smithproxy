@@ -550,7 +550,7 @@ add_executable(smithproxy-cli-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-cli-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-cli-broker pthread sxcftar::sxcftar)
+target_link_libraries(smithproxy-cli-broker pthread crypto sxcftar::sxcftar)
 if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy-cli-broker PRIVATE USE_LIBSSH)
     target_sources(smithproxy-cli-broker PRIVATE
@@ -572,7 +572,7 @@ add_executable(smithproxy-api-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-api-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-api-broker pthread)
+target_link_libraries(smithproxy-api-broker pthread crypto)
 
 add_executable(smithproxy-webhook-broker
         src/service/webhook/webhook_broker_main.cpp
@@ -581,7 +581,7 @@ add_executable(smithproxy-webhook-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-webhook-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-webhook-broker pthread)
+target_link_libraries(smithproxy-webhook-broker pthread crypto)
 
 
 # Keep release packages unchanged, but allow an explicitly requested optimized
@@ -1066,8 +1066,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 sxcftar::sxcftar gtest gtest_main socle_lib pthread crypto ssl
                 LibArchive::LibArchive nlohmann_json::nlohmann_json)
         target_link_libraries(sx_gtests_gre_broker gtest gtest_main socle_lib pthread crypto ssl)
-        target_link_libraries(sx_gtests_cli_broker gtest gtest_main pthread)
-        target_link_libraries(sx_gtests_api_broker gtest gtest_main pthread)
+        target_link_libraries(sx_gtests_cli_broker gtest gtest_main pthread crypto)
+        target_link_libraries(sx_gtests_api_broker gtest gtest_main pthread crypto)
         target_link_libraries(sx_gtests_webhook_broker gtest gtest_main pthread curl crypto ssl)
         if("${USE_LMHPP}" STREQUAL "Y")
             target_link_libraries(sx_gtests_api_broker microhttpd)
