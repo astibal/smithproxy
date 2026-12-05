@@ -1,8 +1,15 @@
 # Administrator security model
 
-This document records the security invariants of the native administrator and
-GUI bootstrap design. It describes the current `full-admin` implementation;
-future transports must preserve the same boundaries.
+> **Status: obsolete historical design.** This document records the initial
+> plan that preserved a legacy administrator mode. It is not normative and
+> remains only as design history. Current work follows the
+> [Administrator Access Strategy](administrator-access-strategy.md):
+> administrator access is always authenticated, while initial administrator
+> setup is deliberately kept simple and broadly reachable through the
+> supported authentication frontends.
+
+The material below records the earlier native-administrator and bootstrap
+design. It must not be used as the contract for new implementation work.
 
 ## Sources of truth
 
