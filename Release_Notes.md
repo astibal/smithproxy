@@ -1,4 +1,10 @@
-# Smithproxy 0.9 Release Notes
+# Smithproxy 0.9 Release Notes (historical)
+
+> **Deprecated document:** these release notes are retained for historical
+> reference through 0.9.32. For subsequent releases, upgrade notes, and current
+> changes, see [CHANGELOG.md](CHANGELOG.md), which supersedes this document.
+> Historical build instructions, links, and roadmap statements below may no
+> longer apply.
 
 [Smithproxy](https://www.smithproxy.org) is fast TLS/TCP/UDP/SOCKS mitm proxy written in C++. 
 
