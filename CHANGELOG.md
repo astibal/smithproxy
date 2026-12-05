@@ -10,7 +10,7 @@ Older release notes remain available in the historical document.
 
 ## [Unreleased]
 
-## [0.9.51.0] - Unreleased
+## [0.9.51.0] - 2026-12-05
 
 ### Added
 - HTTP/3 inspection and TLS replacement pages, with QUIC and HTTP/3 details in
@@ -95,7 +95,7 @@ Retrospective highlights since 0.9.32.
   captive portal identity backend, smithdog supervisor, and smithd backend are
   removed. Review deployments relying on those components before upgrading.
 
-[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.50.0...master
-[0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...10e26d94
+[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.51.0...master
+[0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...0.9.51.0
 [0.9.50.0]: https://github.com/astibal/smithproxy/compare/0.9.49.9...0.9.50.0
 [0.9.49.9]: https://github.com/astibal/smithproxy/compare/0.9.32...0.9.49.9
