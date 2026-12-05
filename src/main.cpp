@@ -300,7 +300,7 @@ void prepare_queue_logger(loglevel const& lev) {
     }
 
     Log::get()->level(lev);
-    CfgFactory::get()->log_version(false);  // don't delay, but display warning
+    CfgFactory::get()->log_version();
 }
 
 

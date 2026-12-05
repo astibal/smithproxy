@@ -601,8 +601,6 @@ public:
     bool upgrade_and_save();
     bool upgrade_schema(int upgrade_to_num);
 
-    bool upgrade_by_version(std::string const& from);
-    bool upgrade_to_0_9_23();
 
     bool load_internal();
     bool load_settings();
@@ -749,7 +747,7 @@ public:
 
     bool should_redirect (const std::shared_ptr<ProfileTls> &pt, SSLCom *com);
 
-    void log_version (bool warn_delay = true);
+    void log_version();
 
     std::shared_ptr<ProfileContent> policy_prof_content (int index);
     std::shared_ptr<ProfileDetection> policy_prof_detection (int index);

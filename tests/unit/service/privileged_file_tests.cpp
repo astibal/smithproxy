@@ -293,6 +293,10 @@ TEST_F(PrivilegedFileTest, ServerReadsWritesAndBacksUpOnlyConfiguredTarget) {
     std::string backup;
     EXPECT_EQ(client->config_backup_read("2.0", backup), 0);
     EXPECT_EQ(backup, "saved");
+    EXPECT_EQ(client->config_backup("0.9.50.0+10-mod", "git-version"), 0);
+    EXPECT_EQ(client->config_backup_read("0.9.50.0+10-mod", backup), 0);
+    EXPECT_EQ(backup, "git-version");
+    EXPECT_NE(client->config_backup("../escape", "invalid"), 0);
     client.reset();
     helper.join();
 

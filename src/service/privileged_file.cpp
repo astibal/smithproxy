@@ -171,7 +171,7 @@ int open_regular_readonly(const std::string& path) {
 bool safe_version(std::string_view value) {
     if(value.empty() || value.size() > 128) return false;
     return std::all_of(value.begin(), value.end(), [](unsigned char c) {
-        return std::isalnum(c) || c == '.' || c == '_' || c == '-';
+        return std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '+';
     });
 }
 

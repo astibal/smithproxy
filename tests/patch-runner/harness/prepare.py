@@ -47,20 +47,15 @@ text = (source/'etc/smithproxy.cfg').read_text()
 # source under test so startup migrations do not rewrite test-only overrides
 # applied below (notably captures.remote.enabled).
 config_schema = os.environ.get('SMITHPROXY_CONFIG_SCHEMA', '')
-config_version = os.environ.get('SMITHPROXY_CONFIG_VERSION', '')
-if not config_schema or not config_version:
-    # Native integration tests invoke this helper directly from the checkout;
-    # standalone labs receive the same values from test-patch.sh.
+config_version = os.environ.get('SMITHPROXY_CONFIG_VERSION', 'test-fixture')
+if not config_schema:
     checkout = pathlib.Path(__file__).resolve().parents[3]
     schema_header = checkout / 'src/service/cfgapi/cfgapi.hpp'
-    version_header = checkout / 'src/main.hpp'
-    if schema_header.is_file() and version_header.is_file():
+    if schema_header.is_file():
         schema_match = re.search(
             r'\bSCHEMA_VERSION\s*=\s*(\d+)\s*;', schema_header.read_text())
-        version_match = re.search(
-            r'#define\s+SMITH_VERSION\s+"([^"]+)"', version_header.read_text())
         config_schema = schema_match.group(1) if schema_match else ''
-        config_version = version_match.group(1) if version_match else ''
+
 if not config_schema.isdigit() or not re.fullmatch(r'[0-9A-Za-z.+_-]+', config_version):
     raise RuntimeError('current configuration schema was not provided by the runner')
 text += (f'\n*_internal_* = {{ version = "{config_version}"; '

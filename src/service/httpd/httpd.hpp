@@ -57,6 +57,7 @@
 #include <ext/lmhpp/include/lmhttpd.hpp>
 #include <nlohmann/json.hpp>
 #include <main.hpp>
+#include <status_build_info.hpp>
 #include <common/display.hpp>
 
 #include <openssl/rand.h>
@@ -378,7 +379,7 @@ class Http_Responder : public lmh::DynamicController {
 
     Callable responder;
     static inline const std::vector<std::pair<std::string, std::string>> Http_Response_Headers  = {
-            { "X-Vendor", "smithproxy " SMITH_VERSION },
+            { "X-Vendor", std::string("smithproxy ") + sx::status_build::smithproxy_version },
             { "Access-Control-Allow-Origin", "*" }
             };
 

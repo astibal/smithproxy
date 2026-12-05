@@ -40,11 +40,6 @@
 #ifndef SMITHPROXY_MAIN_HPP
 #define SMITHPROXY_MAIN_HPP
 
-#define SMITH_VERSION "0.9.32"
-#define SMITH_DEVEL    0
-
-
-
 bool load_config(std::string& config_f, bool reload = false);
 
 #endif //SMITHPROXY_MAIN_HPP

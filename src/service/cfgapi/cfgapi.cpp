@@ -1113,35 +1113,6 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     return false;
 }
 
-bool CfgFactory::upgrade_by_version(std::string const& from) {
-
-    std::cout << "upgrade check: " << from << " -> " << sx::status_build::smithproxy_version  << std::endl;
-
-    if(version_compare(SMITH_VERSION, "0.9.23").value_or(-1) > 0) {
-        return upgrade_to_0_9_23();
-    }
-
-    // Don't use version-based upgrade, unless it's unrelated to configuration file
-    // and needs specific care.
-
-    // Version-based upgrade is deprecated - use schema numbering
-    // which is decoupled from versions.
-
-    return false;
-}
-
-bool CfgFactory::upgrade_to_0_9_23 () {
-
-    std::cout << "upgrade script to 0.9.23" << std::endl;
-
-    if(long long tmp = 0;
-       load_if_exists(CfgFactory::cfg_root()["settings"],
-                      "write_pcap_single_quota", tmp, 0LL)) {
-        traflog::PcapLog::single_instance().stat_bytes_quota = tmp / (1024 * 1024);
-    }
-    return true;
-}
-
 bool CfgFactory::backup_before_upgrade(
     std::string const& previous_version) const {
     try {
@@ -1176,8 +1147,24 @@ bool CfgFactory::save_upgrade() const {
 
 bool CfgFactory::upgrade_and_save() {
 
-    bool do_save = false;
+    auto& root = cfgapi.getRoot();
+    int cfg_schema = 1000;
+    std::string previous_version = "unknown";
 
+    if(root.exists("*_internal_*")) {
+        auto& internal = root["*_internal_*"];
+        load_if_exists_or_keep(internal, "schema", cfg_schema);
+        load_if_exists_or_keep(internal, "version", previous_version);
+    }
+    // Product identity is informational. Only the schema drives migrations.
+    const bool schema_upgrade = cfg_schema < SCHEMA_VERSION;
+    const bool backup_required = schema_upgrade && !config_file_check_only;
+
+    if(backup_required && !backup_before_upgrade(previous_version)) {
+        throw sx::cfg::CfgTarError("cannot back up configuration before schema upgrade");
+    }
+
+    bool do_save = false;
 
 #if ( not defined USE_EXPERIMENT and defined BUILD_RELEASE )
 
@@ -1198,7 +1185,6 @@ bool CfgFactory::upgrade_and_save() {
 
 #endif
 
-
     if(not cfgapi.getRoot().exists("*_internal_*")) {
 
         // versioning first initialization
@@ -1207,17 +1193,14 @@ bool CfgFactory::upgrade_and_save() {
 
         auto& internal = cfgapi.getRoot()["*_internal_*"];
         auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+        v = sx::status_build::smithproxy_version;
 
         internal.add("schema", Setting::TypeInt) = 1000;
-
     }
 
     auto& internal = cfgapi.getRoot()["*_internal_*"];
 
-
-    int our_schema = SCHEMA_VERSION;
-    int cfg_schema = 1000;
+    const int our_schema = SCHEMA_VERSION;
 
     if(not load_if_exists_or_keep(internal, "schema", cfg_schema)) {
         std::cerr << "schema versioning info not found, assuming 1000\n";
@@ -1237,32 +1220,18 @@ bool CfgFactory::upgrade_and_save() {
             internal["schema"] = SCHEMA_VERSION;
             CfgFactory::get()->schema_version = SCHEMA_VERSION;
 
-
             if(num_touches) {
                 log.event(NOT, "New configuration schema %d", our_schema);
-                do_save = true;
             }
+            // Persist schema-only advances too, even if no setting was added.
+            do_save = true;
         }
     }
 
-
-    if(std::string v1; load_if_exists_or_keep(internal, "version", v1)) {
-
-        if (v1 != SMITH_VERSION) {
-            if(!config_file_check_only && !backup_before_upgrade(v1)) {
-                throw sx::cfg::CfgTarError("cannot back up configuration before upgrade");
-            }
-            upgrade_by_version(v1);
-
-            internal["version"] = SMITH_VERSION;
-            do_save = true;
-        }
-    } else {
-
-        // internal section is there, but version is not... hmm.
-
-        auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+    // Keep existing provenance until a real save; a different build alone must
+    // not rewrite configuration or create another migration backup.
+    if(!internal.exists("version")) {
+        internal.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     }
 
     if(do_save) {
@@ -1271,7 +1240,6 @@ bool CfgFactory::upgrade_and_save() {
 
     return false;
 }
-
 
 bool CfgFactory::load_internal() {
 
@@ -4896,28 +4864,12 @@ void CfgFactory::cleanup()
 }
 
 
-void CfgFactory::log_version (bool warn_delay)
-{
+void CfgFactory::log_version() {
+
     _cri("Starting Smithproxy %s", sx::status_build::smithproxy_version);
-    
-    if(SOCLE_DEVEL || SMITH_DEVEL) {
-        _war("");
-        if(SOCLE_DEVEL) {
-            _war("Socle library version %s (dev)", sx::status_build::socle_commit);
-        }
 #ifdef SOCLE_MEM_PROFILE
-        _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
+    _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
 #endif
-        if(SMITH_DEVEL) {
-            _war("Smithproxy version %s (dev)", sx::status_build::smithproxy_version);
-        }        
-        _war("");
-        
-        if(warn_delay) {
-            _war("  ... start will continue in 3 sec.");
-            sleep(3);
-        }
-    }
 }
 
 int CfgFactoryBase::apply_tenant_index(std::string& what, unsigned int const& idx) const {
@@ -6734,7 +6686,7 @@ int save_internal(Config& ex) {
         ex.getRoot().add("*_internal_*", Setting::TypeGroup);
 
     Setting& objects = ex.getRoot()["*_internal_*"];
-    objects.add("version", Setting::TypeString) = SMITH_VERSION;
+    objects.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     objects.add("schema", Setting::TypeInt) = CfgFactory::get()->schema_version;
 
     return 1;
