@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,6 +12,7 @@ inline constexpr int config_schema_version = 1;
 enum class AuthenticationStatus {
     pam_managed,
     denied,
+    password_change_required,
     authenticated,
 };
 
@@ -22,7 +24,9 @@ bool valid_name(std::string_view value);
 struct Administrator {
     std::string name;
     bool enabled = true;
-    std::string password_verifier;
+    // Missing is an explicit initial credential state. It never authenticates
+    // as an empty password and must be replaced before a session is granted.
+    std::optional<std::string> password_verifier;
 
     bool operator==(const Administrator& other) const noexcept;
 };

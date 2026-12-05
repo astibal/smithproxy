@@ -1,4 +1,5 @@
 #include "admin_config_store.hpp"
+#include "password_policy.hpp"
 
 #include <service/cfgapi/cfg_archive.hpp>
 #include <utils/crypto.hpp>
@@ -71,7 +72,13 @@ ChangeResult ConfigStore::create(
         };
     }
 
-    auto verifier = sx::crypto::password_verifier(password);
+    const PasswordPolicy policy;
+    const bool compliant_password =
+        policy.evaluate_candidate(password) == PasswordPolicyStatus::compliant;
+    std::optional<std::string> verifier;
+    if(compliant_password) {
+        verifier = sx::crypto::password_verifier(password);
+    }
     if(!verifier) {
         return {
             ChangeStatus::invalid_password,
@@ -101,7 +108,13 @@ ChangeResult ConfigStore::change_password(
         };
     }
 
-    auto verifier = sx::crypto::password_verifier(password);
+    const PasswordPolicy policy;
+    const bool compliant_password =
+        policy.evaluate_candidate(password) == PasswordPolicyStatus::compliant;
+    std::optional<std::string> verifier;
+    if(compliant_password) {
+        verifier = sx::crypto::password_verifier(password);
+    }
     if(!verifier) {
         return {
             ChangeStatus::invalid_password,

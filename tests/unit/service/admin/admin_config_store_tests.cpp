@@ -71,8 +71,9 @@ TEST_F(AdminConfigStoreTest, CreatesFirstAdministratorWithoutPersistingPlaintext
     const auto config = store().read();
     ASSERT_NE(config.find("alice"), nullptr);
     EXPECT_TRUE(config.find("alice")->enabled);
+    ASSERT_TRUE(config.find("alice")->password_verifier.has_value());
     EXPECT_TRUE(sx::crypto::password_matches(
-        "correct horse battery staple", config.find("alice")->password_verifier));
+        "correct horse battery staple", *config.find("alice")->password_verifier));
     EXPECT_EQ(archive.source->archive().at("admin.cfg").data.find(
                   "correct horse battery staple"), std::string::npos);
 }
@@ -99,7 +100,9 @@ TEST_F(AdminConfigStoreTest, RejectsDuplicateAdministratorWithoutPublishing) {
     const auto config = store().read();
     const auto* administrator = config.find("alice");
     ASSERT_NE(administrator, nullptr);
-    EXPECT_TRUE(sx::crypto::password_matches("first password", administrator->password_verifier));
+    ASSERT_TRUE(administrator->password_verifier.has_value());
+    EXPECT_TRUE(sx::crypto::password_matches(
+        "first password", *administrator->password_verifier));
 }
 
 TEST_F(AdminConfigStoreTest, ChangesPasswordThroughTypedResourceUpdate) {
@@ -113,8 +116,11 @@ TEST_F(AdminConfigStoreTest, ChangesPasswordThroughTypedResourceUpdate) {
     const auto config = store().read();
     const auto* administrator = config.find("alice");
     ASSERT_NE(administrator, nullptr);
-    EXPECT_FALSE(sx::crypto::password_matches("first password", administrator->password_verifier));
-    EXPECT_TRUE(sx::crypto::password_matches("second password", administrator->password_verifier));
+    ASSERT_TRUE(administrator->password_verifier.has_value());
+    EXPECT_FALSE(sx::crypto::password_matches(
+        "first password", *administrator->password_verifier));
+    EXPECT_TRUE(sx::crypto::password_matches(
+        "second password", *administrator->password_verifier));
 }
 
 TEST_F(AdminConfigStoreTest, IdenticalStateChangeDoesNotPublishOrRequireRestart) {

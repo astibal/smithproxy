@@ -29,6 +29,24 @@ TEST(AdminConfig, RoundTripsTypedAdministratorRecords) {
               (sx::admin::Administrator{"disabled-admin", false, second_verifier}));
 }
 
+TEST(AdminConfig, RoundTripsExplicitUnsetCredential) {
+    sx::admin::Admins config;
+    config.upsert({"admin", true, std::nullopt});
+
+    const auto serialized = config.serialize();
+    const auto parsed = sx::admin::Admins::parse(serialized);
+
+    EXPECT_EQ(serialized.find("password_verifier"), std::string::npos);
+    ASSERT_NE(parsed.find("admin"), nullptr);
+    EXPECT_FALSE(parsed.find("admin")->password_verifier.has_value());
+    EXPECT_EQ(
+        parsed.authenticate("admin", ""),
+        sx::admin::AuthenticationStatus::password_change_required);
+    EXPECT_EQ(
+        parsed.authenticate("admin", "arbitrary password"),
+        sx::admin::AuthenticationStatus::password_change_required);
+}
+
 TEST(AdminConfig, UpdatesAndRemovesAdministratorsByStableName) {
     sx::admin::Admins config;
     config.upsert({"admin", true, verifier("initial password")});
@@ -39,7 +57,7 @@ TEST(AdminConfig, UpdatesAndRemovesAdministratorsByStableName) {
     ASSERT_EQ(config.administrators().size(), 1U);
     ASSERT_NE(config.find("admin"), nullptr);
     EXPECT_FALSE(config.find("admin")->enabled);
-    EXPECT_EQ(config.find("admin")->password_verifier, replacement);
+    EXPECT_EQ(config.find("admin")->password_verifier, std::optional{replacement});
     EXPECT_TRUE(config.remove("admin"));
     EXPECT_FALSE(config.remove("admin"));
     EXPECT_EQ(config.find("admin"), nullptr);
@@ -49,12 +67,18 @@ TEST(AdminConfig, AuthenticatesEnabledAdministratorsWithoutLeakingUnknownNames) 
     sx::admin::Admins config;
     config.upsert({"alice", true, verifier("correct password")});
     config.upsert({"disabled", false, verifier("disabled password")});
+    config.upsert({"initial", true, std::nullopt});
+    config.upsert({"disabled-initial", false, std::nullopt});
 
     EXPECT_EQ(config.authenticate("alice", "correct password"),
               sx::admin::AuthenticationStatus::authenticated);
     EXPECT_EQ(config.authenticate("alice", "wrong password"),
               sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(config.authenticate("disabled", "disabled password"),
+              sx::admin::AuthenticationStatus::denied);
+    EXPECT_EQ(config.authenticate("initial", ""),
+              sx::admin::AuthenticationStatus::password_change_required);
+    EXPECT_EQ(config.authenticate("disabled-initial", ""),
               sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(config.authenticate("missing", "correct password"),
               sx::admin::AuthenticationStatus::pam_managed);

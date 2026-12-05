@@ -42,16 +42,23 @@ sx::admin::Administrator parse_administrator(const Setting& setting) {
     require_members(setting, {"name", "enabled", "password_verifier"});
 
     std::string name;
-    std::string verifier;
     bool enabled = true;
     const bool complete = setting.lookupValue("name", name) &&
-        setting.lookupValue("enabled", enabled) &&
-        setting.lookupValue("password_verifier", verifier);
+        setting.lookupValue("enabled", enabled);
     if(!complete) throw std::invalid_argument("administrator entry is incomplete");
     if(!sx::admin::valid_name(name))
         throw std::invalid_argument("administrator name is invalid");
-    if(!sx::crypto::password_verifier_supported(verifier))
-        throw std::invalid_argument("administrator password verifier is invalid");
+
+    std::optional<std::string> verifier;
+    if(setting.exists("password_verifier")) {
+        const auto& verifier_setting = setting["password_verifier"];
+        require_type(
+            verifier_setting, Setting::TypeString,
+            "administrator password verifier");
+        verifier = static_cast<const char*>(verifier_setting);
+        if(!sx::crypto::password_verifier_supported(*verifier))
+            throw std::invalid_argument("administrator password verifier is invalid");
+    }
 
     return {std::move(name), enabled, std::move(verifier)};
 }
@@ -128,8 +135,10 @@ std::string Admins::serialize() const {
         auto& entry = entries.add(Setting::TypeGroup);
         entry.add("name", Setting::TypeString) = administrator.name;
         entry.add("enabled", Setting::TypeBoolean) = administrator.enabled;
-        entry.add("password_verifier", Setting::TypeString) =
-            administrator.password_verifier;
+        if(administrator.password_verifier) {
+            entry.add("password_verifier", Setting::TypeString) =
+                *administrator.password_verifier;
+        }
     }
 
     auto serialized = cfgapi_detail::serialize_config(output);
@@ -152,23 +161,31 @@ AuthenticationStatus Admins::authenticate(
     std::string_view name, std::string_view password) const {
     // Always perform one verifier operation, including unknown and disabled
     // names, so account discovery does not gain a cheap timing distinction.
-    const auto* administrator = valid_name(name) ? find(name) : nullptr;
+    const Administrator* administrator = nullptr;
+    if(valid_name(name)) {
+        administrator = find(name);
+    }
     const bool configured = administrator != nullptr;
     const bool enabled = configured && administrator->enabled;
-    const auto verifier = enabled
-        ? std::string_view(administrator->password_verifier)
-        : std::string_view(fallback_password_verifier());
+    const bool verifier_present = enabled && administrator->password_verifier.has_value();
+    std::string_view verifier = fallback_password_verifier();
+    if(verifier_present) {
+        verifier = *administrator->password_verifier;
+    }
     const bool matches = sx::crypto::password_matches(password, verifier);
     if(!configured) return AuthenticationStatus::pam_managed;
-    return enabled && matches
-        ? AuthenticationStatus::authenticated
-        : AuthenticationStatus::denied;
+    if(!enabled) return AuthenticationStatus::denied;
+    if(!verifier_present) return AuthenticationStatus::password_change_required;
+    if(matches) return AuthenticationStatus::authenticated;
+    return AuthenticationStatus::denied;
 }
 
 void Admins::upsert(Administrator administrator) {
     if(!valid_name(administrator.name))
         throw std::invalid_argument("administrator name is invalid");
-    if(!sx::crypto::password_verifier_supported(administrator.password_verifier))
+    const bool invalid_verifier = administrator.password_verifier &&
+        !sx::crypto::password_verifier_supported(*administrator.password_verifier);
+    if(invalid_verifier)
         throw std::invalid_argument("administrator password verifier is invalid");
 
     const auto found = std::find_if(

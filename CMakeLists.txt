@@ -357,6 +357,7 @@ add_executable(smithproxy
         src/service/cfgapi/cfg_resource_write.cpp
         src/service/admin/admin_config.cpp
         src/service/admin/admin_config_store.cpp
+        src/service/admin/password_policy.cpp
         src/service/admin/access_revocation.cpp
         src/service/admin/cli_session_registry.cpp
         src/service/auth/external_authentication.cpp
@@ -802,6 +803,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/admin_config_tests.cpp
                 src/service/admin/admin_config_store.cpp
                 tests/unit/service/admin/admin_config_store_tests.cpp
+                src/service/admin/password_policy.cpp
+                tests/unit/service/admin/password_policy_tests.cpp
                 src/service/admin/access_revocation.cpp
                 src/service/admin/cli_session_registry.cpp
                 src/service/cmd/cli_handoff.cpp
