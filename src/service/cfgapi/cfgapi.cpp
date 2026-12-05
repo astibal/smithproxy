@@ -54,6 +54,7 @@
 
 #include <socle.hpp>
 #include <main.hpp>
+#include <status_build_info.hpp>
 
 
 #include <service/cfgapi/cfgapi.hpp>
@@ -1114,7 +1115,7 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
 
 bool CfgFactory::upgrade_by_version(std::string const& from) {
 
-    std::cout << "upgrade check: " << from << " -> " << SMITH_VERSION  << std::endl;
+    std::cout << "upgrade check: " << from << " -> " << sx::status_build::smithproxy_version  << std::endl;
 
     if(version_compare(SMITH_VERSION, "0.9.23").value_or(-1) > 0) {
         return upgrade_to_0_9_23();
@@ -4897,18 +4898,18 @@ void CfgFactory::cleanup()
 
 void CfgFactory::log_version (bool warn_delay)
 {
-    _cri("Starting Smithproxy %s (socle %s)", SMITH_VERSION, SOCLE_VERSION);
+    _cri("Starting Smithproxy %s", sx::status_build::smithproxy_version);
     
     if(SOCLE_DEVEL || SMITH_DEVEL) {
         _war("");
         if(SOCLE_DEVEL) {
-            _war("Socle library version %s (dev)", SOCLE_VERSION);
+            _war("Socle library version %s (dev)", sx::status_build::socle_commit);
         }
 #ifdef SOCLE_MEM_PROFILE
         _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
 #endif
         if(SMITH_DEVEL) {
-            _war("Smithproxy version %s (dev)", SMITH_VERSION);
+            _war("Smithproxy version %s (dev)", sx::status_build::smithproxy_version);
         }        
         _war("");
         

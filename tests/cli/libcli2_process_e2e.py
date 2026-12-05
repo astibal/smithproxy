@@ -304,6 +304,8 @@ def main() -> None:
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--port", type=int)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--status-output", type=Path)
+    parser.add_argument("--section", choices=("full", "status"), default="full")
     args = parser.parse_args()
     source = args.source.resolve()
     binary = args.binary.resolve()
@@ -427,10 +429,19 @@ script_profiles = {
             require(cli.command("disable"), ">")
             require(cli.command("en"), "Password:")
             require(cli.command("libcli2-test-password"), "#")
-            require(cli.command_ok("show"), "Version:")
+            require(cli.command_ok("show"), "Build info")
             status_text = cli.command_ok("show status")
-            for field in ("Total sessions:", "OpenSSL:", "Built against:", "ngtcp2:"):
+            if args.status_output:
+                plain_status = ANSI.sub("", status_text).replace("\r", "")
+                start = plain_status.index("Build info")
+                end = plain_status.rfind("\n")
+                args.status_output.write_text(plain_status[start:end].rstrip() + "\n")
+            for field in ("Build info", "Libraries", "Traffic ingress", "Workers", "Runtime",
+                          "Total sessions:", "OpenSSL", "Built with:", "ngtcp2"):
                 require(status_text, field)
+            if args.section == "status":
+                print("PASS: real CLI show/status layout and library details")
+                return
             require(cli.command_ok("execute events clear"), "Events cleared")
             require(cli.command_ok("show event list"), "events cleared by admin")
             require(cli.command_ok("execute kb print"), "Knowledgebase dump:")
@@ -764,7 +775,8 @@ script_profiles = {
             for section, name, _ in named_objects:
                 require(cli.command_ok(f"show config {section}"), name)
             status_text = cli.command_ok("show status")
-            for field in ("Total sessions:", "OpenSSL:", "Built against:", "ngtcp2:"):
+            for field in ("Build info", "Libraries", "Traffic ingress", "Workers", "Runtime",
+                          "Total sessions:", "OpenSSL", "Built with:", "ngtcp2"):
                 require(status_text, field)
             cli.command_ok(f"test webhook http://127.0.0.1:{webhook_port}/stall")
             if not WebhookHandler.stall_started.wait(timeout=3):

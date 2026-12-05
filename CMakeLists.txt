@@ -516,11 +516,15 @@ add_executable(smithproxy
         src/proxy/filters/access_filter.cpp
 )
 
+# Also generate during configuration for consumers other than the main target.
+set(SOURCE_DIR "${PROJECT_SOURCE_DIR}")
+set(OUTPUT_FILE "${PROJECT_BINARY_DIR}/generated/status_build_info.hpp")
+include("${PROJECT_SOURCE_DIR}/cmake/StatusVersion.cmake")
+
 add_custom_target(smithproxy-status-version
         COMMAND ${CMAKE_COMMAND}
             "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
             "-DOUTPUT_FILE=${PROJECT_BINARY_DIR}/generated/status_build_info.hpp"
-            "-DBUILD_CONFIG=$<CONFIG>"
             -P "${PROJECT_SOURCE_DIR}/cmake/StatusVersion.cmake"
         BYPRODUCTS "${PROJECT_BINARY_DIR}/generated/status_build_info.hpp"
         VERBATIM)
