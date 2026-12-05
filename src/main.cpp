@@ -299,6 +299,7 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
     plain.unix_socket_owner = identity->uid;
     plain.unix_socket_group = identity->gid;
     plain.tcp_enabled = console_enabled;
+    plain.filesystem_admitted_unix_peers = true;
 
     if(!config->cli_ssh_enabled) {
         return sx::comm::cli::start_internal_broker(std::move(plain));

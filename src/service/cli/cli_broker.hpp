@@ -30,11 +30,17 @@ struct BrokerConfig {
     std::vector<std::string> allowed_ips{"*"};
     std::string bind_interface;
     std::size_t max_active_sessions = 256;
+    // Public local-console ingress. Filesystem ownership and mode admit the
+    // local client before its ticket/proof is validated.
     std::string unix_socket_path;
     std::vector<uid_t> allowed_unix_uids;
     uid_t unix_socket_owner = static_cast<uid_t>(-1);
     gid_t unix_socket_group = static_cast<gid_t>(-1);
     bool tcp_enabled = true;
+    // When true, successful filesystem admission replaces an explicit UID
+    // allow-list; SO_PEERCRED still requires a live kernel process identity.
+    bool filesystem_admitted_unix_peers = false;
+    // Shared only inside the broker process to authenticate its SSH frontend.
     std::shared_ptr<sx::comm::cli::RotatingComponentCredential> ssh_component_credential;
 };
 
@@ -95,6 +101,8 @@ ExceptionCounters& exception_counters(SharedStats* stats = nullptr) noexcept;
 
 class DuplexRelay {
 public:
+    // Relays both half-duplex directions until EOF, stop, error or idle timeout.
+    // Direction counters observe only bytes successfully forwarded.
     int run(int left, int right, const std::atomic<bool>& stop,
             SharedStats* stats = nullptr,
             std::atomic<std::uint64_t>* bytes_left_to_right = nullptr,
@@ -106,6 +114,8 @@ class BrokerServer {
 public:
     explicit BrokerServer(BrokerConfig config, SharedStats* stats = nullptr)
         : config_(std::move(config)), stats_(stats) {}
+    // Owns listener and worker lifetimes for one broker process. Public Unix
+    // ingress is authenticated before its preamble or payload reaches Core.
     int run(int stop_fd = -1, const std::atomic<bool>* stop = nullptr);
 
 private:
@@ -113,6 +123,7 @@ private:
     SharedStats* stats_ = nullptr;
 };
 
+// Creates a private stream listener used for broker/Core communication.
 int create_unix_listener(const std::string& path);
 SharedStats* create_shared_stats();
 void destroy_shared_stats(SharedStats* stats);
@@ -132,10 +143,12 @@ using CliBrokerServer = sx::comm::stream::BrokerServer;
 using BrokerConfig = sx::comm::stream::BrokerConfig;
 
 // Transport metadata only; it must never grant authentication or privileges.
-enum class Transport : std::uint8_t { telnet = 0, ssh = 1, gui = 2 };
+enum class Transport : std::uint8_t { telnet = 0, ssh = 1, gui = 2, local = 3 };
 
 std::string handshake(Transport transport = Transport::telnet);
 
+// Runs the configured plaintext/local broker and optional SSH frontend under
+// one lifecycle, returning only after every worker has stopped.
 int run_brokers(BrokerConfig config, SshConfig* ssh = nullptr, int stop_fd = -1,
                 sx::comm::stream::SharedStats* stats = nullptr);
 int start_internal_broker(std::uint16_t port, SshConfig* ssh = nullptr);

@@ -8,21 +8,48 @@
 #include <cstring>
 
 #include <nlohmann/json.hpp>
-#include <openssl/crypto.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 namespace sx::comm::cli {
 
+namespace {
+
+// Adds the mutually exclusive SSH-address or local-proof binding that Core
+// will copy into the issued ticket. The binding never authenticates by itself.
+bool add_transport_binding(
+    nlohmann::json& document,
+    const std::string_view remote_address,
+    const std::string_view handoff_proof) {
+    if(!remote_address.empty() && !handoff_proof.empty()) return false;
+    if(!remote_address.empty()) {
+        document["source"] = {
+            {"transport", "ssh"},
+            {"remote_address", remote_address},
+        };
+    }
+    if(!handoff_proof.empty()) {
+        if(!valid_component_proof(handoff_proof)) return false;
+        document["transport"] = "local";
+        document["handoff_proof"] = handoff_proof;
+    }
+    return true;
+}
+
+} // namespace
+
 AuthSocketClient::~AuthSocketClient() { reset(); }
 
+// Builds one bounded authentication request and retains it only until poll()
+// sends the packet. connect() verifies Core's socket owner first.
 bool AuthSocketClient::start(
     const std::string& path,
     const char* username,
     const char* password,
     const uid_t expected_uid,
-    const std::string_view remote_address) {
+    const std::string_view remote_address,
+    const std::string_view handoff_proof) {
     reset();
     if(!connect(path, expected_uid)) return false;
 
@@ -33,11 +60,9 @@ bool AuthSocketClient::start(
         {"username", username},
         {"password", password},
     };
-    if(!remote_address.empty()) {
-        document["source"] = {
-            {"transport", "ssh"},
-            {"remote_address", remote_address},
-        };
+    if(!add_transport_binding(document, remote_address, handoff_proof)) {
+        reset();
+        return false;
     }
 
     auto& secret = document["password"].get_ref<std::string&>();
@@ -47,6 +72,8 @@ bool AuthSocketClient::start(
     return true;
 }
 
+// Advances the one-shot nonblocking exchange. Any malformed or unexpected
+// Core response collapses to unavailable rather than a partially trusted state.
 AuthSocketClient::State AuthSocketClient::poll() {
     if(fd_ < 0 || std::chrono::steady_clock::now() >= deadline_) {
         reset();
@@ -81,12 +108,20 @@ AuthSocketClient::State AuthSocketClient::poll() {
     const auto status = document.value("status", std::string {});
     if(status == "accepted") {
         ticket = document.value("cli_ticket", std::string {});
-        return valid_cli_ticket(ticket) ? State::accepted : State::unavailable;
+        if(valid_cli_ticket(ticket)) return State::accepted;
+        return State::unavailable;
     }
-    return status == "rejected" || status == "throttled"
-        ? State::rejected : State::unavailable;
+    if(status == "throttled") {
+        const auto retry = document.value("retry_after_seconds", 0);
+        if(retry < 0 || retry > 3600) return State::unavailable;
+        retry_after_seconds = static_cast<unsigned>(retry);
+        return State::throttled;
+    }
+    if(status == "rejected") return State::rejected;
+    return State::unavailable;
 }
 
+// Closes transport state and wipes both unsent credentials and issued tickets.
 void AuthSocketClient::reset() {
     if(fd_ >= 0) {
         ::close(fd_);
@@ -95,12 +130,17 @@ void AuthSocketClient::reset() {
     clear_request();
 
     if(!ticket.empty()) {
-        OPENSSL_cleanse(ticket.data(), ticket.size());
+        {
+            sx::crypto::Cleanse cleanse{ticket};
+        }
         ticket.clear();
     }
+    retry_after_seconds = 0;
 }
 
 bool AuthSocketClient::connect(const std::string& path, const uid_t expected_uid) {
+    // Connect only to an absolute Unix path and verify the server's kernel UID
+    // before sending credentials or accepting a ticket.
     sockaddr_un address {};
     const bool valid_path = !path.empty() && path.front() == '/' &&
         path.size() < sizeof(address.sun_path);
@@ -136,8 +176,12 @@ bool AuthSocketClient::retryable() {
 }
 
 void AuthSocketClient::clear_request() {
+    // request_ contains the serialized plaintext password until its packet has
+    // been sent; cleanse the storage before making it reusable.
     if(!request_.empty()) {
-        OPENSSL_cleanse(request_.data(), request_.size());
+        {
+            sx::crypto::Cleanse cleanse{request_};
+        }
         request_.clear();
     }
 }

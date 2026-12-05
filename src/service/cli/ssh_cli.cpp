@@ -376,7 +376,8 @@ struct Session {
         if(result == AuthSocketClient::State::pending) {
             return true;
         }
-        if(result == AuthSocketClient::State::rejected) {
+        if(result == AuthSocketClient::State::rejected ||
+           result == AuthSocketClient::State::throttled) {
             admission.fail(ip, SshClock::now());
         }
         return finish_authentication(result == AuthSocketClient::State::accepted);

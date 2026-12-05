@@ -146,6 +146,7 @@ int main(int argc, char **argv) {
                 options.plain.unix_socket_owner = ::geteuid();
                 options.plain.unix_socket_group = ::getegid();
                 options.plain.allowed_unix_uids = {0, ::geteuid()};
+                options.plain.filesystem_admitted_unix_peers = true;
                 break;
 
             case ssh_auth_socket:

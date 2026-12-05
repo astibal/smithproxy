@@ -1,11 +1,10 @@
 #pragma once
 
-#include <chrono>
 #include <string>
-#include <string_view>
-#include <vector>
 #include <service/cli/cli_broker.hpp>
 
+// Authenticated identity and transport provenance established before the CLI
+// parser sees any terminal input. An empty identity denotes legacy plaintext.
 struct CliSessionMetadata {
     std::string authenticated_user;
     std::string source;
@@ -13,9 +12,17 @@ struct CliSessionMetadata {
     sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
 };
 
+// Central privilege predicate used when constructing CLI configuration access.
+inline bool cli_session_is_authenticated_administrator(
+    const CliSessionMetadata& metadata) {
+    return !metadata.authenticated_user.empty();
+}
+
 class CliSession {
 public:
+    // Owns one accepted descriptor for the lifetime of its CLI worker.
     explicit CliSession(int fd, CliSessionMetadata metadata = {});
+    // Runs the CLI loop synchronously and returns after disconnect/revocation.
     void run();
 
 private:
@@ -25,17 +32,3 @@ private:
 
 void cli_loop(int listener_fd);
 std::string cli_id();
-
-struct AdministratorCliSessionSnapshot {
-    std::string administrator;
-    std::string source;
-    std::string broker;
-    sx::comm::cli::Transport transport;
-    std::chrono::system_clock::time_point connected_at;
-};
-
-// Copy non-secret metadata for authenticated administrator CLI sessions.
-std::vector<AdministratorCliSessionSnapshot> administrator_cli_sessions();
-
-// Disconnect active authenticated CLI sessions owned by an administrator.
-std::size_t revoke_administrator_cli_sessions(std::string_view administrator);

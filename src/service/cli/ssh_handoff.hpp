@@ -27,6 +27,7 @@ namespace sx::comm::cli {
 // and the public listener. Core consumes the ticket and retains its identity.
 inline constexpr std::array<char, 8> ssh_handoff_magic{'\0', 'S', 'X', 'S', 'S', 'H', '1', '\n'};
 inline constexpr std::array<char, 8> gui_handoff_magic{'\0', 'S', 'X', 'G', 'U', 'I', '1', '\n'};
+inline constexpr std::array<char, 8> local_handoff_magic{'\0', 'S', 'X', 'L', 'O', 'C', '1', '\n'};
 inline constexpr std::string_view handoff_ack = "SXAUTH1\n";
 inline constexpr std::size_t cli_ticket_bytes = 32;
 inline constexpr std::size_t cli_ticket_size = cli_ticket_bytes * 2;
@@ -34,9 +35,9 @@ inline constexpr std::size_t component_proof_size = 64;
 inline constexpr std::size_t public_handoff_size =
     ssh_handoff_magic.size() + component_proof_size + cli_ticket_size;
 inline constexpr std::size_t internal_handoff_size =
-    sizeof(std::uint32_t) + component_proof_size + cli_ticket_size;
+    sizeof(std::uint32_t) * 2U + component_proof_size + cli_ticket_size;
 
-enum class HandoffComponent : std::uint8_t { gui = 1, ssh = 2 };
+enum class HandoffComponent : std::uint8_t { gui = 1, ssh = 2, local = 3 };
 
 // Wire-format check only: authenticity, expiry and single use are checked in Core.
 inline bool valid_cli_ticket(std::string_view value) {
@@ -169,6 +170,34 @@ inline bool receive_exact(int fd, char* data, std::size_t size, int timeout_ms) 
         if(count <= 0) {
             return false;
         }
+        offset += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+// Writes one complete bootstrap field under a single deadline. This is used
+// only before terminal relay starts, so partial success is always failure.
+inline bool send_exact(int fd, const char* data, std::size_t size, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::size_t offset = 0;
+    while(offset < size) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if(remaining <= decltype(remaining)::zero()) return false;
+
+        const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+        pollfd descriptor{fd, POLLOUT, 0};
+        const int ready = ::poll(&descriptor, 1, static_cast<int>(timeout));
+        if(ready < 0 && errno == EINTR) continue;
+        if(ready <= 0 || !(descriptor.revents & POLLOUT)) return false;
+
+        const auto count = ::send(
+            fd, data + offset, size - offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if(count < 0) {
+            const bool would_block = errno == EAGAIN || errno == EWOULDBLOCK;
+            const bool interrupted = errno == EINTR;
+            if(would_block || interrupted) continue;
+        }
+        if(count <= 0) return false;
         offset += static_cast<std::size_t>(count);
     }
     return true;

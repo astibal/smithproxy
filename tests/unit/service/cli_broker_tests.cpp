@@ -354,9 +354,9 @@ TEST(CliBrokerTest, PublicUnixGuiHandoffRelaysWhileTcpConsoleIsDisabled) {
     ASSERT_TRUE(sx::comm::cli::receive_exact(
         core, handoff.data(), handoff.size(), 1000));
     EXPECT_EQ(std::string_view(
-        handoff.data() + sizeof(std::uint32_t), proof.size()), proof);
+        handoff.data() + sizeof(std::uint32_t) * 2U, proof.size()), proof);
     EXPECT_EQ(std::string_view(
-        handoff.data() + sizeof(std::uint32_t) + proof.size(), ticket.size()), ticket);
+        handoff.data() + sizeof(std::uint32_t) * 2U + proof.size(), ticket.size()), ticket);
     const auto ack = sx::comm::cli::handoff_ack;
     ASSERT_EQ(::send(core, ack.data(), ack.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(ack.size()));
@@ -383,6 +383,60 @@ TEST(CliBrokerTest, PublicUnixGuiHandoffRelaysWhileTcpConsoleIsDisabled) {
     ::close(client);
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_FALSE(std::filesystem::exists(socket_path));
+    EXPECT_EQ(::rmdir(directory), 0);
+}
+
+TEST(CliBrokerTest, PublicUnixLocalHandoffForwardsFreshPeerIdentity) {
+    char directory_template[] = "./smithproxy-cli-local-test-XXXXXX";
+    char* directory = ::mkdtemp(directory_template);
+    ASSERT_NE(directory, nullptr);
+    const std::string socket_path = std::string(directory) + "/cli.sock";
+    const auto port = unused_loopback_port();
+    ASSERT_NE(port, 0);
+    ASSERT_EQ(sx::comm::cli::start_internal_broker(
+        port, socket_path, ::geteuid(), ::getegid(), false), 0);
+
+    const int client = connect_unix_socket(socket_path);
+    ASSERT_GE(client, 0);
+    const std::string proof(sx::comm::cli::component_proof_size, 'a');
+    const std::string ticket(sx::comm::cli::cli_ticket_size, 'b');
+    const auto& magic = sx::comm::cli::local_handoff_magic;
+    const std::string request =
+        std::string(magic.data(), magic.size()) + proof + ticket;
+    ASSERT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+
+    const int listener = sx::comm::cli::ingress_fd();
+    ASSERT_GE(listener, 0);
+    const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    ASSERT_GE(core, 0);
+    sx::comm::cli::Transport transport;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
+    EXPECT_EQ(transport, sx::comm::cli::Transport::local);
+
+    std::array<char, sx::comm::cli::internal_handoff_size> handoff {};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(
+        core, handoff.data(), handoff.size(), 1000));
+    std::uint32_t uid = 0;
+    std::uint32_t pid = 0;
+    std::memcpy(&uid, handoff.data(), sizeof(uid));
+    std::memcpy(&pid, handoff.data() + sizeof(uid), sizeof(pid));
+    EXPECT_EQ(ntohl(uid), ::geteuid());
+    EXPECT_EQ(ntohl(pid), static_cast<std::uint32_t>(::getpid()));
+    EXPECT_EQ(std::string_view(
+        handoff.data() + sizeof(uid) + sizeof(pid), proof.size()), proof);
+
+    const auto ack = sx::comm::cli::handoff_ack;
+    ASSERT_TRUE(sx::comm::cli::send_exact(
+        core, ack.data(), ack.size(), 1000));
+    std::array<char, sx::comm::cli::handoff_ack.size()> response {};
+    ASSERT_TRUE(sx::comm::cli::receive_exact(
+        client, response.data(), response.size(), 1000));
+
+    ::close(core);
+    ::close(listener);
+    ::close(client);
+    EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_EQ(::rmdir(directory), 0);
 }
 
@@ -445,7 +499,7 @@ TEST(CliBrokerTest, InternalIngressAcceptsBrokerPidAndRejectsOtherProcess) {
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
 }
 
-TEST(CliBrokerTest, PublicUnixSocketRejectsForeignUidAfterConnect) {
+TEST(CliBrokerTest, FilesystemAdmittedForeignUidStillNeedsValidHandoff) {
     if(::geteuid() != 0) {
         GTEST_SKIP() << "dropping privileges requires root";
     }
@@ -476,7 +530,7 @@ TEST(CliBrokerTest, PublicUnixSocketRejectsForeignUidAfterConnect) {
         const int client = connect_unix_socket(socket_path);
         if(client < 0) ::_exit(3);
 
-        static constexpr std::string_view payload = "untrusted command\n";
+        static constexpr std::string_view payload = "terminal bytes before authentication\n";
         const ssize_t sent = ::send(
             client, payload.data(), payload.size(), MSG_NOSIGNAL);
         if(sent < 0 && errno != EPIPE && errno != ECONNRESET) ::_exit(4);
@@ -487,7 +541,8 @@ TEST(CliBrokerTest, PublicUnixSocketRejectsForeignUidAfterConnect) {
         const bool connection_reset = received < 0 && errno == ECONNRESET;
         const bool rejected = closed_cleanly || connection_reset;
         ::close(client);
-        ::_exit(rejected ? EXIT_SUCCESS : 5);
+        if(!rejected) ::_exit(5);
+        ::_exit(EXIT_SUCCESS);
     }
 
     int status = 0;
@@ -510,7 +565,7 @@ TEST(CliBrokerTest, PublicUnixSocketRejectsForeignUidAfterConnect) {
     ASSERT_GE(listener, 0);
     pollfd core_listener {listener, POLLIN, 0};
     ASSERT_EQ(::poll(&core_listener, 1, 100), 0)
-        << "an unauthorized peer reached the CLI core";
+        << "an unauthenticated peer reached the CLI core";
     ::close(listener);
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
     EXPECT_FALSE(std::filesystem::exists(socket_path));
@@ -628,7 +683,8 @@ TEST(CliBrokerTest, ExternalBrokerUsesFilesystemCommSocket) {
     if(child == 0) {
         sx::comm::cli::CliBrokerServer server(
             {"127.0.0.1", port, path, sx::comm::cli::handshake(), {"*"}, {}, 256});
-        ::_exit(server.run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+        if(server.run() != 0) ::_exit(EXIT_FAILURE);
+        ::_exit(EXIT_SUCCESS);
     }
     const int tcp = connect_loopback(port);
     ASSERT_GE(tcp, 0);
@@ -706,7 +762,8 @@ TEST_F(CliHandshakeTest, LegacyReaderRejectsSshInsteadOfEnablingTelnet) {
 
 TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata) {
     using sx::comm::cli::Transport;
-    for(const auto type : {Transport::telnet, Transport::ssh, Transport::gui}) {
+    for(const auto type : {
+            Transport::telnet, Transport::ssh, Transport::gui, Transport::local}) {
         const auto valid = sx::comm::cli::handshake(type);
         for(std::size_t index = 0; index < valid.size(); ++index) {
             for(unsigned byte = 0; byte < 256; ++byte) {

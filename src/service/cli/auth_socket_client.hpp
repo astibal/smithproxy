@@ -14,6 +14,7 @@ public:
         pending,
         accepted,
         rejected,
+        throttled,
         unavailable,
     };
 
@@ -29,7 +30,8 @@ public:
         const char* username,
         const char* password,
         uid_t expected_uid,
-        std::string_view remote_address = {});
+        std::string_view remote_address = {},
+        std::string_view handoff_proof = {});
 
     // Advances nonblocking I/O and returns the current authentication outcome.
     State poll();
@@ -38,6 +40,7 @@ public:
     void reset();
 
     std::string ticket;
+    unsigned retry_after_seconds {0};
 
 private:
     bool connect(const std::string& path, uid_t expected_uid);

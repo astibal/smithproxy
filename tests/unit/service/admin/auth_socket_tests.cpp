@@ -336,15 +336,15 @@ TEST(CliTickets, BoundUidSingleUseAndDeadline) {
     sx::admin::CliTickets tickets([&now] { return now; });
     const auto token = tickets.issue(1000, {"alice"});
     ASSERT_TRUE(token);
-    EXPECT_FALSE(tickets.consume(*token, 1001));
-    const auto identity = tickets.consume(*token, 1000);
+    EXPECT_FALSE(tickets.redeem_ticket(*token, 1001));
+    const auto identity = tickets.redeem_ticket(*token, 1000);
     ASSERT_TRUE(identity);
     EXPECT_EQ(identity->username, "alice");
-    EXPECT_FALSE(tickets.consume(*token, 1000));
+    EXPECT_FALSE(tickets.redeem_ticket(*token, 1000));
     const auto expired = tickets.issue(1000, {"alice"});
     ASSERT_TRUE(expired);
     now += std::chrono::seconds(30);
-    EXPECT_FALSE(tickets.consume(*expired, 1000));
+    EXPECT_FALSE(tickets.redeem_ticket(*expired, 1000));
 }
 
 TEST(CliTickets, ComponentBindingPreventsCrossFrontendUse) {
@@ -354,14 +354,43 @@ TEST(CliTickets, ComponentBindingPreventsCrossFrontendUse) {
         std::nullopt,
         {"alice"});
     ASSERT_TRUE(token);
-    EXPECT_FALSE(tickets.consume(
+    EXPECT_FALSE(tickets.redeem_ticket(
         *token, sx::comm::cli::HandoffComponent::ssh, 1000));
-    const auto identity = tickets.consume(
+    const auto identity = tickets.redeem_ticket(
         *token, sx::comm::cli::HandoffComponent::gui, std::nullopt);
     ASSERT_TRUE(identity);
     EXPECT_EQ(identity->username, "alice");
-    EXPECT_FALSE(tickets.consume(
+    EXPECT_FALSE(tickets.redeem_ticket(
         *token, sx::comm::cli::HandoffComponent::gui, std::nullopt));
+}
+
+TEST(CliTickets, LocalBindingRequiresUidPidProofAndTransport) {
+    sx::admin::CliTickets tickets;
+    const std::string proof(sx::comm::cli::component_proof_size, 'a');
+    const auto token = tickets.issue(
+        sx::comm::cli::HandoffComponent::local,
+        1000,
+        4242,
+        proof,
+        {"alice"});
+    ASSERT_TRUE(token);
+
+    EXPECT_FALSE(tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::ssh, 1000, 4242, proof));
+    EXPECT_FALSE(tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::local, 1001, 4242, proof));
+    EXPECT_FALSE(tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::local, 1000, 4243, proof));
+    EXPECT_FALSE(tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::local, 1000, 4242,
+        std::string(proof.size(), 'b')));
+
+    const auto identity = tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::local, 1000, 4242, proof);
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+    EXPECT_FALSE(tickets.redeem_ticket(
+        *token, sx::comm::cli::HandoffComponent::local, 1000, 4242, proof));
 }
 
 TEST(CliTickets, CapacityIsBoundedAndExpiredTicketsAreReclaimed) {
@@ -383,8 +412,8 @@ TEST(CliTickets, RevokesOnlyTicketsForSelectedAdministrator) {
     ASSERT_TRUE(bob);
 
     EXPECT_EQ(tickets.revoke("alice"), 1U);
-    EXPECT_FALSE(tickets.consume(*alice, 1000));
-    EXPECT_TRUE(tickets.consume(*bob, 1000));
+    EXPECT_FALSE(tickets.redeem_ticket(*alice, 1000));
+    EXPECT_TRUE(tickets.redeem_ticket(*bob, 1000));
 }
 
 TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
@@ -407,8 +436,70 @@ TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
     const auto accepted = exchange_payload(R"({"version":1,"operation":"authenticate","purpose":"cli","username":"alice","password":"correct"})");
     ASSERT_EQ(accepted.at("status"), "accepted");
     const auto ticket = accepted.at("cli_ticket").get<std::string>();
-    const auto identity = sx::admin::CliTickets::instance().consume(ticket, ::geteuid());
+    const auto identity = sx::admin::CliTickets::instance().redeem_ticket(ticket, ::geteuid());
     ASSERT_TRUE(identity);
     EXPECT_EQ(identity->username, "alice");
-    EXPECT_FALSE(sx::admin::CliTickets::instance().consume(ticket, ::geteuid()));
+    EXPECT_FALSE(sx::admin::CliTickets::instance().redeem_ticket(ticket, ::geteuid()));
+}
+
+TEST_F(AdminAuthSocketTest, LocalCliTicketBindsKernelIdentityAndEphemeralProof) {
+    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto password) {
+        if(password != "correct") {
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::rejected, {}, {}, false};
+        }
+        return sx::admin::LoginResult{
+            sx::admin::LoginStatus::accepted, "alice", "password", true,
+        };
+    });
+    ASSERT_TRUE(server.start());
+
+    const std::string proof(sx::comm::cli::component_proof_size, 'a');
+    const auto accepted = exchange({
+        {"version", 1},
+        {"operation", "authenticate"},
+        {"purpose", "cli"},
+        {"transport", "local"},
+        {"handoff_proof", proof},
+        {"username", "alice"},
+        {"password", "correct"},
+    });
+    ASSERT_EQ(accepted.at("status"), "accepted");
+    const auto ticket = accepted.at("cli_ticket").get<std::string>();
+
+    EXPECT_FALSE(sx::admin::CliTickets::instance().redeem_ticket(
+        ticket, sx::comm::cli::HandoffComponent::local,
+        ::geteuid(), ::getpid() + 1, proof));
+    const auto identity = sx::admin::CliTickets::instance().redeem_ticket(
+        ticket, sx::comm::cli::HandoffComponent::local,
+        ::geteuid(), ::getpid(), proof);
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+}
+
+TEST_F(AdminAuthSocketTest, RejectsMalformedLocalBindingBeforePasswordVerification) {
+    std::size_t authentication_calls = 0;
+    sx::admin::AuthSocket server(socket_path_, [&](auto, auto, auto) {
+        ++authentication_calls;
+        return sx::admin::LoginResult{
+            sx::admin::LoginStatus::accepted, "alice", "password", true};
+    });
+    ASSERT_TRUE(server.start());
+
+    for(const auto& proof : {
+            std::string{},
+            std::string(sx::comm::cli::component_proof_size - 1U, 'a'),
+            std::string(sx::comm::cli::component_proof_size, 'g')}) {
+        const auto response = exchange({
+            {"version", 1},
+            {"operation", "authenticate"},
+            {"purpose", "cli"},
+            {"transport", "local"},
+            {"handoff_proof", proof},
+            {"username", "alice"},
+            {"password", "correct"},
+        });
+        EXPECT_EQ(response.at("status"), "invalid_request");
+    }
+    EXPECT_EQ(authentication_calls, 0U);
 }

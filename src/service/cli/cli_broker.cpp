@@ -1,5 +1,6 @@
 #include <service/cli/ssh_handoff.hpp>
 #include <service/cli/cli_broker.hpp>
+#include <utils/crypto.hpp>
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,7 @@ namespace {
 constexpr std::array<char, 8> cli_handshake{'S', 'C', 'C', 'L', 1, 0, 0, 0};
 constexpr std::array<char, 8> ssh_cli_handshake{'S', 'C', 'C', 'L', 2, 1, 0, 0};
 constexpr std::array<char, 8> gui_cli_handshake{'S', 'C', 'C', 'L', 3, 2, 0, 0};
+constexpr std::array<char, 8> local_cli_handshake{'S', 'C', 'C', 'L', 4, 3, 0, 0};
 std::mutex state_mutex;
 int core_listener = -1;
 int broker_control = -1;
@@ -40,6 +42,8 @@ std::thread broker_monitor;
 std::function<void()> internal_failure_handler;
 sx::comm::stream::SharedStats *shared_stats = nullptr;
 
+// Convert a configured path into the exact sockaddr length required for either
+// a filesystem or Linux abstract Unix socket.
 int unix_address(const std::string &path, sockaddr_un &address, socklen_t &length) {
     if(path.empty()) {
         errno = EINVAL;
@@ -119,51 +123,91 @@ int connect_unix(const std::string &path) {
     return fd;
 }
 
+// Identify the frontend from its fixed wire magic before reading any fields as
+// credentials. Unknown values fail without a default transport.
+std::optional<sx::comm::cli::Transport> handoff_transport(
+    const std::array<char, sx::comm::cli::public_handoff_size>& request) {
+    const bool ssh = std::equal(
+        sx::comm::cli::ssh_handoff_magic.begin(),
+        sx::comm::cli::ssh_handoff_magic.end(),
+        request.begin());
+    if(ssh) return sx::comm::cli::Transport::ssh;
+
+    const bool gui = std::equal(
+        sx::comm::cli::gui_handoff_magic.begin(),
+        sx::comm::cli::gui_handoff_magic.end(),
+        request.begin());
+    if(gui) return sx::comm::cli::Transport::gui;
+
+    const bool local = std::equal(
+        sx::comm::cli::local_handoff_magic.begin(),
+        sx::comm::cli::local_handoff_magic.end(),
+        request.begin());
+    if(local) return sx::comm::cli::Transport::local;
+
+    return std::nullopt;
+}
+
+// SSH has an additional broker-process credential. GUI and local proofs are
+// bound to their Core-issued ticket and receive their final validation there.
+bool component_proof_valid(
+    const sx::comm::cli::Transport transport,
+    const std::string_view proof,
+    const std::shared_ptr<sx::comm::cli::RotatingComponentCredential>& ssh_credential) {
+    if(transport != sx::comm::cli::Transport::ssh) return true;
+    return ssh_credential && ssh_credential->accepts(proof);
+}
+
 // Authenticate every public Unix CLI connection before Core receives terminal
-// bytes. SSH proof is checked here against the process-local rotating secret;
-// GUI proof is forwarded for validation against Core's runtime credentials.
+// bytes, then build the broker-to-Core preamble from validated fields and
+// kernel-owned peer credentials.
 bool public_cli_preamble(
     const int client,
     const std::shared_ptr<sx::comm::cli::RotatingComponentCredential>& ssh_credential,
     std::string& preamble) {
     std::array<char, sx::comm::cli::public_handoff_size> request{};
+    sx::crypto::Cleanse request_cleanse{request};
     if(!sx::comm::cli::receive_exact(client, request.data(), request.size(), 1000)) {
         return false;
     }
-    const auto magic_size = sx::comm::cli::ssh_handoff_magic.size();
-    const bool ssh = std::equal(
-        sx::comm::cli::ssh_handoff_magic.begin(),
-        sx::comm::cli::ssh_handoff_magic.end(), request.begin());
-    const bool gui = std::equal(
-        sx::comm::cli::gui_handoff_magic.begin(),
-        sx::comm::cli::gui_handoff_magic.end(), request.begin());
-    if(!ssh && !gui) return false;
 
+    const auto transport = handoff_transport(request);
+    if(!transport) return false;
+
+    const auto magic_size = sx::comm::cli::ssh_handoff_magic.size();
     const std::string_view proof(
-        request.data() + magic_size, sx::comm::cli::component_proof_size);
+        request.data() + magic_size,
+        sx::comm::cli::component_proof_size);
     const std::string_view ticket(
         request.data() + magic_size + sx::comm::cli::component_proof_size,
         sx::comm::cli::cli_ticket_size);
+
     const bool valid_fields = sx::comm::cli::valid_component_proof(proof) &&
         sx::comm::cli::valid_cli_ticket(ticket);
-    const bool component_valid = gui ||
-        (ssh_credential && ssh_credential->accepts(proof));
+    const bool component_valid = component_proof_valid(
+        *transport,
+        proof,
+        ssh_credential);
     if(!valid_fields || !component_valid) return false;
 
     ucred peer{};
     socklen_t peer_size = sizeof(peer);
-    if(::getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
-       peer_size != sizeof(peer)) {
+    const bool peer_known = ::getsockopt(
+        client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) == 0 &&
+        peer_size == sizeof(peer);
+    if(!peer_known || peer.pid <= 0) {
         return false;
     }
+
     const std::uint32_t uid = htonl(peer.uid);
-    const auto transport = ssh
-        ? sx::comm::cli::Transport::ssh
-        : sx::comm::cli::Transport::gui;
-    preamble = sx::comm::cli::handshake(transport);
+    const std::uint32_t pid = htonl(static_cast<std::uint32_t>(peer.pid));
+
+    preamble = sx::comm::cli::handshake(*transport);
     preamble.append(reinterpret_cast<const char*>(&uid), sizeof(uid));
+    preamble.append(reinterpret_cast<const char*>(&pid), sizeof(pid));
     preamble.append(proof);
     preamble.append(ticket);
+
     return true;
 }
 
@@ -265,6 +309,8 @@ int make_public_unix_listener(const sx::comm::stream::BrokerConfig& config) {
         return -1;
     }
 
+    // Reclaim only a stale socket owned by the configured service identity.
+    // Never unlink an active endpoint or an unexpected filesystem object.
     struct stat existing {};
     if(::lstat(config.unix_socket_path.c_str(), &existing) == 0) {
         const bool expected_owner = config.unix_socket_owner == static_cast<uid_t>(-1) ||
@@ -309,6 +355,8 @@ bool unix_socket_peer_allowed(
        size != sizeof(peer)) {
         return false;
     }
+    if(peer.pid <= 0) return false;
+    if(config.filesystem_admitted_unix_peers) return true;
     return sx::comm::stream::unix_peer_allowed(
         peer.pid, peer.uid, config.allowed_unix_uids);
 }
@@ -420,6 +468,8 @@ int create_unix_listener(const std::string& path) { return make_unix_listener(pa
 int DuplexRelay::run(int left, int right, const std::atomic<bool> &stop, SharedStats *stats,
                      std::atomic<std::uint64_t> *bytes_left_to_right,
                      std::atomic<std::uint64_t> *bytes_right_to_left, int idle_timeout_ms) const {
+    // Each direction owns one bounded pending buffer. Reads pause until that
+    // buffer is drained, providing backpressure without unbounded allocation.
     struct Direction {
         int source;
         int destination;
@@ -569,6 +619,8 @@ int DuplexRelay::run(int left, int right, const std::atomic<bool> &stop, SharedS
 }
 
 int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
+    // Listener setup is all-or-nothing. Once published, the filesystem socket
+    // remains owned by this scope and is removed on every normal exit path.
     broker_stop.store(false, std::memory_order_relaxed);
     struct sigaction action{};
     action.sa_handler = request_stop;
@@ -587,6 +639,8 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
         errno = saved;
         return -1;
     }
+    // Workers are joined by the broker thread. The done flag permits prompt
+    // reaping without detaching threads that still borrow broker state.
     struct Session {
         std::thread worker;
         std::shared_ptr<std::atomic<bool>> done;
@@ -654,6 +708,8 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
         const bool unix_ready = descriptors[0].revents & POLLIN;
         const bool tcp_ready = descriptors[1].revents & POLLIN;
 
+        // Unix ingress always requires the authenticated handoff. The TCP
+        // exception exists only for the separately configured legacy listener.
         int ready_listener = -1;
         auto ingress_authentication = IngressAuthentication::required;
         if(unix_ready) {
@@ -718,6 +774,8 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
             auto done = std::make_shared<std::atomic<bool>>(false);
             Session session;
             session.done = done;
+            // Authenticate and build the Core preamble inside the worker before
+            // opening the Core connection, so rejected peers send Core no data.
             session.worker =
                 std::thread([client, path = config_.comm_path, preamble = config_.preamble,
                              ssh_credential = config_.ssh_component_credential,
@@ -728,11 +786,24 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
                     try {
                         const bool ingress_ready = authenticate_ingress(
                             ingress_authentication, client, ssh_credential, preamble);
-                        core = ingress_ready ? connect_unix(path) : -1;
-                        if(core >= 0 && (preamble.empty() ||
-                                         write_all(core, preamble.data(), preamble.size()) == 0)) {
+                        if(!ingress_ready) {
+                            if(stats) stats->rejected.fetch_add(1);
+                        }
+                        else {
+                            core = connect_unix(path);
+                        }
+                        bool preamble_forwarded = core >= 0;
+                        {
+                            sx::crypto::Cleanse preamble_cleanse{preamble};
+                            if(preamble_forwarded && !preamble.empty()) {
+                                preamble_forwarded =
+                                    write_all(core, preamble.data(), preamble.size()) == 0;
+                            }
+                        }
+                        preamble.clear();
+                        if(preamble_forwarded) {
                             relay_result = DuplexRelay{}.run(client, core, broker_stop, stats);
-                        } else if(stats) {
+                        } else if(ingress_ready && stats) {
                             stats->core_connect_errors.fetch_add(1);
                         }
                     } catch(...) {
@@ -795,6 +866,8 @@ std::string handshake(Transport transport) {
             return {ssh_cli_handshake.data(), ssh_cli_handshake.size()};
         case Transport::gui:
             return {gui_cli_handshake.data(), gui_cli_handshake.size()};
+        case Transport::local:
+            return {local_cli_handshake.data(), local_cli_handshake.size()};
     }
     return {};
 }
@@ -916,6 +989,7 @@ int start_internal_broker(std::uint16_t port, std::string public_socket_path,
     config.unix_socket_owner = public_socket_owner;
     config.unix_socket_group = public_socket_group;
     config.tcp_enabled = console_enabled;
+    config.filesystem_admitted_unix_peers = true;
     return start_internal_broker(std::move(config));
 }
 
@@ -1094,6 +1168,8 @@ bool receive_handshake(int fd, int timeout_ms, Transport *transport) {
         decoded = Transport::ssh;
     } else if(received == gui_cli_handshake) {
         decoded = Transport::gui;
+    } else if(received == local_cli_handshake) {
+        decoded = Transport::local;
     } else {
         return false;
     }

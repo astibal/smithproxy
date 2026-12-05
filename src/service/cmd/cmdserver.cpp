@@ -1,5 +1,6 @@
 #include "cmdserver.hpp"
 #include "cli_client_tasks.hpp"
+#include "cli_handoff.hpp"
 
 #include "cli_debug_state.hpp"
 #include "cli_socket_io.hpp"
@@ -9,11 +10,7 @@
 #include "libcli2_socket.hpp"
 #include "smith_cli2_commands.hpp"
 
-#include <service/admin/cli_tickets.hpp>
-#include <service/cli/ssh_handoff.hpp>
-#include <service/httpd/httpd.hpp>
-#include <arpa/inet.h>
-#include <cstring>
+#include <service/admin/cli_session_registry.hpp>
 
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
@@ -30,66 +27,16 @@
 #include <utils/str.hpp>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <chrono>
 #include <cerrno>
-#include <cstring>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
-
-struct ActiveAdministratorSession {
-    std::string administrator;
-    std::string source;
-    std::string broker;
-    sx::comm::cli::Transport transport;
-    std::chrono::system_clock::time_point connected_at;
-    int socket {-1};
-};
-
-std::mutex active_administrator_sessions_lock;
-std::vector<ActiveAdministratorSession> active_administrator_sessions;
-
-class ActiveAdministratorSessionRegistration {
-public:
-    ActiveAdministratorSessionRegistration(
-        const CliSessionMetadata& metadata,
-        int socket)
-        : administrator_(metadata.authenticated_user), socket_(socket) {
-        if(administrator_.empty()) return;
-        const auto guard = std::scoped_lock(active_administrator_sessions_lock);
-        active_administrator_sessions.push_back({
-            administrator_,
-            metadata.source,
-            metadata.broker,
-            metadata.transport,
-            std::chrono::system_clock::now(),
-            socket_,
-        });
-    }
-
-    ~ActiveAdministratorSessionRegistration() {
-        if(administrator_.empty()) return;
-        const auto guard = std::scoped_lock(active_administrator_sessions_lock);
-        const auto removed = std::remove_if(
-            active_administrator_sessions.begin(),
-            active_administrator_sessions.end(),
-            [this](const auto& session) {
-                return session.socket == socket_ &&
-                    session.administrator == administrator_;
-            });
-        active_administrator_sessions.erase(
-            removed, active_administrator_sessions.end());
-    }
-
-private:
-    std::string administrator_;
-    int socket_ {-1};
-};
 
 struct CliGlobals {
     static std::string create_hostname() {
@@ -185,11 +132,6 @@ int regular(libcli2::Context& context) {
     return 0;
 }
 
-struct HandoffContext {
-    sx::comm::cli::HandoffComponent component;
-    std::optional<uid_t> bound_uid;
-};
-
 struct CliTransportContext {
     const char* broker;
     bool requires_authenticated_handoff;
@@ -204,56 +146,10 @@ std::optional<CliTransportContext> cli_transport_context(
             return CliTransportContext{"GUI broker", true};
         case sx::comm::cli::Transport::ssh:
             return CliTransportContext{"SSH broker", true};
+        case sx::comm::cli::Transport::local:
+            return CliTransportContext{"local broker", true};
     }
     return std::nullopt;
-}
-
-std::optional<HandoffContext> handoff_context(
-    const sx::comm::cli::Transport transport,
-    const std::string_view proof,
-    const uid_t peer_uid) {
-    switch(transport) {
-        case sx::comm::cli::Transport::gui:
-            if(sx::webserver::HttpSessions::has_gui_runtime_proof(proof)) {
-                return HandoffContext{
-                    sx::comm::cli::HandoffComponent::gui, std::nullopt};
-            }
-            break;
-        case sx::comm::cli::Transport::ssh:
-            return HandoffContext{
-                sx::comm::cli::HandoffComponent::ssh, peer_uid};
-        case sx::comm::cli::Transport::telnet:
-            break;
-    }
-    return std::nullopt;
-}
-
-// Complete an authenticated public-Unix handoff after its transport header was
-// decoded. GUI proves its current runtime credential to Core; SSH proof was
-// already checked by the broker. The component-bound ticket supplies identity.
-bool accept_cli_handoff(int client, CliSessionMetadata& metadata) {
-    std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
-    if(!sx::comm::cli::receive_exact(client, handoff.data(), handoff.size(), 1000)) {
-        return false;
-    }
-    std::uint32_t uid = 0;
-    std::memcpy(&uid, handoff.data(), sizeof(uid));
-    const std::string_view proof(
-        handoff.data() + sizeof(uid), sx::comm::cli::component_proof_size);
-    const std::string ticket(
-        handoff.data() + sizeof(uid) + sx::comm::cli::component_proof_size,
-        sx::comm::cli::cli_ticket_size);
-    const auto context = handoff_context(metadata.transport, proof, ntohl(uid));
-    if(!context) return false;
-
-    const auto identity = sx::admin::CliTickets::instance().consume(
-        ticket, context->component, context->bound_uid);
-    if(!identity) {
-        return false;
-    }
-    metadata.authenticated_user = identity->username;
-    const auto ack = sx::comm::cli::handoff_ack;
-    return ::send(client, ack.data(), ack.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(ack.size());
 }
 
 void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
@@ -263,7 +159,9 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
                                     string_error().c_str());
         return;
     }
-    ActiveAdministratorSessionRegistration active_session(metadata, client_socket);
+    sx::admin::AdministratorCliSessionRegistration active_session(
+        metadata.authenticated_user, metadata.source, metadata.broker,
+        metadata.transport, client_socket);
     std::string admin_group;
     std::string enable_password;
     {
@@ -288,11 +186,11 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.telnet = metadata.transport == sx::comm::cli::Transport::telnet;
     options.banner = "--==[ Smithproxy command line utility ]==--";
     options.enable_password = std::move(enable_password);
+    const bool authenticated_administrator =
+        cli_session_is_authenticated_administrator(metadata);
     options.config_access = make_smithproxy_config_access(
-        cli_id(), !metadata.authenticated_user.empty());
+        cli_id(), authenticated_administrator);
     if(CfgFactory::get()->using_native_archive()) {
-        const bool authenticated_administrator =
-            !metadata.authenticated_user.empty();
         options.config_documents.push_back(
             make_admin_config_document(authenticated_administrator));
         options.config_documents.push_back(
@@ -304,7 +202,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
         register_smithproxy_cli2_commands(cli, cli_id());
     };
 #ifdef USE_PAM
-    if (metadata.authenticated_user.empty() && !admin_group.empty()) {
+    if (!authenticated_administrator && !admin_group.empty()) {
         options.authenticate = [admin_group](std::string_view username, std::string_view password) {
             const std::string user(username), pass(password);
             if (!sx::auth::pam_auth_user_pass(user.c_str(), pass.c_str())) return -2;
@@ -324,32 +222,6 @@ std::string cli_id() {
     std::ostringstream value;
     value << "cli-" << std::this_thread::get_id();
     return value.str();
-}
-
-std::size_t revoke_administrator_cli_sessions(std::string_view administrator) {
-    const auto guard = std::scoped_lock(active_administrator_sessions_lock);
-    std::size_t revoked = 0;
-    for(const auto& session : active_administrator_sessions) {
-        if(session.administrator != administrator) continue;
-        if(::shutdown(session.socket, SHUT_RDWR) == 0) ++revoked;
-    }
-    return revoked;
-}
-
-std::vector<AdministratorCliSessionSnapshot> administrator_cli_sessions() {
-    const auto guard = std::scoped_lock(active_administrator_sessions_lock);
-    std::vector<AdministratorCliSessionSnapshot> result;
-    result.reserve(active_administrator_sessions.size());
-    for(const auto& session : active_administrator_sessions) {
-        result.push_back({
-            session.administrator,
-            session.source,
-            session.broker,
-            session.transport,
-            session.connected_at,
-        });
-    }
-    return result;
 }
 
 CliSession::CliSession(int fd, CliSessionMetadata metadata)

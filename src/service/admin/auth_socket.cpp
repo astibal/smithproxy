@@ -1,8 +1,8 @@
 #include "auth_socket.hpp"
 #include "cli_tickets.hpp"
+#include <utils/crypto.hpp>
 
 #include <nlohmann/json.hpp>
-#include <openssl/crypto.h>
 
 #include <arpa/inet.h>
 
@@ -29,14 +29,76 @@ struct Secret {
     std::string value;
 
     ~Secret() {
-        if(!value.empty()) OPENSSL_cleanse(value.data(), value.size());
+        sx::crypto::Cleanse cleanse{value};
     }
 };
 
+// Transport-specific bindings copied from an authenticated CLI request. SSH
+// relies on the broker UID; the local console additionally binds its ticket to
+// the authenticating process and ephemeral handoff proof.
+struct CliRequestBinding {
+    sx::comm::cli::HandoffComponent component {
+        sx::comm::cli::HandoffComponent::ssh};
+    std::optional<pid_t> pid;
+    std::string proof;
+
+    CliRequestBinding() = default;
+    CliRequestBinding(const CliRequestBinding&) = delete;
+    CliRequestBinding& operator=(const CliRequestBinding&) = delete;
+    CliRequestBinding(CliRequestBinding&&) = default;
+    CliRequestBinding& operator=(CliRequestBinding&&) = default;
+    ~CliRequestBinding() {
+        sx::crypto::Cleanse cleanse{proof};
+    }
+};
+
+// Wipes a sensitive JSON string before releasing its allocation back to the
+// parser. Non-string values are left for normal request validation to reject.
+void cleanse_json_string(nlohmann::json& value) {
+    if(!value.is_string()) return;
+    auto& secret = value.get_ref<std::string&>();
+    {
+        sx::crypto::Cleanse cleanse{secret};
+    }
+    secret.clear();
+}
+
+// Parses only the optional local-console binding fields. The returned values
+// are later attached to the CLI ticket; this function grants no access itself.
+std::optional<CliRequestBinding> cli_request_binding(
+    nlohmann::json& request,
+    const struct ucred& peer) {
+    const bool has_transport = request.contains("transport");
+    const bool has_proof = request.contains("handoff_proof");
+    if(!has_transport && !has_proof) return CliRequestBinding{};
+
+    std::string* parsed_proof = nullptr;
+    if(has_proof && request["handoff_proof"].is_string()) {
+        parsed_proof = &request["handoff_proof"].get_ref<std::string&>();
+    }
+    const bool valid_shape = has_transport && request["transport"].is_string() &&
+        request["transport"] == "local" && has_proof && parsed_proof != nullptr;
+    if(!valid_shape || peer.pid <= 0) {
+        if(parsed_proof != nullptr) cleanse_json_string(request["handoff_proof"]);
+        return std::nullopt;
+    }
+
+    CliRequestBinding binding;
+    binding.component = sx::comm::cli::HandoffComponent::local;
+    binding.pid = peer.pid;
+    binding.proof = *parsed_proof;
+    cleanse_json_string(request["handoff_proof"]);
+    if(!sx::comm::cli::valid_component_proof(binding.proof)) return std::nullopt;
+    return binding;
+}
+
+// Provides a stable audit/throttle identity for a kernel-authenticated peer.
 std::string peer_source(const struct ucred& peer) {
     return "unix:uid=" + std::to_string(peer.uid);
 }
 
+// Combines validated remote SSH metadata with the authoritative local broker
+// identity. Caller-supplied arbitrary source strings are never accepted.
 std::optional<std::string> authentication_source(
     const nlohmann::json& request,
     const struct ucred& peer) {
@@ -70,6 +132,8 @@ std::optional<std::string> authentication_source(
     return "ssh:" + remote_address + "|" + local;
 }
 
+// Maps internal authentication outcomes onto the deliberately small local
+// protocol without exposing backend or credential details.
 nlohmann::json response_for(const sx::admin::LoginResult& result) {
     using Status = sx::admin::LoginStatus;
     nlohmann::json response{{"version", protocol_version}};
@@ -93,6 +157,7 @@ nlohmann::json response_for(const sx::admin::LoginResult& result) {
     return response;
 }
 
+// Distinguishes a live endpoint from a stale socket owned by an earlier Core.
 bool active_socket(const std::string& path) {
     const int probe = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if(probe < 0) {
@@ -113,6 +178,8 @@ bool active_socket(const std::string& path) {
     return connected || connection_error != ECONNREFUSED;
 }
 
+// Creates or validates the private runtime directory before publishing a
+// credential-bearing socket inside it.
 bool secure_socket_directory(const std::filesystem::path& directory) {
     struct stat metadata {};
     if(::lstat(directory.c_str(), &metadata) != 0) {
@@ -157,12 +224,16 @@ AuthSocket::AuthSocket(
 
 AuthSocket::~AuthSocket() { stop(); }
 
+// Keeps logging optional so transport tests and early startup do not require
+// the global event subsystem.
 void AuthSocket::report(const bool warning, const std::string_view message) const {
     if(log_) {
         log_(warning, message);
     }
 }
 
+// Validates the complete filesystem trust boundary before starting the worker;
+// no thread is published when the directory or socket path is ambiguous.
 bool AuthSocket::start() {
     if(worker_.joinable()) {
         return running();
@@ -236,6 +307,7 @@ bool AuthSocket::start() {
     return true;
 }
 
+// Wakes and joins the worker, then removes only the inode created by start().
 void AuthSocket::stop() noexcept {
     stopping_.store(true);
     const int listener = listener_.exchange(-1);
@@ -252,6 +324,8 @@ void AuthSocket::stop() noexcept {
     remove_owned_socket();
 }
 
+// Device/inode comparison prevents cleanup from unlinking a replacement that
+// another process installed at the same pathname.
 bool AuthSocket::remove_owned_socket() const noexcept {
     // Path ownership alone is insufficient: avoid unlinking a replacement
     // socket created by another process after this listener stopped.
@@ -265,6 +339,8 @@ bool AuthSocket::remove_owned_socket() const noexcept {
     return same_socket && ::unlink(path_.c_str()) == 0;
 }
 
+// Serially accepts short request packets; bounded socket timeouts prevent one
+// local peer from monopolizing the authentication worker.
 void AuthSocket::serve() noexcept {
     const int listener = listener_.load();
     while(!stopping_.load()) {
@@ -288,6 +364,8 @@ void AuthSocket::serve() noexcept {
     running_.store(false);
 }
 
+// Treats peer credentials as authoritative, validates one JSON packet, invokes
+// Core authentication, and returns only the stable public result vocabulary.
 void AuthSocket::serve_client(const int descriptor) noexcept {
     // Kernel peer credentials remain authoritative. Optional remote transport
     // metadata is syntax-validated and only augments the audit/throttle source.
@@ -336,23 +414,31 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                 const auto username = request["username"].get<std::string>();
                 auto& parsed_password = request["password"].get_ref<std::string&>();
                 Secret password{parsed_password};
-                if(!parsed_password.empty()) {
-                    OPENSSL_cleanse(parsed_password.data(), parsed_password.size());
+                {
+                    sx::crypto::Cleanse cleanse{parsed_password};
                 }
 
                 parsed_password.clear();
 
                 const auto source = authentication_source(request, peer);
+                std::optional<CliRequestBinding> binding;
+                if(cli_requested) {
+                    binding = cli_request_binding(request, peer);
+                }
+                else {
+                    binding.emplace();
+                }
                 const bool valid_lengths = !username.empty() && username.size() <= 255U &&
                     (!password.value.empty() || cli_requested) &&
                     password.value.size() <= 1024U;
-                if(valid_lengths && source) {
+                if(valid_lengths && source && binding) {
                     valid_request = true;
                     const auto result = authenticate_(*source, username, password.value);
                     response = response_for(result);
                     if(cli_requested && result.status == LoginStatus::accepted) {
-                        const auto ticket = CliTickets::instance().issue(peer.uid,
-                            {result.identity});
+                        const auto ticket = CliTickets::instance().issue(
+                            binding->component, peer.uid, binding->pid,
+                            binding->proof, {result.identity});
                         if(ticket) {
                             response["cli_ticket"] = *ticket;
                         } else {
@@ -371,7 +457,9 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
         invalid_requests_.fetch_add(1U);
     }
 
-    OPENSSL_cleanse(buffer.data(), buffer.size());
+    {
+        sx::crypto::Cleanse cleanse{buffer};
+    }
 
     const auto payload = response.dump();
     const auto sent = ::send(descriptor, payload.data(), payload.size(), MSG_NOSIGNAL);

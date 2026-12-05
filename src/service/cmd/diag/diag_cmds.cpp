@@ -68,6 +68,8 @@
 #include <service/network_context.hpp>
 #include <service/cmd/diag/diag_cmds.hpp>
 #include <service/cmd/cmdserver.hpp>
+#include <service/admin/access_revocation.hpp>
+#include <service/admin/cli_session_registry.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/tpool.hpp>
@@ -1470,7 +1472,8 @@ int cli_diag_admin_status(DiagCli* cli, const char* command,
     debug_cli_params(cli, command, argv, argc);
     const auto administrators = CfgFactory::administrator_config().administrators();
     const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
-    const auto cli_sessions = administrator_cli_sessions();
+    const auto cli_sessions = sx::admin::administrator_cli_sessions();
+
     const auto config = CfgFactory::get();
     const bool pam_group_configured = !config->admin_group.empty();
     const bool http_pam_enabled = sx::webserver::HttpSessions::pam_login_enabled();
@@ -1480,14 +1483,16 @@ int cli_diag_admin_status(DiagCli* cli, const char* command,
         [](const auto& administrator) { return administrator.enabled; });
 
     std::ostringstream output;
-    output << "Administrator subsystem:\n"
-           << "  configured administrators: " << administrators.size() << "\n"
-           << "  enabled administrators: " << enabled << "\n"
-           << "  PAM administrator group configured: "
-           << yes_no(pam_group_configured) << "\n"
-           << "  HTTP PAM login enabled: " << yes_no(http_pam_enabled) << "\n"
-           << "  HTTP sessions: " << http_sessions.size() << "\n"
-           << "  CLI/SSH sessions: " << cli_sessions.size();
+    output << "Administrator subsystem:\n";
+    output << "  configured administrators: " << administrators.size() << "\n";
+    output << "  enabled administrators: " << enabled << "\n";
+    output << "  PAM administrator group configured: "
+           << yes_no(pam_group_configured) << "\n";
+    output << "  HTTP PAM login enabled: "
+           << yes_no(http_pam_enabled) << "\n";
+    output << "  HTTP sessions: " << http_sessions.size() << "\n";
+    output << "  CLI/SSH sessions: " << cli_sessions.size();
+
     cli_print(cli, "%s", output.str().c_str());
     return CLI_OK;
 }
@@ -1514,6 +1519,23 @@ int cli_diag_admin_list(DiagCli* cli, const char* command,
     return CLI_OK;
 }
 
+// Render the closed transport enum used by administrator session diagnostics.
+const char* administrator_cli_transport_name(
+    const sx::comm::cli::Transport transport) {
+    if(transport == sx::comm::cli::Transport::ssh) return "ssh";
+    if(transport == sx::comm::cli::Transport::gui) return "gui";
+    if(transport == sx::comm::cli::Transport::local) return "local";
+    return "console";
+}
+
+// Return diagnostic fallback text without allocating a replacement string.
+std::string_view diagnostic_value_or(
+    const std::string& value,
+    const std::string_view fallback) {
+    if(value.empty()) return fallback;
+    return value;
+}
+
 int cli_diag_admin_session_list(DiagCli* cli, const char* command,
                                 char* argv[], int argc) {
     // Merge HTTP and command-line views into one administrator-oriented list.
@@ -1522,31 +1544,37 @@ int cli_diag_admin_session_list(DiagCli* cli, const char* command,
     const auto now_seconds = std::chrono::duration_cast<std::chrono::seconds>(
         now.time_since_epoch()).count();
     const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
-    const auto cli_sessions = administrator_cli_sessions();
+    const auto cli_sessions = sx::admin::administrator_cli_sessions();
 
     std::ostringstream output;
     output << "Administrator sessions:\n";
     for(const auto& session : http_sessions) {
-        output << "  HTTP  administrator=" << session.administrator
-               << " principal=" << session.principal
-               << " method=" << session.authentication_method
-               << " managed=" << yes_no(session.managed)
-               << " expires-in="
-               << std::max<std::int64_t>(
-                      0, session.expires_at_unix_seconds - now_seconds)
-               << "s\n";
+        const auto expires_in = std::max<std::int64_t>(
+            0,
+            session.expires_at_unix_seconds - now_seconds);
+
+        output << "  HTTP  administrator=" << session.administrator;
+        output << " principal=" << session.principal;
+        output << " method=" << session.authentication_method;
+        output << " managed=" << yes_no(session.managed);
+        output << " expires-in=" << expires_in << "s\n";
     }
+
     for(const auto& session : cli_sessions) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(
             now - session.connected_at).count();
-        const auto transport = session.transport == sx::comm::cli::Transport::ssh
-            ? "ssh" : "console";
-        output << "  CLI   administrator=" << session.administrator
-               << " transport=" << transport
-               << " broker=" << (session.broker.empty() ? "unknown" : session.broker)
-               << " source=" << (session.source.empty() ? "local" : session.source)
-               << " age=" << std::max<std::int64_t>(0, age) << "s\n";
+        const auto transport = administrator_cli_transport_name(session.transport);
+        const auto broker = diagnostic_value_or(session.broker, "unknown");
+        const auto source = diagnostic_value_or(session.source, "local");
+        const auto nonnegative_age = std::max<std::int64_t>(0, age);
+
+        output << "  CLI   administrator=" << session.administrator;
+        output << " transport=" << transport;
+        output << " broker=" << broker;
+        output << " source=" << source;
+        output << " age=" << nonnegative_age << "s\n";
     }
+
     if(http_sessions.empty() && cli_sessions.empty()) output << "  none\n";
 
     auto rendered = output.str();
@@ -1565,13 +1593,10 @@ int cli_diag_admin_session_logout(DiagCli* cli, const char* command,
     }
 
     const std::string administrator = argv[0];
-    const auto http_revoked =
-        sx::webserver::HttpSessions::revoke_administrator_identity_sessions(
-            administrator);
-    const auto cli_revoked = revoke_administrator_cli_sessions(administrator);
+    sx::admin::revoke_administrator_access(administrator);
     cli_print(cli,
-              "Administrator %s logged out: HTTP=%zu CLI/SSH=%zu",
-              administrator.c_str(), http_revoked, cli_revoked);
+              "Administrator %s logged out from all active and pending sessions",
+              administrator.c_str());
     return CLI_OK;
 }
 

@@ -358,6 +358,7 @@ add_executable(smithproxy
         src/service/admin/admin_config.cpp
         src/service/admin/admin_config_store.cpp
         src/service/admin/access_revocation.cpp
+        src/service/admin/cli_session_registry.cpp
         src/service/auth/external_authentication.cpp
         src/service/auth/runtime_credentials.cpp
         src/service/httpd/administrator_api.cpp
@@ -463,6 +464,7 @@ add_executable(smithproxy
         src/service/reload/file_reload_service.cpp
         src/service/reload/reloadable_resource.hpp
         src/service/reload/README.md
+        src/service/cmd/cli_handoff.cpp
         src/service/cmd/cmdserver.cpp
         src/service/cfgapi/cfgvalue.hpp
         src/service/cfgapi/cfgvalue.cpp
@@ -779,6 +781,11 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/admin_config_tests.cpp
                 src/service/admin/admin_config_store.cpp
                 tests/unit/service/admin/admin_config_store_tests.cpp
+                src/service/admin/access_revocation.cpp
+                src/service/admin/cli_session_registry.cpp
+                src/service/cmd/cli_handoff.cpp
+                tests/unit/service/admin/cli_handoff_tests.cpp
+                tests/unit/service/admin/cli_session_registry_tests.cpp
                 src/service/auth/runtime_credentials.cpp
                 tests/unit/service/auth/runtime_credentials_tests.cpp
                 src/service/httpd/administrator_request.cpp
