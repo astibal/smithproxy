@@ -1,0 +1,47 @@
+.TH SMITHPROXY-CLI 1 "December 2026" "Smithproxy" "User Commands"
+.SH NAME
+smithproxy-cli \- authenticated local Smithproxy administrator console
+.SH SYNOPSIS
+.B smithproxy-cli
+.RB [ --user " USER" ]
+.RB [ --tenant " INDEX" ]
+.SH DESCRIPTION
+.B smithproxy-cli
+opens the controlling terminal, authenticates the operator through the
+Core-owned administrator authentication socket, and opens a privileged local
+CLI session through a short-lived single-use handoff ticket.
+.PP
+Passwords are read only from
+.IR /dev/tty .
+They cannot be supplied on the command line or through environment variables.
+.SH OPTIONS
+.TP
+.BR -u " USER, " --user " USER"
+Use the named Smithproxy administrator.  Without this option the utility asks
+for the administrator name on the controlling terminal.
+.TP
+.BR -t " INDEX, " --tenant " INDEX"
+Use the tenant-specific authentication and CLI sockets.  The default is tenant
+index zero.
+.TP
+.BR -h , " --help"
+Show command usage.
+.SH ACCESS
+Both local sockets use mode 0660.  The invoking account must be admitted by
+their deployment-owned group, or the utility may be invoked explicitly through
+.BR sudo (8).
+Socket access only permits an authentication attempt; it never grants an
+administrator session without valid Smithproxy administrator credentials.
+.SH FILES
+.TP
+.I /run/smithproxy/admin-auth.sock
+Default Core-owned authentication socket.
+.TP
+.I /run/smithproxy-cli.sock
+Default protected CLI socket.
+.TP
+.I /run/smithproxy/tenant-N/admin-auth.sock
+Tenant-specific authentication socket.
+.TP
+.I /run/smithproxy-cli-tenant-N.sock
+Tenant-specific protected CLI socket.

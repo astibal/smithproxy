@@ -123,3 +123,23 @@ uses SSH mode without a second PAM prompt; enable-password behavior remains
 unchanged. Generation validation also runs before CLI commands and during
 idle checks. The SSH transport still has the documented libssh embedded-NUL
 C-string limitation; this patch does not claim to resolve it.
+
+### Local CLI handoff
+
+`smithproxy-cli` uses the same Core-owned authentication socket but declares an
+explicit `local` transport and supplies a fresh 256-bit per-process proof. The
+issued capability is bound to the local component, the kernel UID and PID seen
+by AuthSocket, and a digest of the proof. The public CLI broker obtains fresh
+`SO_PEERCRED` values on its separate connection; Core requires every binding to
+match before acknowledging or creating a full administrator session. A copied,
+replayed, cross-process, or cross-transport handoff therefore fails closed.
+
+The authentication and public CLI sockets are mode `0660`. Their owner and
+group are the configured Core run-as identity and its primary group. Filesystem
+admission permits a trusted operator-group member to attempt authentication but
+does not grant a CLI session. Deployments without a dedicated run-as group
+should use a narrow `sudo` policy. Passwords come only from `/dev/tty`; the
+proof, ticket, and password are cleansed after use. Pending
+ticket storage contains digests rather than wire credentials. Administrator
+credential changes, disable/remove, and explicit logout revoke pending tickets
+and matching active local CLI sessions. See [local-cli.md](local-cli.md).
