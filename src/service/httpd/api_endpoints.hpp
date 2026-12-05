@@ -16,7 +16,6 @@ enum class ApiCapability {
     none,
     credential_exchange,
     administrator_authentication,
-    enrollment,
     health,
     authenticated,
     standard,

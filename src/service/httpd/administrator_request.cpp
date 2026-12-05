@@ -50,15 +50,6 @@ AdministratorPasswordRequest::AdministratorPasswordRequest(
 
 AdministratorPasswordRequest::~AdministratorPasswordRequest() { cleanse(password); }
 
-AdministratorEnrollmentRequest::AdministratorEnrollmentRequest(
-    std::string token_value, std::string password_value)
-    : enrollment_token(std::move(token_value)), password(std::move(password_value)) {}
-
-AdministratorEnrollmentRequest::~AdministratorEnrollmentRequest() {
-    cleanse(enrollment_token);
-    cleanse(password);
-}
-
 AdministratorRequestResult<AdministratorCreateRequest>
 parse_administrator_create_request(const nlohmann::json& document) {
     // Reject unknown fields so misspellings and future-incompatible requests
@@ -109,23 +100,6 @@ parse_administrator_remove_request(const nlohmann::json& document) {
             "request requires a string name field");
     }
     return {AdministratorRemoveRequest{document["name"].get<std::string>()}, {}};
-}
-
-AdministratorRequestResult<AdministratorEnrollmentRequest>
-parse_administrator_enrollment_request(const nlohmann::json& document) {
-    // Enrollment deliberately carries no administrator name: the short-lived
-    // capability already binds the request to the issuer-selected identity.
-    const bool valid_fields = has_only_fields(
-        document, {"enrollment_token", "password", HttpSessions::ATT_AUTH_TOKEN,
-                   HttpSessions::ATT_CSRF_TOKEN});
-    if(!valid_fields || !has_string(document, "enrollment_token") ||
-       !has_string(document, "password")) {
-        return invalid_request<AdministratorEnrollmentRequest>(
-            "request requires string enrollment_token and password fields");
-    }
-    return {AdministratorEnrollmentRequest{
-        document["enrollment_token"].get<std::string>(),
-        document["password"].get<std::string>()}, {}};
 }
 
 }  // namespace sx::webserver

@@ -277,11 +277,6 @@ public:
         std::string expected_archive_hash,
         std::string name,
         std::string_view password);
-    // Create an administrator against the current native generation. This is
-    // reserved for Core-owned enrollment capabilities, not ordinary API writes.
-    static sx::admin::ChangeResult enroll_administrator(
-        std::string name,
-        std::string_view password);
     static sx::admin::ChangeResult change_administrator_password(
         std::string expected_revision,
         std::string expected_archive_hash,

@@ -53,17 +53,8 @@ tenants; explicitly configured paths remain authoritative.
 
 ## Administrator lifecycle and recovery
 
-Enrollment tokens are high-entropy, short-lived, single-use in-memory
-capabilities bound to one administrator name. Only a verifier is retained.
-Persistence claims the token exclusively; a failed write releases the claim so
-the same token may be retried until expiry, while a successful durable write
-consumes it.
-
-Enrollment creates a new administrator and never overwrites an existing one.
-A privileged local operator can recover access by issuing a token for a new
-administrator. Existing administrator credentials remain unchanged. The final
-enabled administrator cannot be disabled or removed. Password changes and
-disable/remove operations revoke affected live sessions.
+The final enabled administrator cannot be disabled or removed. Password
+changes and disable/remove operations revoke affected live sessions.
 
 When a name exists in `admin.cfg`, the managed record is authoritative and PAM
 is not consulted for that name. PAM remains a compatibility fallback only when
@@ -121,7 +112,7 @@ that omit purpose receive the original response. `cli_ticket` is a 256-bit
 random value, valid for 30 seconds, bound to the kernel caller UID and the
 administrator generation observed before credential verification. The Core
 store is capped at 256 pending entries and consumes a capability only once.
-It is unrelated to enrollment tokens and cannot create an administrator.
+It cannot create an administrator.
 
 SSH presents this capability over the public CLI Unix socket. The public
 broker obtains the UID from `SO_PEERCRED`, while Core alone redeems the

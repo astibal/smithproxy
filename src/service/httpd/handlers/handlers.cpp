@@ -341,20 +341,6 @@ namespace sx::webserver {
             });
         gui_health->Content_Type = "application/json";
         server.addController(std::shared_ptr<lmh::Controller>(gui_health));
-        auto* admin_enrollment = make_api_responder(
-            ApiEndpointId::admin_enrollment_consume_post,
-            administrator_enrollment);
-        admin_enrollment->Content_Type = "application/json";
-        admin_enrollment->Max_Request_Body_Size = administrator_request_limit;
-        server.addController(std::shared_ptr<lmh::Controller>(admin_enrollment));
-
-        auto* admin_enrollment_status = make_api_responder(
-            ApiEndpointId::admin_enrollment_status_get,
-            administrator_enrollment_status);
-        admin_enrollment_status->Content_Type = "application/json";
-        server.addController(
-            std::shared_ptr<lmh::Controller>(admin_enrollment_status));
-
         for(const auto id : {
                 ApiEndpointId::admin_administrators_get,
                 ApiEndpointId::admin_administrators_post,

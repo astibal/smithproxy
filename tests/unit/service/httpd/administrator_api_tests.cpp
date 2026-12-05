@@ -63,20 +63,4 @@ TEST(AdministratorApiRequestTest, RequiresExactChangeShapes) {
     }).request);
 }
 
-TEST(AdministratorApiRequestTest, DecodesEnrollmentWithoutAdministratorName) {
-    const auto result = sx::webserver::parse_administrator_enrollment_request({
-        {"enrollment_token", std::string(64, 'a')},
-        {"password", "initial password"},
-    });
-
-    ASSERT_TRUE(result.request);
-    EXPECT_EQ(result.request->enrollment_token, std::string(64, 'a'));
-    EXPECT_EQ(result.request->password, "initial password");
-    EXPECT_FALSE(sx::webserver::parse_administrator_enrollment_request({
-        {"enrollment_token", std::string(64, 'a')},
-        {"password", "initial password"},
-        {"name", "attacker-selected-name"},
-    }).request);
-}
-
 }  // namespace

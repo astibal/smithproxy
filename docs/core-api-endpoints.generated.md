@@ -6,8 +6,6 @@
 | `status_ping_get` | `GET` | `/api/status/ping` | `build_dependent` | `standard` | `always` |
 | `status_ping_post` | `POST` | `/api/status/ping` | `build_dependent` | `standard` | `always` |
 | `cacert_get` | `GET` | `/cacert` | `public_pre_auth` | `none` | `always` |
-| `admin_enrollment_consume_post` | `POST` | `/api/admin/enrollment/consume` | `runtime_credential` | `enrollment` | `gui` |
-| `admin_enrollment_status_get` | `GET` | `/api/admin/enrollment/status` | `runtime_credential` | `enrollment` | `gui` |
 | `gui_health_get` | `GET` | `/api/gui/health` | `runtime_credential` | `health` | `gui` |
 | `admin_administrators_get` | `GET` | `/api/admin/administrators` | `runtime_and_session` | `administrator` | `gui` |
 | `admin_administrators_post` | `POST` | `/api/admin/administrators` | `runtime_and_session` | `administrator` | `gui` |

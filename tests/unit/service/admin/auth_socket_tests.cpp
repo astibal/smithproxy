@@ -1,7 +1,5 @@
 #include <service/admin/auth_socket.hpp>
-#include <service/admin/auth_challenges.hpp>
 #include <service/admin/cli_tickets.hpp>
-#include <service/httpd/admin_enrollment.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -15,7 +13,6 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -32,13 +29,11 @@ protected:
         ASSERT_NE(created, nullptr);
         directory_ = created;
         socket_path_ = directory_ / "auth.sock";
-        sx::webserver::AdminEnrollmentStore::instance().clear();
     }
 
     void TearDown() override {
         std::error_code error;
         std::filesystem::remove_all(directory_, error);
-        sx::webserver::AdminEnrollmentStore::instance().clear();
     }
 
     nlohmann::json exchange_payload(const std::string& payload) const {
@@ -72,66 +67,6 @@ protected:
     std::filesystem::path directory_;
     std::filesystem::path socket_path_;
 };
-
-TEST_F(AdminAuthSocketTest, NegotiatesPasswordOrInteractiveForNamedEnrollment) {
-    sx::admin::AuthSocket server(
-        socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
-            return sx::admin::LoginResult{sx::admin::LoginStatus::rejected, {}, {}, false};
-        });
-    ASSERT_TRUE(server.start());
-
-    const auto request = [](std::string username) {
-        return nlohmann::json{
-            {"version", 1},
-            {"operation", "authentication_methods"},
-            {"purpose", "cli"},
-            {"username", std::move(username)},
-        };
-    };
-
-    EXPECT_EQ(exchange(request("alice"))["methods"], nlohmann::json::array({"password"}));
-
-    auto& enrollment = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = enrollment.issue("alice");
-    ASSERT_TRUE(issued);
-    EXPECT_EQ(
-        exchange(request("alice"))["methods"],
-        nlohmann::json::array({"keyboard-interactive"}));
-    EXPECT_EQ(exchange(request("bob"))["methods"], nlohmann::json::array({"password"}));
-
-    EXPECT_EQ(enrollment.consume(issued->token), "alice");
-    EXPECT_EQ(exchange(request("alice"))["methods"], nlohmann::json::array({"password"}));
-}
-
-TEST(AdminAuthChallengesTest, BindsTicketToPeerAndConsumesItOnce) {
-    auto& challenges = sx::admin::AuthChallenges::instance();
-    challenges.clear();
-    const auto now = sx::admin::AuthChallenges::Clock::now();
-    const uid_t owner = 1001;
-    const auto ticket = challenges.issue(
-        owner, {"ssh:192.0.2.1", "alice", "enrollment"}, now);
-    ASSERT_TRUE(ticket);
-
-    EXPECT_FALSE(challenges.consume(*ticket, owner + 1, now));
-    const auto context = challenges.consume(*ticket, owner, now);
-    ASSERT_TRUE(context);
-    EXPECT_EQ(context->username, "alice");
-    EXPECT_EQ(context->kind, "enrollment");
-    EXPECT_FALSE(challenges.consume(*ticket, owner, now));
-}
-
-TEST(AdminAuthChallengesTest, RejectsExpiredTicket) {
-    auto& challenges = sx::admin::AuthChallenges::instance();
-    challenges.clear();
-    const auto issued_at = sx::admin::AuthChallenges::Clock::now();
-    const auto ticket = challenges.issue(
-        1001, {"ssh:192.0.2.1", "alice", "enrollment"}, issued_at);
-    ASSERT_TRUE(ticket);
-
-    EXPECT_FALSE(challenges.consume(
-        *ticket, 1001, issued_at + std::chrono::minutes(3)));
-}
 
 TEST_F(AdminAuthSocketTest, ExchangesVersionedJsonWithoutExposingCredentials) {
     std::string observed_source;
@@ -172,91 +107,6 @@ TEST_F(AdminAuthSocketTest, ExchangesVersionedJsonWithoutExposingCredentials) {
 
     server.stop();
     EXPECT_FALSE(std::filesystem::exists(socket_path_));
-}
-
-TEST_F(AdminAuthSocketTest, BindsOneShotChallengeToCoreSelectedIdentity) {
-    sx::admin::AuthChallenges::instance().clear();
-    std::string answered_source;
-    std::string answered_username;
-    std::string answered_kind;
-    sx::admin::AuthSocket server(
-        socket_path_,
-        [](std::string_view, std::string_view, std::string_view password) {
-            if(!password.empty()) {
-                return sx::admin::LoginResult{
-                    sx::admin::LoginStatus::rejected, {}, {}, false};
-            }
-            return sx::admin::LoginResult{
-                sx::admin::LoginStatus::challenge_required,
-                {},
-                {},
-                false,
-                0,
-                sx::admin::AuthenticationChallenge{
-                    "enrollment",
-                    {
-                        {"enrollment_token", "Enrollment token:", false},
-                        {"new_password", "New password:", false},
-                        {"confirmation", "Confirm new password:", false},
-                    },
-                },
-            };
-        },
-        {},
-        [&](std::string_view source,
-            std::string_view username,
-            std::string_view kind,
-            const std::map<std::string, std::string>& answers) {
-            answered_source = source;
-            answered_username = username;
-            answered_kind = kind;
-            const bool accepted = answers.at("enrollment_token") == "token" &&
-                answers.at("new_password") == "new-password" &&
-                answers.at("confirmation") == "new-password";
-            return sx::admin::LoginResult{
-                accepted ? sx::admin::LoginStatus::accepted
-                         : sx::admin::LoginStatus::rejected,
-                accepted ? "alice" : "",
-                accepted ? "enrollment" : "",
-                accepted,
-            };
-        });
-    ASSERT_TRUE(server.start());
-
-    const auto challenge = exchange({
-        {"version", 1},
-        {"operation", "authenticate"},
-        {"purpose", "cli"},
-        {"username", "alice"},
-        {"password", ""},
-    });
-    ASSERT_EQ(challenge.at("status"), "challenge_required");
-    ASSERT_EQ(challenge.at("challenge").at("kind"), "enrollment");
-    ASSERT_EQ(challenge.at("challenge").at("prompts").size(), 3U);
-    const auto challenge_ticket =
-        challenge.at("challenge").at("ticket").get<std::string>();
-
-    const nlohmann::json answer{
-        {"version", 1},
-        {"operation", "answer_challenge"},
-        {"purpose", "cli"},
-        {"challenge_ticket", challenge_ticket},
-        {"answers", {
-            {"enrollment_token", "token"},
-            {"new_password", "new-password"},
-            {"confirmation", "new-password"},
-        }},
-    };
-    const auto accepted = exchange(answer);
-    EXPECT_EQ(accepted.at("status"), "accepted");
-    EXPECT_TRUE(accepted.contains("cli_ticket"));
-    EXPECT_EQ(answered_username, "alice");
-    EXPECT_EQ(answered_kind, "enrollment");
-    EXPECT_NE(answered_source.find("unix:uid="), std::string::npos);
-
-    const auto replay = exchange(answer);
-    EXPECT_EQ(replay.at("status"), "rejected");
-    sx::admin::AuthChallenges::instance().clear();
 }
 
 TEST_F(AdminAuthSocketTest, AddsValidatedSshPeerAddressToLocalSource) {

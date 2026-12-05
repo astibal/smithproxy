@@ -14,8 +14,8 @@ enum class AuthenticationStatus {
     authenticated,
 };
 
-// Administrator identifiers are shared by enrollment, persistent storage,
-// and every management transport.
+// Administrator identifiers are shared by persistent storage and every
+// management transport.
 // Returns true only for names that can safely identify one managed account.
 bool valid_name(std::string_view value);
 

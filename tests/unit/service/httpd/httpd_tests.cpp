@@ -2,7 +2,6 @@
 
 #include <service/httpd/httpd.hpp>
 #include <service/httpd/api_endpoints.hpp>
-#include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 #include <service/httpd/login_throttle.hpp>
 #include <service/httpd/wh/webhook_lease.hpp>
@@ -583,122 +582,6 @@ TEST_F(LoginThrottleTest, CollapsesOversizedSourceIdentifiersIntoOneBudget) {
         "another-principal", 5000);
     EXPECT_FALSE(denied.allowed);
     EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
-}
-
-class AdminEnrollmentStoreTest : public testing::Test {
-protected:
-    void SetUp() override { sx::webserver::AdminEnrollmentStore::instance().clear(); }
-    void TearDown() override { sx::webserver::AdminEnrollmentStore::instance().clear(); }
-};
-
-TEST_F(AdminEnrollmentStoreTest, IssuesAndConsumesOneCapabilityExactlyOnce) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = store.issue("security-admin", 1000, 60);
-    ASSERT_TRUE(issued);
-    EXPECT_EQ(issued->token.size(), 64U);
-    EXPECT_EQ(issued->expires_at_unix_seconds, 1060);
-    EXPECT_EQ(store.size(1000), 1U);
-
-    EXPECT_EQ(store.consume(issued->token, 1059), "security-admin");
-    EXPECT_FALSE(store.consume(issued->token, 1059));
-    EXPECT_EQ(store.size(1059), 0U);
-}
-
-TEST_F(AdminEnrollmentStoreTest, ReservationBlocksReuseAndRollsBackWithoutCommit) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = store.issue("security-admin", 1000, 60);
-    ASSERT_TRUE(issued);
-
-    {
-        auto reservation = store.reserve(issued->token, 1001);
-        ASSERT_TRUE(reservation);
-        EXPECT_EQ(reservation->administrator(), "security-admin");
-        EXPECT_FALSE(store.reserve(issued->token, 1001));
-    }
-
-    auto retry = store.reserve(issued->token, 1002);
-    ASSERT_TRUE(retry);
-    EXPECT_TRUE(retry->commit());
-    EXPECT_FALSE(store.reserve(issued->token, 1002));
-}
-
-TEST_F(AdminEnrollmentStoreTest, DiagnosticSnapshotsExposeOnlyMetadata) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = store.issue("security-admin", 1000, 60);
-    ASSERT_TRUE(issued);
-
-    auto snapshots = store.snapshots(1001);
-    ASSERT_EQ(snapshots.size(), 1U);
-    EXPECT_EQ(snapshots[0].administrator, "security-admin");
-    EXPECT_EQ(snapshots[0].expires_at_unix_seconds, 1060);
-    EXPECT_FALSE(snapshots[0].reserved);
-
-    auto reservation = store.reserve(issued->token, 1002);
-    ASSERT_TRUE(reservation);
-    snapshots = store.snapshots(1002);
-    ASSERT_EQ(snapshots.size(), 1U);
-    EXPECT_TRUE(snapshots[0].reserved);
-}
-
-TEST_F(AdminEnrollmentStoreTest, AvailabilityTracksNameReservationExpiryAndConsumption) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = store.issue("alice", 1000, 60);
-    ASSERT_TRUE(issued);
-
-    EXPECT_TRUE(store.available_for("alice", 1000));
-    EXPECT_FALSE(store.available_for("bob", 1000));
-    EXPECT_FALSE(store.available_for("invalid name", 1000));
-
-    {
-        auto reservation = store.reserve(issued->token, 1001);
-        ASSERT_TRUE(reservation);
-        EXPECT_FALSE(store.available_for("alice", 1001));
-    }
-    EXPECT_TRUE(store.available_for("alice", 1002));
-
-    EXPECT_EQ(store.consume(issued->token, 1003), "alice");
-    EXPECT_FALSE(store.available_for("alice", 1003));
-
-    ASSERT_TRUE(store.issue("alice", 2000, 60));
-    EXPECT_FALSE(store.available_for("alice", 2060));
-}
-
-TEST_F(AdminEnrollmentStoreTest, ClearInvalidatesOutstandingReservation) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    const auto issued = store.issue("security-admin", 1000, 60);
-    ASSERT_TRUE(issued);
-    auto reservation = store.reserve(issued->token, 1001);
-    ASSERT_TRUE(reservation);
-
-    store.clear();
-
-    EXPECT_FALSE(reservation->commit());
-    EXPECT_EQ(store.size(1001), 0U);
-}
-
-TEST_F(AdminEnrollmentStoreTest, RejectsInvalidNamesMalformedTokensAndExpiry) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    EXPECT_FALSE(store.issue("", 1000, 60));
-    EXPECT_FALSE(store.issue("administrator with spaces", 1000, 60));
-    EXPECT_FALSE(store.issue("admin", 1000, 601));
-
-    const auto issued = store.issue("admin@example.test", 1000, 60);
-    ASSERT_TRUE(issued);
-    EXPECT_FALSE(store.consume(std::string(64, 'G'), 1001));
-    EXPECT_FALSE(store.consume("short", 1001));
-    EXPECT_FALSE(store.consume(issued->token, 1060));
-    EXPECT_EQ(store.size(1060), 0U);
-}
-
-TEST_F(AdminEnrollmentStoreTest, BoundsOutstandingCapabilitiesAndPrunesExpiredOnIssue) {
-    auto& store = sx::webserver::AdminEnrollmentStore::instance();
-    for(std::size_t index = 0; index < sx::webserver::AdminEnrollmentStore::capacity; ++index) {
-        EXPECT_TRUE(store.issue("admin-" + std::to_string(index), 1000, 60));
-    }
-    EXPECT_FALSE(store.issue("overflow", 1000, 60));
-    EXPECT_EQ(store.size(1000), sx::webserver::AdminEnrollmentStore::capacity);
-    EXPECT_TRUE(store.issue("after-expiry", 1060, 60));
-    EXPECT_EQ(store.size(1060), 1U);
 }
 
 TEST(WebhookOverrideLeaseTest, OwnerCanRenewAndAnotherOwnerCannotReplace) {

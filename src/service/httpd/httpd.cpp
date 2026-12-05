@@ -34,7 +34,7 @@ std::thread* create_httpd_thread(
         // a bounded session independently of the optional GUI surface.
         dispatchers::controller_add_service_authorization(server);
 
-        // Browser sessions, administrator enrollment and administrator CRUD
+        // Browser sessions and administrator CRUD
         // are registered only when the process permits GUI management.
         if(gui_enabled) {
             dispatchers::controller_add_authorization(server);

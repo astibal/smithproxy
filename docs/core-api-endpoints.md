@@ -48,8 +48,6 @@ Multiple methods on one path are intentionally listed in one row.
 | `public / pre-auth` | `POST` | `/api/login` | administrator authentication | Authenticates a username and password. With a GUI runtime credential it issues a delegated bearer; without one it creates a direct Core cookie/CSRF session. A supplied but invalid runtime credential fails closed. |
 | `public / pre-auth` | `GET`, `POST` | `/api/status/ping` | none in development builds | Public only in non-release builds. The release-build form is listed below as a protected endpoint. |
 | `public / pre-auth` | `GET` | `/cacert` | none | Downloads the configured CA certificate. |
-| `runtime credential` | `POST` | `/api/admin/enrollment/consume` | enrollment | Consumes a single-use administrator enrollment token and persists the new administrator. |
-| `runtime credential` | `GET` | `/api/admin/enrollment/status` | enrollment | Reports non-secret enrollment availability and configuration generation metadata. |
 | `runtime credential` | `GET` | `/api/gui/health` | health | Verifies the GUI-backend-to-Core trust path without granting administrator access. |
 | `runtime + bearer` | `GET`, `POST`, `DELETE` | `/api/admin/administrators` | `administrator` | Lists, creates, or removes managed administrators. |
 | `runtime + bearer` | `PATCH` | `/api/admin/administrators/enabled` | `administrator` | Enables or disables a managed administrator. |

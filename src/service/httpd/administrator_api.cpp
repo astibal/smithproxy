@@ -4,7 +4,6 @@
 #include <service/admin/administrator_authenticator.hpp>
 #include <service/admin/cli_tickets.hpp>
 #include <service/cfgapi/cfgapi.hpp>
-#include <service/httpd/admin_enrollment.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 
 #include <exception>
@@ -286,103 +285,6 @@ Http_JsonResponseParams administrator_enabled(
                 return active_administrator_lockout();
             return std::nullopt;
         });
-}
-
-Http_JsonResponseParams administrator_enrollment(
-    MHD_Connection* connection, const std::string&, const std::string& request) {
-    // The high-entropy, short-lived, single-use enrollment token is the
-    // authorization capability for this endpoint. Requiring an existing
-    // administrator session here would make first-administrator bootstrap
-    // impossible. Every other administrator change remains session
-    // protected at controller registration.
-    if(!authorized::gui_runtime_key(connection)) {
-        return error_response(
-            "gui_runtime_credential_required",
-            "enrollment requires an accepted GUI runtime credential",
-            MHD_HTTP_UNAUTHORIZED);
-    }
-
-    const auto expected = preconditions(connection);
-    if(!expected) {
-        return error_response(
-            "missing_administrator_precondition",
-            "enrollment requires expected revision and archive SHA-256 headers",
-            MHD_HTTP_BAD_REQUEST);
-    }
-
-    try {
-        auto decoded = parse_administrator_enrollment_request(
-            nlohmann::json::parse(request));
-        if(!decoded.request) return invalid_json_request(std::move(decoded.error));
-
-        auto reservation = AdminEnrollmentStore::instance().reserve(
-            decoded.request->enrollment_token);
-        if(!reservation) {
-            Log::get()->events().insert(
-                WAR, "invalid, expired, or busy administrator enrollment attempt from %s",
-                authorized::client_address(connection).c_str());
-            return error_response(
-                "invalid_enrollment_token", "enrollment token is invalid or unavailable",
-                MHD_HTTP_FORBIDDEN);
-        }
-
-        const auto result = CfgFactory::create_administrator(
-            expected->revision, expected->archive_hash, reservation->administrator(),
-            decoded.request->password);
-        auto response = change_response(
-            result, "enrolled", reservation->administrator());
-        if(!result.ok()) return response;
-
-        const auto administrator = reservation->administrator();
-        const bool consumed = reservation->commit();
-        if(!consumed) {
-            Log::get()->events().insert(
-                WAR,
-                "administrator %s persisted after its enrollment reservation was cleared",
-                administrator.c_str());
-        }
-        Log::get()->events().insert(
-            NOT, "administrator %s enrolled via enrollment-token from %s",
-            administrator.c_str(),
-            authorized::client_address(connection).c_str());
-        return response;
-    }
-    catch(const nlohmann::json::exception&) {
-        return invalid_json_request("request body must be valid JSON");
-    }
-}
-
-Http_JsonResponseParams administrator_enrollment_status(
-    MHD_Connection* connection, const std::string&, const std::string&) {
-    if(!authorized::gui_runtime_key(connection)) {
-        return error_response(
-            "gui_runtime_credential_required",
-            "enrollment status requires an accepted GUI runtime credential",
-            MHD_HTTP_UNAUTHORIZED);
-    }
-
-    try {
-        const auto guard = std::scoped_lock(CfgFactory::lock());
-        const auto config = CfgFactory::administrator_config();
-        const auto revision = CfgFactory::board()->revision_state();
-        const auto archive = CfgFactory::get()->archive_info();
-
-        Http_JsonResponseParams response;
-        response.response_code = MHD_HTTP_OK;
-        response.content_type = "application/json";
-        response.response = {
-            {"state", "ready"},
-            {"revision", revision.current_id},
-            {"content_hash", archive.content_hash},
-            {"administrators_configured", !config.administrators().empty()},
-            {"pam_login_available", sx::admin::pam_login_available()},
-        };
-        return response;
-    }
-    catch(const std::exception& error) {
-        return error_response(
-            "administrator_config_unavailable", error.what(), MHD_HTTP_CONFLICT);
-    }
 }
 
 Http_JsonResponseParams administrator_cli_ticket(

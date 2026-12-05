@@ -8,7 +8,6 @@
 #include <service/cli/ssh_cli.hpp>
 #include <service/cli/ssh_identity.hpp>
 #include <service/dependency_info.hpp>
-#include <service/httpd/admin_enrollment.hpp>
 #include <status_build_info.hpp>
 
 #include <inspect/kb/kb.hpp>
@@ -573,57 +572,6 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             Log::get()->events().clear();
             Log::get()->events().insert(CRI, "events cleared by admin");
             context.print(context.decor().success("Events cleared"));
-            return 0;
-        });
-
-    cli.command("execute admin enrollment issue")
-        .reset_definition()
-        .help("Issue a single-use ten-minute administrator enrollment token")
-        .available_if(privileged_exec)
-        .argument({"administrator", "Administrator name", true, false, {},
-                   [](std::string_view value) {
-                       return sx::webserver::AdminEnrollmentStore::valid_administrator(value);
-                   }})
-        .handler([](libcli2::Context& context, const libcli2::Invocation& invocation) {
-            if(invocation.arguments.size() != 1U) return -1;
-            const auto& administrator = invocation.arguments.front();
-            const auto administrators = CfgFactory::administrator_config();
-            if(administrators.find(administrator)) {
-                context.print(
-                    libcli2::Style::error,
-                    "Administrator already exists with a configured password. "
-                    "Use the administrator password-change operation instead.");
-                return -1;
-            }
-
-            const auto revision = CfgFactory::board()->revision_state();
-            const bool running_config_unsaved = revision.unsaved;
-            const bool restart_required = CfgFactory::get()->startup_archive_pending();
-            if(running_config_unsaved || restart_required) {
-                const auto d = context.decor();
-                const auto recovery = restart_required
-                    ? "restart Smithproxy before issuing an enrollment token"
-                    : "execute " + d.command("save config") + " first";
-                context.print(
-                    libcli2::Style::error,
-                    "Administrator enrollment is unavailable; " + recovery + ".");
-                return -1;
-            }
-            auto issued = sx::webserver::AdminEnrollmentStore::instance().issue(
-                administrator);
-            if(!issued) {
-                context.print(libcli2::Style::error,
-                              "Cannot issue administrator enrollment token; "
-                              "retry after existing tokens expire");
-                return -1;
-            }
-            const auto d = context.decor();
-            context.print(d.heading("Single-use administrator enrollment token:"));
-            context.print(d.value(issued->token));
-            context.print(d.warning("Expires in 10 minutes and will not be shown again."));
-            Log::get()->events().insert(
-                NOT, "administrator enrollment capability issued for %s",
-                administrator.c_str());
             return 0;
         });
 

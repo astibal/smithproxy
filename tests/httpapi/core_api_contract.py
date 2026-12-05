@@ -23,19 +23,13 @@ PUBLIC_PRE_AUTH_ALLOWLIST = {
     ("POST", "/api/login"),
     ("GET", "/cacert"),
 }
-RUNTIME_CREDENTIAL_ALLOWLIST = {
-    ("POST", "/api/admin/enrollment/consume"),
-    ("GET", "/api/admin/enrollment/status"),
-    ("GET", "/api/gui/health"),
-}
+RUNTIME_CREDENTIAL_ALLOWLIST = {("GET", "/api/gui/health")}
 BUILD_DEPENDENT_ALLOWLIST = {
     ("GET", "/api/status/ping"),
     ("POST", "/api/status/ping"),
 }
 GUI_SURFACE_PATHS = {
     "/api/login",
-    "/api/admin/enrollment/consume",
-    "/api/admin/enrollment/status",
     "/api/gui/health",
     "/api/admin/administrators",
     "/api/admin/administrators/enabled",
@@ -84,7 +78,7 @@ def assert_registry_contract(source: pathlib.Path) -> tuple[Endpoint, ...]:
                for endpoint in endpoints)
     assert all(endpoint.capability in {
         "none", "credential_exchange", "administrator_authentication",
-        "enrollment", "health", "authenticated", "standard",
+        "health", "authenticated", "standard",
         "administrator", "archive",
     } for endpoint in endpoints)
     assert all(endpoint.surface in {"always", "gui"} for endpoint in endpoints)
@@ -93,7 +87,7 @@ def assert_registry_contract(source: pathlib.Path) -> tuple[Endpoint, ...]:
         "public_pre_auth": {
             "none", "credential_exchange", "administrator_authentication",
         },
-        "runtime_credential": {"enrollment", "health"},
+        "runtime_credential": {"health"},
         "runtime_and_session": {
             "authenticated", "standard", "administrator", "archive",
         },

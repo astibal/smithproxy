@@ -42,18 +42,6 @@ struct AdministratorRemoveRequest {
     std::string name;
 };
 
-struct AdministratorEnrollmentRequest {
-    std::string enrollment_token;
-    std::string password;
-
-    AdministratorEnrollmentRequest(std::string enrollment_token, std::string password);
-    ~AdministratorEnrollmentRequest();
-    AdministratorEnrollmentRequest(AdministratorEnrollmentRequest&&) noexcept = default;
-    AdministratorEnrollmentRequest& operator=(AdministratorEnrollmentRequest&&) = delete;
-    AdministratorEnrollmentRequest(const AdministratorEnrollmentRequest&) = delete;
-    AdministratorEnrollmentRequest& operator=(const AdministratorEnrollmentRequest&) = delete;
-};
-
 template<class Request>
 struct AdministratorRequestResult {
     std::optional<Request> request;
@@ -70,8 +58,6 @@ AdministratorRequestResult<AdministratorEnabledRequest>
 parse_administrator_enabled_request(const nlohmann::json& document);
 AdministratorRequestResult<AdministratorRemoveRequest>
 parse_administrator_remove_request(const nlohmann::json& document);
-AdministratorRequestResult<AdministratorEnrollmentRequest>
-parse_administrator_enrollment_request(const nlohmann::json& document);
 
 // Lists or creates managed administrators. Mutation requests require the
 // expected Core revision and archive hash preconditions.
@@ -85,17 +71,6 @@ Http_JsonResponseParams administrator_password(
 // Enables or disables one managed administrator while preserving the final
 // enabled account and protecting the active password-authenticated identity.
 Http_JsonResponseParams administrator_enabled(
-    MHD_Connection* connection, const std::string& method, const std::string& request);
-
-// Consumes a short-lived enrollment token only after the administrator has
-// been durably persisted. Failed writes leave the token available for retry.
-Http_JsonResponseParams administrator_enrollment(
-    MHD_Connection* connection, const std::string& method, const std::string& request);
-
-// Returns only the optimistic write preconditions and bootstrap state needed
-// before consuming an enrollment capability. The GUI runtime credential may
-// call this endpoint without an administrator bearer.
-Http_JsonResponseParams administrator_enrollment_status(
     MHD_Connection* connection, const std::string& method, const std::string& request);
 
 // Issues a component-bound, short-lived, single-use ticket for one GUI CLI

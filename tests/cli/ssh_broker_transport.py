@@ -65,7 +65,6 @@ class Lab:
         self.auth_response = None
         self.auth_handler = None
         self.auth_delay = 0
-        self.enrollment_users = set()
         self.tickets = set()
         self.front_connections = 0
         self.last_authentication_banner = None
@@ -115,20 +114,14 @@ class Lab:
                     if self.stopping.wait(self.auth_delay):
                         return
                     response = {'version': 1, 'status': 'rejected'}
-                    if request.get('operation') == 'authentication_methods':
-                        method = ('keyboard-interactive'
-                                  if request.get('username') in self.enrollment_users
-                                  else 'password')
-                        response = {'version': 1, 'status': 'methods', 'methods': [method]}
-                    elif request.get('username') == 'test' and request.get('password') == 'test':
+                    if request.get('username') == 'test' and request.get('password') == 'test':
                         ticket = secrets.token_hex(32)
                         self.tickets.add(ticket)
                         response = {'version': 1, 'status': 'accepted', 'identity': 'test',
                                     'authentication_method': 'password', 'cli_ticket': ticket}
                     if self.auth_response is not None:
                         response = self.auth_response
-                    if (self.auth_handler is not None and
-                            request.get('operation') != 'authentication_methods'):
+                    if self.auth_handler is not None:
                         response = self.auth_handler(request)
                     wire = response if isinstance(response, bytes) else json.dumps(response).encode()
                     client.sendall(wire)
@@ -321,41 +314,10 @@ class SshBrokerTests(unittest.TestCase):
         finally:
             transport.close()
 
-    def test_password_is_the_only_method_without_enrollment(self):
+    def test_password_is_the_only_authentication_method(self):
         lab = self.lab()
         lab.ready()
         self.assertEqual(self.offered_methods(lab, 'alice'), ['password'])
-
-    def test_interactive_is_the_only_method_for_enrollment_name(self):
-        lab = self.lab()
-        lab.ready()
-        lab.enrollment_users.add('alice')
-        self.assertEqual(self.offered_methods(lab, 'alice'), ['keyboard-interactive'])
-        self.assertEqual(self.offered_methods(lab, 'bob'), ['password'])
-
-    def test_forced_password_gets_enrollment_hint_only_for_matching_token(self):
-        lab = self.lab()
-        lab.ready()
-        lab.enrollment_users.add('alice')
-
-        with self.assertRaises(paramiko.AuthenticationException):
-            lab.connect(user='alice', password='issued-token')
-        self.assertFalse(any(
-            request.get('operation') == 'authenticate'
-            for request in lab.auth_requests), lab.auth_requests)
-
-    def test_interactive_is_rejected_without_matching_token(self):
-        lab = self.lab()
-        lab.ready()
-
-        def unexpected_prompts(_title, _instructions, _questions):
-            self.fail('server requested interactive answers without an enrollment token')
-
-        with self.assertRaises(paramiko.AuthenticationException):
-            lab.connect_interactive(unexpected_prompts, user='alice')
-        self.assertFalse(any(
-            request.get('operation') == 'authenticate'
-            for request in lab.auth_requests))
 
     def test_wrong_password_never_reaches_cli(self):
         lab = self.lab()
@@ -365,94 +327,6 @@ class SshBrokerTests(unittest.TestCase):
         self.assertEqual(lab.front_connections, 0)
         self.assertEqual(lab.auth_requests[-1]['password'], 'wrong')
         self.assertIsNone(lab.last_authentication_banner)
-
-    def test_keyboard_interactive_completes_enrollment_challenge(self):
-        lab = self.lab()
-        lab.ready()
-        lab.enrollment_users.add('alice')
-        challenge_ticket = secrets.token_hex(32)
-
-        def auth_handler(request):
-            if request.get('operation') == 'authenticate':
-                self.assertEqual(request.get('username'), 'alice')
-                self.assertEqual(request.get('password'), '')
-                return {
-                    'version': 1,
-                    'status': 'challenge_required',
-                    'challenge': {
-                        'ticket': challenge_ticket,
-                        'kind': 'enrollment',
-                        'prompts': [
-                            {'id': 'enrollment_token', 'text': 'Enrollment token:', 'echo': False},
-                            {'id': 'new_password', 'text': 'New password:', 'echo': False},
-                            {'id': 'confirmation', 'text': 'Confirm new password:', 'echo': False},
-                        ],
-                    },
-                }
-            self.assertEqual(request.get('operation'), 'answer_challenge')
-            self.assertEqual(request.get('challenge_ticket'), challenge_ticket)
-            self.assertEqual(request.get('answers'), {
-                'enrollment_token': 'issued-token',
-                'new_password': 'new-password',
-                'confirmation': 'new-password',
-            })
-            ticket = secrets.token_hex(32)
-            lab.tickets.add(ticket)
-            return {
-                'version': 1,
-                'status': 'accepted',
-                'identity': 'alice',
-                'authentication_method': 'enrollment',
-                'cli_ticket': ticket,
-            }
-
-        lab.auth_handler = auth_handler
-        def prompts(title, instructions, questions):
-            self.assertEqual([question for question, _ in questions], [
-                'Enrollment token:', 'New password:', 'Confirm new password:'])
-            return ['issued-token', 'new-password', 'new-password']
-
-        with lab.connect_interactive(prompts, user='alice') as transport:
-            channel = lab.shell(transport)
-            channel.sendall(b'quit\r')
-            self.assertEqual(channel.recv(64), b'quit\r')
-
-        lab.enrollment_users.remove('alice')
-        self.assertEqual(self.offered_methods(lab, 'alice'), ['password'])
-
-    def test_rejected_enrollment_challenge_never_reaches_cli(self):
-        lab = self.lab()
-        lab.ready()
-        lab.enrollment_users.add('alice')
-        challenge_ticket = secrets.token_hex(32)
-
-        def auth_handler(request):
-            if request.get('operation') == 'authenticate':
-                return {
-                    'version': 1,
-                    'status': 'challenge_required',
-                    'challenge': {
-                        'ticket': challenge_ticket,
-                        'kind': 'enrollment',
-                        'prompts': [
-                            {'id': 'enrollment_token', 'text': 'Enrollment token:', 'echo': False},
-                            {'id': 'new_password', 'text': 'New password:', 'echo': False},
-                            {'id': 'confirmation', 'text': 'Confirm new password:', 'echo': False},
-                        ],
-                    },
-                }
-            return {'version': 1, 'status': 'rejected'}
-
-        lab.auth_handler = auth_handler
-
-        def prompts(_title, _instructions, questions):
-            if len(questions) == 1:
-                return ['']
-            return ['wrong-token', 'new-password', 'new-password']
-
-        with self.assertRaises(paramiko.AuthenticationException):
-            lab.connect_interactive(prompts, user='alice')
-        self.assertEqual(lab.front_connections, 0)
 
     def test_missing_auth_socket_fails_closed(self):
         lab = self.lab()
@@ -651,100 +525,6 @@ class SshBrokerTests(unittest.TestCase):
         self.assertIn(b'hello',result.stdout)
         if os.environ.get('SMITHPROXY_EXPECT_PQ_KEX') == '1':
             self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
-
-    def test_openssh_client_completes_keyboard_interactive_enrollment(self):
-        lab = self.lab(); lab.ready()
-        lab.enrollment_users.add('alice')
-        challenge_ticket = secrets.token_hex(32)
-
-        def auth_handler(request):
-            if request.get('operation') == 'authenticate':
-                return {
-                    'version': 1,
-                    'status': 'challenge_required',
-                    'challenge': {
-                        'ticket': challenge_ticket,
-                        'kind': 'enrollment',
-                        'prompts': [
-                            {'id': 'enrollment_token', 'text': 'Enrollment token:', 'echo': False},
-                            {'id': 'new_password', 'text': 'New password:', 'echo': False},
-                            {'id': 'confirmation', 'text': 'Confirm new password:', 'echo': False},
-                        ],
-                    },
-                }
-            self.assertEqual(request.get('answers'), {
-                'enrollment_token': 'issued-token',
-                'new_password': 'new-password',
-                'confirmation': 'new-password',
-            })
-            ticket = secrets.token_hex(32)
-            lab.tickets.add(ticket)
-            return {
-                'version': 1,
-                'status': 'accepted',
-                'identity': 'alice',
-                'authentication_method': 'enrollment',
-                'cli_ticket': ticket,
-            }
-
-        lab.auth_handler = auth_handler
-        known = lab.path / 'known_hosts'
-        known.write_text(f'[127.0.0.1]:{lab.ssh} ' + (lab.path / 'host.pub').read_text())
-        askpass = lab.path / 'askpass'
-        askpass.write_text(
-            '#!/bin/sh\n'
-            'case "$1" in\n'
-            '  *Enrollment*) printf issued-token ;;\n'
-            '  *Confirm*) printf new-password ;;\n'
-            '  *password*) printf new-password ;;\n'
-            '  *) exit 1 ;;\n'
-            'esac\n')
-        askpass.chmod(0o700)
-        env = dict(
-            os.environ,
-            SSH_ASKPASS=str(askpass),
-            SSH_ASKPASS_REQUIRE='force',
-            DISPLAY='test')
-        result = subprocess.run([
-            'ssh', '-F', '/dev/null', '-oStrictHostKeyChecking=yes',
-            '-oUserKnownHostsFile=' + str(known),
-            '-oPreferredAuthentications=keyboard-interactive',
-            '-oKbdInteractiveAuthentication=yes', '-oPasswordAuthentication=no',
-            '-oPubkeyAuthentication=no', '-oConnectTimeout=3',
-            '-p', str(lab.ssh), 'alice@127.0.0.1',
-        ], input=b'quit\r', capture_output=True, env=env, timeout=5)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(b'hello', result.stdout)
-        if os.environ.get('SMITHPROXY_EXPECT_PQ_KEX') == '1':
-            self.assertNotIn(b'not using a post-quantum key exchange', result.stderr)
-
-    def test_openssh_forced_password_explains_enrollment_requirement(self):
-        lab = self.lab(); lab.ready()
-        lab.enrollment_users.add('alice')
-        known = lab.path / 'known_hosts'
-        known.write_text(f'[127.0.0.1]:{lab.ssh} ' + (lab.path / 'host.pub').read_text())
-        askpass = lab.path / 'askpass'
-        askpass.write_text('#!/bin/sh\nprintf issued-token\n')
-        askpass.chmod(0o700)
-        env = dict(
-            os.environ,
-            SSH_ASKPASS=str(askpass),
-            SSH_ASKPASS_REQUIRE='force',
-            DISPLAY='test')
-        result = subprocess.run([
-            'ssh', '-F', '/dev/null', '-oStrictHostKeyChecking=yes',
-            '-oUserKnownHostsFile=' + str(known),
-            '-oPreferredAuthentications=password', '-oPubkeyAuthentication=no',
-            '-oNumberOfPasswordPrompts=1', '-oConnectTimeout=3',
-            '-p', str(lab.ssh), 'alice@127.0.0.1',
-        ], capture_output=True, env=env, timeout=5)
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b'Permission denied (keyboard-interactive)', result.stderr)
-        self.assertFalse(any(
-            request.get('operation') == 'authenticate'
-            for request in lab.auth_requests))
 
     def test_slow_handshakes_do_not_block_other_sessions_or_shutdown(self):
         lab = self.lab(); lab.ready()
