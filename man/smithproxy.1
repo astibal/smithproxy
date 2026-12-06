@@ -118,16 +118,15 @@ the original tree in
 and retires the loose files only after validating both archives.
 .SH INTERACTIVE CLI
 Run
-.B sx_cli
-to connect to the local command server. The wrapper reads the configured CLI
-port and uses a telnet client:
+.B smithproxy-cli
+to authenticate and connect through the local Unix sockets:
 .nf
-    sx_cli
+    smithproxy-cli
 .fi
 .PP
 The CLI supports command completion, contextual help, configuration modes,
-runtime diagnostics and privilege levels. The default base port is 50000 when
-the wrapper cannot read one from the configuration.
+and runtime diagnostics. Every admitted session already carries a Core-verified
+administrator identity; there is no secondary privileged mode.
 .SS Prompt
 With an active color palette, the prompt uses U+2300 DIAMETER SIGN as a
 terminal-sized form of the Smithproxy mark:
@@ -136,11 +135,11 @@ terminal-sized form of the Smithproxy mark:
     smithpr\[u2300]xy(hostname)#
 .fi
 .PP
-The hash prompt indicates privileged mode. Configuration mode, unsaved changes
-and configuration-load errors are appended when applicable. With colors
-disabled, the prompt uses the ASCII form:
+The hash prompt indicates an authenticated administrator session. Configuration
+mode, unsaved changes and configuration-load errors are appended when applicable.
+With colors disabled, the prompt uses the ASCII form:
 .nf
-    smithproxy(hostname)>
+    smithproxy(hostname)#
 .fi
 .SS Terminal colors
 ANSI styling and the palette are controlled per CLI session:

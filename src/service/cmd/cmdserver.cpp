@@ -13,7 +13,6 @@
 #include <service/admin/cli_session_registry.hpp>
 
 #include <service/cfgapi/cfgapi.hpp>
-#include <service/core/authpam.hpp>
 #include <service/core/smithproxy.hpp>
 #include <service/cli/cli_broker.hpp>
 
@@ -156,16 +155,16 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
                                     string_error().c_str());
         return;
     }
+    const bool authenticated_admin =
+        cli_session_is_authenticated_administrator(metadata);
+    if(!authenticated_admin) {
+        Log::get()->events().insert(
+            ERR, "rejected CLI session without an authenticated admin identity");
+        return;
+    }
     sx::admin::AdministratorCliSessionRegistration active_session(
         metadata.authenticated_user, metadata.source, metadata.broker,
         metadata.transport, client_socket);
-    std::string admin_group;
-    std::string enable_password;
-    {
-        const auto lock = std::scoped_lock(CfgFactory::get()->lock());
-        admin_group = CfgFactory::get()->admin_group;
-        enable_password = CfgFactory::get()->cli_enable_password;
-    }
     UpdateBoardSubscriber subscriber(cli_id(), CfgFactory::board());
     Log::get()->events().insert(NOT, "admin CLI access via %s user=%s",
                                 metadata.broker.empty() ? "unknown transport" : metadata.broker.c_str(),
@@ -181,14 +180,10 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
 
     Libcli2SocketOptions options;
     options.banner = "--==[ Smithproxy command line utility ]==--";
-    options.enable_password = std::move(enable_password);
-    const bool authenticated_administrator =
-        cli_session_is_authenticated_administrator(metadata);
-    options.config_access = make_smithproxy_config_access(
-        cli_id(), authenticated_administrator);
+    options.config_access = make_smithproxy_config_access(cli_id());
     if(CfgFactory::get()->using_native_archive()) {
         options.config_documents.push_back(
-            make_admin_config_document(authenticated_administrator));
+            make_admin_config_document(authenticated_admin));
         options.config_documents.push_back(
             make_gui_config_document());
     }
@@ -197,16 +192,6 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.register_commands = [](libcli2::Cli& cli) {
         register_smithproxy_cli2_commands(cli, cli_id());
     };
-#ifdef USE_PAM
-    if (!authenticated_administrator && !admin_group.empty()) {
-        options.authenticate = [admin_group](std::string_view username, std::string_view password) {
-            const std::string user(username), pass(password);
-            if (!sx::auth::pam_auth_user_pass(user.c_str(), pass.c_str())) return -2;
-            return sx::auth::unix_is_group_member(user.c_str(), admin_group.c_str()) ? 0 : -1;
-        };
-        options.privilege_after_auth = options.enable_password.empty();
-    }
-#endif
     libcli2_socket_loop(transport, std::move(options));
 
     Log::get()->remove_remote_target(client_socket);

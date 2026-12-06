@@ -54,8 +54,8 @@ Unix listener and presents the capability, never the password. The broker
 forwards the kernel UID; Core consumes the capability, checks the current
 administrator generation and acknowledges before SSH forwards terminal data.
 Changing/disabling an administrator invalidates pending capabilities and live
-SSH CLI sessions at the next command or idle check. The second CLI PAM login
-is skipped, but the existing `cli.enable_password` policy is unchanged.
+SSH CLI sessions at the next command or idle check. Core admits the redeemed
+administrator directly; there is no second PAM or enable-password tier.
 
 The public Unix listener recognizes a reserved binary SSH bootstrap prefix
 sent immediately after connect. Local clients waiting for the prompt incur a

@@ -159,7 +159,7 @@ tx::TxBasket& tx_basket() {
         {},
         [](tx::Transaction& transaction, std::vector<tx::Op> operations) {
             return CfgFactory::get()->prepare_operations(
-                transaction, std::move(operations), true);
+                transaction, std::move(operations));
         },
     };
     return basket;

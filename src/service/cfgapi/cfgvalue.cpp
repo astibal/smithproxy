@@ -493,9 +493,6 @@ void CfgValueHelp::init() {
 
 
     add("settings.cli", "** configure CLI specific settings");
-    add("settings.cli.enable_password", "legacy CLI privilege password")
-            .help_quick("<secret>: changed only by authenticated administrator channels; empty disables the prompt")
-            .may_be_empty(true);
 
     add("settings.cli.ssh", "SSH CLI listener options");
     add("settings.cli.ssh.enabled", "enable the SSH CLI listener")

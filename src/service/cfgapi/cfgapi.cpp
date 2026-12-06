@@ -1314,29 +1314,19 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1056) {
         return upgrade_to_1056();
     }
+    else if(upgrade_to_num == 1057) {
+        return upgrade_to_1057();
+    }
 
 
     return false;
 }
 
 bool CfgFactory::upgrade_to_1055() {
-    auto& password = CfgFactory::get()->cli_enable_password;
-    if(password.empty() || sx::crypto::password_verifier_supported(password)) {
-        log.event(INF, "secured the legacy CLI enable password verifier");
-        return true;
-    }
-
-    auto plaintext = std::move(password);
-    sx::crypto::Cleanse plaintext_cleanse(plaintext);
-    auto verifier = sx::crypto::password_verifier(plaintext);
-    if(!verifier) {
-        throw sx::cfg::CfgTarError(
-            "cannot derive the legacy CLI enable password verifier");
-    }
-
-    password = std::move(*verifier);
-    cfgapi.getRoot()["settings"]["cli"]["enable_password"] = password;
-    log.event(NOT, "migrated the legacy CLI enable password to a KDF verifier");
+    // Schema 1055 originally protected the plaintext-console privilege
+    // password. Keep the historical step so older archives advance through
+    // the same version sequence; schema 1057 removes the retired setting.
+    log.event(INF, "retained the historical CLI credential schema milestone");
     return true;
 }
 
@@ -1383,6 +1373,26 @@ bool CfgFactory::upgrade_to_1056() {
     }
 
     log.event(INF, "migrated interface roles to the flat ordered-list schema");
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1057() {
+    auto& root = cfgapi.getRoot();
+    const bool has_cli_settings = root.exists("settings") &&
+        root["settings"].exists("cli");
+    if(!has_cli_settings) {
+        log.event(INF, "prepared the administrator-only CLI schema");
+        return true;
+    }
+
+    auto& cli = root["settings"]["cli"];
+    if(cli.exists("enable_password")) {
+        cli.remove("enable_password");
+        log.event(NOT, "removed the retired CLI enable password");
+    }
+    else {
+        log.event(INF, "prepared the administrator-only CLI schema");
+    }
     return true;
 }
 
@@ -1871,16 +1881,6 @@ bool CfgFactory::load_settings () {
     load_if_exists_or_keep(cfgapi.getRoot()["settings"], "messages_dir", dir_msg_templates);
 
     if(cfgapi.getRoot()["settings"].exists("cli")) {
-        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["cli"], "enable_password", CfgFactory::get()->cli_enable_password);
-        const auto& enable_password = CfgFactory::get()->cli_enable_password;
-        const bool verifier_required = CfgFactory::get()->schema_version >= 1055;
-        const bool valid_verifier = enable_password.empty() ||
-            sx::crypto::password_verifier_supported(enable_password);
-        if(verifier_required && !valid_verifier) {
-            CfgFactory::LOAD_ERRORS = true;
-            _err("settings.cli.enable_password is not a supported password verifier");
-            return false;
-        }
         if(cfgapi.getRoot()["settings"]["cli"].exists("ssh")) {
             const auto& ssh = cfgapi.getRoot()["settings"]["cli"]["ssh"];
             auto& options = CfgFactory::get()->cli_ssh;
@@ -6332,13 +6332,7 @@ sx::cfg::tx::Result<sx::cfg::tx::Committed> CfgFactory::commit_new_entry(
 
 sx::cfg::tx::Result<sx::cfg::tx::Prepared> CfgFactory::prepare_operations(
     sx::cfg::tx::Transaction& transaction,
-    std::vector<sx::cfg::tx::Op> operations,
-    bool allow_cli_password_change) {
-    if(auto issue = prepare_cli_enable_password_change(
-           operations, allow_cli_password_change)) {
-        return std::move(*issue);
-    }
-
+    std::vector<sx::cfg::tx::Op> operations) {
     // Root Smithproxy collections get their canonical defaults from the same
     // builders used by CLI. Generic nested Add operations remain empty and can
     // be populated by later operations in the same candidate.
@@ -6350,53 +6344,6 @@ sx::cfg::tx::Result<sx::cfg::tx::Prepared> CfgFactory::prepare_operations(
                 return build_new_entry(collection, section, name);
             };
         });
-}
-
-std::optional<sx::cfg::tx::Issue> CfgFactory::prepare_cli_enable_password_change(
-    std::vector<sx::cfg::tx::Op>& operations,
-    bool allowed) {
-    constexpr std::string_view cli_password_path =
-        "settings.cli.enable_password";
-
-    for(std::size_t index = 0; index < operations.size(); ++index) {
-        auto* set = std::get_if<sx::cfg::tx::Set>(&operations[index]);
-        if(!set || set->path != cli_password_path) continue;
-
-        if(!allowed) {
-            return sx::cfg::tx::Issue{
-                index,
-                "protected_credential",
-                set->path,
-                "the CLI enable password requires an authenticated administrator channel",
-            };
-        }
-
-        auto* password = std::get_if<std::string>(&set->value);
-        if(!password) {
-            return sx::cfg::tx::Issue{
-                index,
-                "invalid_value",
-                set->path,
-                "the CLI enable password must be a string",
-            };
-        }
-        if(password->empty()) continue;
-
-        auto plaintext = std::move(*password);
-        sx::crypto::Cleanse plaintext_cleanse(plaintext);
-        auto verifier = sx::crypto::password_verifier(plaintext);
-        if(!verifier) {
-            return sx::cfg::tx::Issue{
-                index,
-                "invalid_value",
-                set->path,
-                "the CLI enable password cannot be converted to a verifier",
-            };
-        }
-        *password = std::move(*verifier);
-    }
-
-    return std::nullopt;
 }
 
 std::pair<bool, std::string> CfgFactory::cfg_add_prepare_params(std::string const& section, std::vector<std::string>& args) {
@@ -7205,7 +7152,6 @@ int save_settings(Config& ex) {
     admin_objects.add("group", Setting::TypeString) = CfgFactory::get()->admin_group;
 
     Setting& cli_objects = objects.add("cli", Setting::TypeGroup);
-    cli_objects.add("enable_password", Setting::TypeString) = CfgFactory::get()->cli_enable_password;
     Setting& ssh_objects = cli_objects.add("ssh", Setting::TypeGroup);
     const auto& ssh = CfgFactory::get()->cli_ssh;
     ssh_objects.add("enabled", Setting::TypeBoolean) = CfgFactory::get()->cli_ssh_enabled;

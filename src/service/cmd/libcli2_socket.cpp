@@ -1,6 +1,5 @@
 #include "libcli2_socket.hpp"
 
-#include <utils/crypto.hpp>
 #include "cli_socket_io.hpp"
 
 #include <algorithm>
@@ -176,6 +175,9 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
     libcli2::Cli cli;
     libcli2::Context context;
     context.mode = "0";
+    // The socket loop begins only after Core has redeemed an admin ticket.
+    // There is no unauthenticated or second-tier privilege state here.
+    context.privilege = 15;
     context.io_handle = transport.output_fd();
     context.color_mode = libcli2::ColorMode::automatic;
     context.color_capable = true;
@@ -188,17 +190,7 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
     ConfigCli2Session config(
         std::move(options.config_access), std::move(options.config_documents));
     context.user_data = &config;
-    // An installation without an enable password intentionally has no second
-    // authentication tier, so authenticated/local sessions start privileged.
-    if (options.enable_password.empty()) context.privilege = 15;
     config.register_commands(cli);
-    cli.command("enable")
-        .help("Enter privileged mode")
-        .available_if([](const libcli2::Context& value) { return value.privilege < 15; });
-    cli.command("disable")
-        .help("Leave privileged mode")
-        .available_if([](const libcli2::Context& value) { return value.privilege >= 15; })
-        .handler([](libcli2::Context& value, const libcli2::Invocation&) { value.privilege = 0; return 0; });
     cli.command("quit").help("Close this CLI session")
         .handler([](libcli2::Context&, const libcli2::Invocation&) { return 1; });
     cli.command("exit").help("Leave configuration mode or close this CLI session")
@@ -260,39 +252,10 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
     });
     if (!options.banner.empty()) sx::cli::write_all(transport, context.decor().heading(options.banner) + "\r\n");
 
-    if (options.authenticate) {
-        bool accepted = false;
-        for (int attempt = 0; attempt < 3 && !accepted; ++attempt) {
-            std::string username, password;
-            if (!editor.read_line("Username: ", username) || !editor.read_line("Password: ", password, false)) return -1;
-            accepted = options.authenticate(username, password) == 0;
-            if (!accepted) sx::cli::write_all(transport, context.decor().error("Access denied") + "\r\n");
-        }
-        if (!accepted) return -1;
-        if (options.privilege_after_auth) context.privilege = 15;
-    }
-
     std::string line;
     while (editor.read_line(options.prompt ? options.prompt(context) : "smithproxy> ", line)) {
         if(options.session_valid && !options.session_valid()) {
             break;
-        }
-        bool enable_request = line == "enable";
-        if (!enable_request && line.find(' ') == std::string::npos) {
-            const auto candidates = cli.complete(line, context);
-            enable_request = candidates.items.size() == 1 && candidates.items.front().value == "enable";
-        }
-        if (enable_request && context.privilege < 15) {
-            if (options.enable_password.empty()) context.privilege = 15;
-            else {
-                std::string password;
-                if (!editor.read_line("Password: ", password, false)) break;
-                if (sx::crypto::password_matches(password, options.enable_password)) {
-                    context.privilege = 15;
-                }
-                else sx::cli::write_all(transport, context.decor().error("Access denied") + "\r\n");
-            }
-            continue;
         }
         const auto result = cli.execute(line, context);
         if (result.handler_status == 1) break;

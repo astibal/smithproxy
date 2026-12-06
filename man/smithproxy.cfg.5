@@ -130,8 +130,8 @@ Destination template for exported TLS key material.
 .B log_file, log_level, log_console
 File and console logging configuration.
 .TP
-.B settings.cli.port, settings.cli.enable_password
-Interactive CLI base port and privileged-mode password.
+.B settings.cli.ssh
+Authenticated SSH CLI listener state, address, port and interface binding.
 .TP
 .B settings.http_api
 HTTP API keys, token lifetime, bind address/interface, port and access
@@ -346,7 +346,7 @@ One-time migration memento of the retired loose configuration tree.
 Default local capture directory.
 .SH SECURITY
 Do not expose the CLI or HTTP API without access controls. Protect private keys,
-API keys, enable passwords, packet captures and TLS key logs. Validate changes
+administrator credentials, API keys, packet captures and TLS key logs. Validate changes
 before reload; an invalid listener or routing configuration can interrupt or
 bypass inspection.
 .SH SEE ALSO

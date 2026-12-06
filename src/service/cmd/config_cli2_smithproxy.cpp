@@ -149,7 +149,6 @@ bool transaction_set(
     std::string const& subscriber_id,
     std::string path,
     tx::Value value,
-    bool allow_cli_password_change,
     std::string& error) {
     // Creating a Transaction captures the current revision and acquires its
     // commit lease. Until this object is destroyed or committed, no other
@@ -162,8 +161,7 @@ bool transaction_set(
 
     auto prepared = CfgFactory::get()->prepare_operations(
         *transaction,
-        {tx::Set {path, std::move(value)}},
-        allow_cli_password_change);
+        {tx::Set {path, std::move(value)}});
     if(!prepared) {
         error = prepared.error().detail;
         return false;
@@ -328,8 +326,7 @@ std::string policy_description(const libconfig::Setting& policy, const libconfig
 }  // namespace
 
 ConfigCli2Access make_smithproxy_config_access(
-    std::string subscriber_id,
-    bool authenticated_administrator) {
+    std::string subscriber_id) {
 
     ConfigCli2Access access;
     access.root = []() -> libconfig::Setting& { return CfgFactory::cfg_root(); };
@@ -358,17 +355,14 @@ ConfigCli2Access make_smithproxy_config_access(
             for (auto value : entry->get().suggestion_generate(section, name)) result.push_back({std::move(value), {}});
         return result;
     };
-    access.authorize_mutation = [authenticated_administrator](
-        std::string_view path,
-        std::string_view member,
+    access.authorize_mutation = [](
+        std::string_view,
+        std::string_view,
         ConfigMutation,
         int session_privilege) {
-        const bool enable_password = path == "settings.cli" &&
-            member == "enable_password";
-        if(enable_password) return authenticated_administrator;
         return session_privilege >= 15;
     };
-    access.set = [subscriber_id, authenticated_administrator](
+    access.set = [subscriber_id](
         std::string_view path, std::string_view property,
                                        const std::vector<std::string>& values, std::string& error) {
         auto guard = CfgFactory::write_gate()->enter(CfgFactory::lock());
@@ -426,7 +420,6 @@ ConfigCli2Access make_smithproxy_config_access(
                 subscriber_id,
                 std::move(transaction_path),
                 std::move(*value),
-                authenticated_administrator,
                 error);
         }
         std::string previous_value;
