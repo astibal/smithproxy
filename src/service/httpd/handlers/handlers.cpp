@@ -132,7 +132,24 @@ namespace sx::webserver {
         const auto& username = login.request->username;
         const auto& password = login.request->password;
         const auto source = authorized::client_address(connection);
-        const auto authentication = sx::admin::authenticate(source, username, password);
+        auto authentication = sx::admin::authenticate(source, username, password);
+        if(authentication.status == sx::admin::LoginStatus::password_change_required) {
+            response.response = {{"error", "password_change_required"}};
+            if(!login.request->new_password) return response;
+
+            const auto initialized = CfgFactory::initialize_admin_password(
+                username, *login.request->new_password);
+            if(!initialized.ok()) {
+                response.response = {{"error", "initial_password_rejected"}};
+                response.response_code = MHD_HTTP_CONFLICT;
+                return response;
+            }
+
+            // Initializing a verifier grants no authority. Authenticate the
+            // persisted credential normally before creating an HTTP session.
+            authentication = sx::admin::authenticate(
+                source, username, *login.request->new_password);
+        }
         if(authentication.status == sx::admin::LoginStatus::throttled) {
             response.response_code = MHD_HTTP_TOO_MANY_REQUESTS;
             response.headers.emplace_back(

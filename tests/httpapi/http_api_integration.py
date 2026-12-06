@@ -280,6 +280,35 @@ def run(args):
             else:
                 assert ngtcp2["linkage"] == "disabled"
 
+            login_headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body="username=admin&password=", headers=login_headers)
+            assert status == 401, (status, payload)
+            assert json.loads(payload) == {
+                "error": "password_change_required",
+            }
+
+            initial_password = "integration-password"
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=(
+                    "username=admin&password=&new_password="
+                    f"{initial_password}&confirm_password={initial_password}"
+                ),
+                headers=login_headers)
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["csrf_token"]
+
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=f"username=admin&password={initial_password}",
+                headers=login_headers)
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["csrf_token"]
+
             status, headers, payload = api_request(
                 api_port, "POST", "/api/authorize",
                 body=json.dumps({"access_key": api_key}),

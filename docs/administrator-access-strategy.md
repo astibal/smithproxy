@@ -58,6 +58,13 @@ appliance administrator's responsibility. Concurrent first-login attempts are
 resolved by the atomic configuration write; no separate bootstrap state
 machine is introduced.
 
+Credential input validation is a separate boundary from password policy.
+Before a username or password reaches authentication, policy evaluation or
+persistence, shared validation must reject malformed encodings, prohibited
+control data and unreasonable sizes consistently across every frontend.
+Transport parsing and field whitelisting provide structural sanitation only;
+they do not by themselves complete this validation requirement.
+
 ## Administrative transports
 
 - Administrative frontends share the same Core authenticator and
