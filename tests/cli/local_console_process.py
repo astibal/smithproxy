@@ -71,12 +71,17 @@ class LocalConsoleLab:
                 with client:
                     request = json.loads(client.recv(4096))
                     observed.append(request)
-                    assert request["transport"] == "local"
-                    assert len(request["handoff_proof"]) == 64
-                    assert set(request["handoff_proof"]) <= set("0123456789abcdef")
-                    if proof is None:
-                        proof = request["handoff_proof"]
-                    assert request["handoff_proof"] == proof
+                    if request["operation"] == "authenticate":
+                        assert request["transport"] == "local"
+                        assert len(request["handoff_proof"]) == 64
+                        assert set(request["handoff_proof"]) <= set(
+                            "0123456789abcdef")
+                        if proof is None:
+                            proof = request["handoff_proof"]
+                        assert request["handoff_proof"] == proof
+                    else:
+                        assert request["operation"] == "initialize_password"
+                        assert "handoff_proof" not in request
                     if response is not None:
                         client.sendall(json.dumps(response).encode())
         self.start_thread(server)
@@ -221,6 +226,56 @@ class LocalConsoleProcessTests(unittest.TestCase):
         self.assertEqual(lab.wait(), 1)
         self.assertEqual(auth_requests[0]["operation"], "authenticate")
         self.assertEqual(auth_requests[0]["password"], "")
+        self.cli_connection_absent(lab)
+
+    def test_required_initial_password_is_confirmed_and_verified(self):
+        lab = self.lab()
+        ticket = secrets.token_hex(32)
+        auth_requests = []
+        cli_preambles = []
+        lab.serve_auth([
+            {"version": 1, "status": "password_change_required",
+             "identity": "alice"},
+            {"version": 1, "status": "password_initialized"},
+            {"version": 1, "status": "accepted", "identity": "alice",
+             "authentication_method": "password", "cli_ticket": ticket},
+        ], auth_requests)
+        lab.serve_cli(ticket, cli_preambles)
+        _, master = lab.start_client()
+        lab.read_until(b"Password: ")
+        os.write(master, b"\n")
+        lab.read_until(b"New password: ")
+        os.write(master, b"replacement\n")
+        lab.read_until(b"Confirm new password: ")
+        os.write(master, b"replacement\n")
+        lab.read_until(b"FULL-ADMIN")
+        os.write(master, b"show\n")
+        lab.read_until(b"OK")
+        self.assertEqual(lab.wait(), 0)
+        self.assertEqual(
+            [request["operation"] for request in auth_requests],
+            ["authenticate", "initialize_password", "authenticate"])
+        self.assertEqual(auth_requests[1]["password"], "replacement")
+        self.assertEqual(auth_requests[2]["password"], "replacement")
+        self.assertEqual(len(cli_preambles), 1)
+
+    def test_mismatched_initial_passwords_never_reach_core(self):
+        lab = self.lab()
+        auth_requests = []
+        lab.serve_auth([
+            {"version": 1, "status": "password_change_required",
+             "identity": "alice"},
+        ], auth_requests)
+        _, master = lab.start_client()
+        lab.read_until(b"Password: ")
+        os.write(master, b"\n")
+        lab.read_until(b"New password: ")
+        os.write(master, b"first-password\n")
+        lab.read_until(b"Confirm new password: ")
+        os.write(master, b"different-password\n")
+        lab.read_until(b"passwords do not match")
+        self.assertEqual(lab.wait(), 1)
+        self.assertEqual(len(auth_requests), 1)
         self.cli_connection_absent(lab)
 
     def cli_connection_absent(self, lab):

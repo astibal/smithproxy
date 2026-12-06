@@ -179,6 +179,25 @@ std::optional<std::string> read_line(
     return std::move(secret.value);
 }
 
+// Presents bounded line prompts through the already verified controlling
+// terminal without exposing its descriptor and terminal-state pair to callers.
+class ConsoleInput {
+public:
+    ConsoleInput(int fd, TerminalState& terminal): fd_(fd), terminal_(terminal) {}
+
+    std::optional<std::string> read(
+        std::string_view prompt,
+        bool echo,
+        std::size_t maximum,
+        bool allow_empty = false) {
+        return read_line(fd_, terminal_, prompt, echo, maximum, allow_empty);
+    }
+
+private:
+    int fd_;
+    TerminalState& terminal_;
+};
+
 bool printable_username(std::string_view value) {
     return !value.empty() && value.size() <= 128U &&
         std::all_of(value.begin(), value.end(), [](unsigned char ch) {
@@ -271,15 +290,99 @@ int connect_unix(
     return ::fcntl(socket.get(), F_DUPFD_CLOEXEC, 0);
 }
 
-sx::comm::cli::AuthSocketClient::State wait_for_authentication(
-    sx::comm::cli::AuthSocketClient& client) {
+// Owns the stable identity and trusted endpoint for one local login attempt.
+// Callers select a protocol operation without repeatedly assembling its socket
+// path, UID, username and handoff binding.
+class LocalAuthSession {
+public:
     using State = sx::comm::cli::AuthSocketClient::State;
-    while(!interrupted) {
-        const auto state = client.poll();
-        if(state != State::pending) return state;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    LocalAuthSession(
+        std::string path,
+        std::string username,
+        uid_t owner,
+        const SecretString& proof):
+        path_(std::move(path)),
+        username_(std::move(username)),
+        owner_(owner),
+        proof_(proof) {}
+
+    State authenticate(const SecretString& password) {
+        const bool started = client_.start(
+            path_,
+            username_.c_str(),
+            password.value.c_str(),
+            owner_,
+            {},
+            proof_.value);
+        if(!started) return State::unavailable;
+        return wait();
     }
-    return State::unavailable;
+
+    State initialize_password(const SecretString& password) {
+        const bool started = client_.start_password_initialization(
+            path_, username_.c_str(), password.value.c_str(), owner_);
+        if(!started) return State::unavailable;
+        return wait();
+    }
+
+    std::string take_ticket() {
+        auto ticket = std::move(client_.ticket);
+        client_.ticket.clear();
+        return ticket;
+    }
+
+private:
+    State wait() {
+        while(!interrupted) {
+            const auto state = client_.poll();
+            if(state != State::pending) return state;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return State::unavailable;
+    }
+
+    sx::comm::cli::AuthSocketClient client_;
+    std::string path_;
+    std::string username_;
+    uid_t owner_;
+    const SecretString& proof_;
+};
+
+// Collects and confirms the first usable password, persists it through Core's
+// one-time transaction, and returns it for an ordinary authentication retry.
+bool initialize_admin_password(
+    ConsoleInput& input,
+    LocalAuthSession& authentication,
+    SecretString& secret) {
+    auto password = input.read("New password: ", false, 1024);
+    if(!password) {
+        std::cerr << "smithproxy-cli: new password input was interrupted\n";
+        return false;
+    }
+    SecretString candidate{std::move(*password)};
+
+    auto confirmation = input.read("Confirm new password: ", false, 1024);
+    if(!confirmation) {
+        std::cerr << "smithproxy-cli: password confirmation was interrupted\n";
+        return false;
+    }
+    SecretString repeated{std::move(*confirmation)};
+    if(candidate.value != repeated.value) {
+        std::cerr << "smithproxy-cli: passwords do not match\n";
+        return false;
+    }
+    repeated.clear();
+
+    const auto state = authentication.initialize_password(candidate);
+    if(state != LocalAuthSession::State::password_initialized) {
+        std::cerr << "smithproxy-cli: initial password was rejected\n";
+        return false;
+    }
+
+    secret.clear();
+    secret.value.swap(candidate.value);
+    return true;
 }
 
 int relay_terminal(int terminal_fd, int socket_fd) {
@@ -420,9 +523,10 @@ int run_local_console(LocalConsoleOptions options) {
         std::cerr << "smithproxy-cli: cannot read terminal state\n";
         return 1;
     }
+    ConsoleInput input(terminal_fd, terminal);
 
     auto username = options.username;
-    if(!username) username = read_line(terminal_fd, terminal, "Username: ", true, 128);
+    if(!username) username = input.read("Username: ", true, 128);
     if(!username || !printable_username(*username)) {
         std::cerr << "smithproxy-cli: invalid administrator username\n";
         return 1;
@@ -442,24 +546,28 @@ int run_local_console(LocalConsoleOptions options) {
     }
     SecretString proof{std::move(*generated_proof)};
 
-    AuthSocketClient authentication;
     const auto auth_path = options.auth_socket_path.string();
-    using State = AuthSocketClient::State;
-    auto password = read_line(
-        terminal_fd, terminal, "Password: ", false, 1024, true);
+    LocalAuthSession authentication(
+        auth_path, *username, *auth_owner, proof);
+    using State = LocalAuthSession::State;
+    auto password = input.read("Password: ", false, 1024, true);
     if(!password) {
         std::cerr << "smithproxy-cli: password input was interrupted\n";
         return 1;
     }
     SecretString secret{std::move(*password)};
-    const bool started = authentication.start(
-        auth_path, username->c_str(), secret.value.c_str(),
-        *auth_owner, {}, proof.value);
-    if(!started) {
-        std::cerr << "smithproxy-cli: cannot submit administrator authentication\n";
-        return 1;
+    auto state = authentication.authenticate(secret);
+
+    if(state == State::password_change_required) {
+        secret.clear();
+        const bool initialized = initialize_admin_password(
+            input,
+            authentication,
+            secret);
+        if(!initialized) return 1;
+
+        state = authentication.authenticate(secret);
     }
-    const auto state = wait_for_authentication(authentication);
 
     if(state == State::throttled) {
         std::cerr << "smithproxy-cli: authentication throttled; retry later\n";
@@ -470,8 +578,7 @@ int run_local_console(LocalConsoleOptions options) {
         return 1;
     }
 
-    SecretString ticket{std::move(authentication.ticket)};
-    authentication.ticket.clear();
+    SecretString ticket{authentication.take_ticket()};
     OwnedFd cli(connect_unix(options.cli_socket_path, *cli_owner, handoff_timeout_ms));
     if(cli.get() < 0) {
         std::cerr << "smithproxy-cli: cannot connect to the protected CLI socket\n";
