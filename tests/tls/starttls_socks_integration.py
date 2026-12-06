@@ -178,7 +178,7 @@ class StartTlsOrigin:
             self.finished.set()
 
 
-def make_config(source, destination, worktree, runtime, socks_port, cli_port):
+def make_config(source, destination, worktree, runtime, socks_port):
     config = source.read_text()
     # Legacy startup migrates these fixture resources into CFtar. The stock
     # native configuration no longer carries filesystem resource paths.
@@ -194,7 +194,8 @@ def make_config(source, destination, worktree, runtime, socks_port, cli_port):
         "async_dns = TRUE;":
             "async_dns = TRUE;\n        ipver_mixing = TRUE;\n        prefer_ipv6 = TRUE;",
         "socks_workers = 0;": f"socks_workers = 1;\n    socks_port = \"{socks_port}\";",
-        "port = 50000;": f"port = {cli_port};",
+        "ssh = {\n            enabled = TRUE;":
+            "ssh = {\n            enabled = FALSE;",
         'log_file = "/var/log/smithproxy/messages.%s.log";':
             f'log_file = "{runtime}/messages.%s.log";',
         'sslkeylog_file = "/var/log/smithproxy/sslkeylog.%s.log";':
@@ -360,9 +361,8 @@ def run(args):
         runtime = pathlib.Path(temp)
         config = runtime / "smithproxy.cfg"
         socks_port = free_port()
-        cli_port = free_port()
         make_config(worktree / "etc/smithproxy.cfg", config, worktree, runtime,
-                    socks_port, cli_port)
+                    socks_port)
         if args.implicit_tls:
             # The stable repository origin certificate may be expired and is
             # self-signed. Exercise transport ordering without trust checks.

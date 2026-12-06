@@ -6,17 +6,31 @@ import argparse
 import os
 import pathlib
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 TLS_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "tls"
 sys.path.insert(0, str(TLS_HELPERS))
 from starttls_socks_integration import free_port, make_config
 
-CLI_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "cli"
-sys.path.insert(0, str(CLI_HELPERS))
-from libcli2_process_e2e import wait_for_port
+
+def wait_for_socket(process, path):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            output, _ = process.communicate()
+            raise AssertionError(
+                f"Smithproxy exited early ({process.returncode}):\n{output}")
+        try:
+            if stat.S_ISSOCK(path.stat().st_mode):
+                return
+        except FileNotFoundError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError("local CLI socket did not become ready")
 
 
 def run(args):
@@ -26,15 +40,14 @@ def run(args):
         runtime = pathlib.Path(temp)
         config = runtime / "smithproxy.cfg"
         socks_port = free_port()
-        cli_port = free_port()
         api_port = free_port()
+        cli_socket = runtime / "cli.sock"
         make_config(
             source / "etc/smithproxy.cfg",
             config,
             source,
             runtime,
             socks_port,
-            cli_port,
         )
 
         text = config.read_text().replace(
@@ -47,7 +60,7 @@ def run(args):
         runtime_key = runtime / "gui-api.key"
         process = subprocess.Popen(
             [str(executable), "--config-file", str(config), "--no-api",
-             "--cli-socket", str(runtime / "cli.sock")],
+             "--cli-socket", str(cli_socket)],
             cwd=source,
             env={
                 **os.environ,
@@ -61,7 +74,7 @@ def run(args):
 
         output = ""
         try:
-            wait_for_port(process, cli_port)
+            wait_for_socket(process, cli_socket)
             with socket.socket() as connection:
                 connection.settimeout(0.5)
                 assert connection.connect_ex(("127.0.0.1", api_port)) != 0

@@ -85,7 +85,6 @@ def run(args: argparse.Namespace) -> None:
             source,
             runtime,
             free_port(),
-            free_port(),
         )
 
         process = subprocess.Popen(

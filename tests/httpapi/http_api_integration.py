@@ -20,10 +20,6 @@ TLS_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "tls"
 sys.path.insert(0, str(TLS_HELPERS))
 from starttls_socks_integration import Address, free_port, make_config, socks_connect
 
-CLI_HELPERS = pathlib.Path(__file__).resolve().parents[1] / "cli"
-sys.path.insert(0, str(CLI_HELPERS))
-from libcli2_process_e2e import Cli, wait_for_port
-
 from core_api_contract import assert_registration_coverage, assert_registry_contract
 
 
@@ -195,10 +191,9 @@ def run(args):
         runtime = pathlib.Path(temp)
         config = runtime / "smithproxy.cfg"
         socks_port = free_port()
-        cli_port = free_port()
         api_port = free_port()
         make_config(source / "etc/smithproxy.cfg", config, source, runtime,
-                    socks_port, cli_port)
+                    socks_port)
 
         api_key = "smithproxy-integration-api-key"
         administrator_api_key = "smithproxy-integration-administrator-key"
@@ -252,14 +247,11 @@ def run(args):
         output = ""
         proxied = None
         origin_peer = None
-        cli = None
         tls_origin = HoldingTlsOrigin(source / "etc/certs/default/srv-cert.pem",
                                       source / "etc/certs/default/srv-key.pem")
         tls_client = None
         try:
             wait_for_api(process, api_port)
-            wait_for_port(process, cli_port)
-            cli = Cli(cli_port)
 
             status, _, payload = api_request(api_port, "GET", "/api/status/ping")
             assert status == 200
@@ -592,8 +584,6 @@ def run(args):
             assert json.loads(payload) == {"error": "access denied"}
             print("HTTP API control plane: PASS")
         finally:
-            if cli is not None:
-                cli.sock.close()
             if proxied is not None:
                 proxied.close()
             if origin_peer is not None:

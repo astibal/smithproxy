@@ -34,7 +34,6 @@ def run(args):
             source,
             runtime,
             free_port(),
-            free_port(),
         )
 
         text = config.read_text()
