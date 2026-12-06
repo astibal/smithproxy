@@ -3,6 +3,7 @@
 #include "admin_recovery_archive.hpp"
 
 #include <utils/crypto.hpp>
+#include <utils/fd_io.hpp>
 
 #include <array>
 #include <cerrno>
@@ -195,7 +196,7 @@ namespace sx::admin {
 int run_admin_recovery_command(const std::string& archive_path) {
     if(::geteuid() != 0) {
         const char message[] = "smithproxy: --admin-recovery requires root\n";
-        (void)::write(STDERR_FILENO, message, sizeof(message) - 1U);
+        if(!sx::io::write_all(STDERR_FILENO, message)) return EXIT_FAILURE;
         return EXIT_FAILURE;
     }
 
@@ -205,7 +206,7 @@ int run_admin_recovery_command(const std::string& archive_path) {
     if(!signals.available() || !terminal.available()) {
         const char message[] =
             "smithproxy: --admin-recovery requires a controlling terminal\n";
-        (void)::write(STDERR_FILENO, message, sizeof(message) - 1U);
+        if(!sx::io::write_all(STDERR_FILENO, message)) return EXIT_FAILURE;
         return EXIT_FAILURE;
     }
     if(!write_warning(terminal, archive_path)) return EXIT_FAILURE;
