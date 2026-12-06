@@ -409,7 +409,8 @@ public:
     int num_workers_http_connect = 0;
 
     std::string cli_enable_password;
-    bool cli_ssh_enabled = false;
+    // Authenticated administrative transports are available by default.
+    bool cli_ssh_enabled = true;
     sx::comm::cli::SshConfig cli_ssh;
 
     std::string syslog_server;

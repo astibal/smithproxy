@@ -70,8 +70,8 @@ same UID as Core (the built-in broker knows the configured Core run-as UID).
 The existing printable-ASCII credential policy remains. libssh exposes
 passwords as C strings; embedded NUL truncation remains a known limitation,
 covered by an expected-failure regression test. User public-key authentication
-is not part of this patch. SSH remains disabled by default,
-with a loopback-only default address.
+is not part of this patch. SSH is enabled by default on the loopback-only
+default address.
 
 Restart Smithproxy with the updated configuration, then connect interactively:
 
