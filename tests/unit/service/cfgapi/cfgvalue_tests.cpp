@@ -181,8 +181,6 @@ TEST(CfgValue, RuntimeTuningFieldsAreRegisteredWithExactBounds) {
 
 TEST(CfgValue, ActiveListenerAndCaptureFieldsAreRegistered) {
     for(const auto* path : {
-            "settings.cli.address",
-            "settings.cli.bind_interface",
             "settings.cli.ssh.enabled",
             "settings.cli.ssh.address",
             "settings.cli.ssh.port",

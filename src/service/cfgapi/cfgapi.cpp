@@ -1871,12 +1871,6 @@ bool CfgFactory::load_settings () {
     load_if_exists_or_keep(cfgapi.getRoot()["settings"], "messages_dir", dir_msg_templates);
 
     if(cfgapi.getRoot()["settings"].exists("cli")) {
-        load_if_exists_or_keep<int>(cfgapi.getRoot()["settings"]["cli"], "port",
-                            CfgFactory::get()->cli_port_base);
-        CfgFactory::get()->cli_port = CfgFactory::get()->cli_port_base;
-        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["cli"], "address", CfgFactory::get()->cli_address);
-        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["cli"], "bind_interface", CfgFactory::get()->cli_bind_interface);
-
         load_if_exists_or_keep(cfgapi.getRoot()["settings"]["cli"], "enable_password", CfgFactory::get()->cli_enable_password);
         const auto& enable_password = CfgFactory::get()->cli_enable_password;
         const bool verifier_required = CfgFactory::get()->schema_version >= 1055;
@@ -5249,10 +5243,6 @@ bool CfgFactory::apply_tenant_config () {
         ret += apply_tenant_index(listen_udp_port, tenant_index);
         ret += apply_tenant_index(listen_socks_port, tenant_index);
         ret += apply_tenant_index(listen_http_connect_port, tenant_index);
-        auto const cli_port = cfgapi_detail::offset_transport_port(
-            std::to_string(CfgFactory::get()->cli_port), tenant_index);
-        if(cli_port) CfgFactory::get()->cli_port = *cli_port;
-        else ret -= 1;
     }
 
     return (ret == 0);
@@ -7215,9 +7205,6 @@ int save_settings(Config& ex) {
     admin_objects.add("group", Setting::TypeString) = CfgFactory::get()->admin_group;
 
     Setting& cli_objects = objects.add("cli", Setting::TypeGroup);
-    cli_objects.add("port", Setting::TypeInt) = CfgFactory::get()->cli_port_base;
-    cli_objects.add("address", Setting::TypeString) = CfgFactory::get()->cli_address;
-    cli_objects.add("bind_interface", Setting::TypeString) = CfgFactory::get()->cli_bind_interface;
     cli_objects.add("enable_password", Setting::TypeString) = CfgFactory::get()->cli_enable_password;
     Setting& ssh_objects = cli_objects.add("ssh", Setting::TypeGroup);
     const auto& ssh = CfgFactory::get()->cli_ssh;

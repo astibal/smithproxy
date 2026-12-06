@@ -408,10 +408,6 @@ public:
     int num_workers_socks = 0;
     int num_workers_http_connect = 0;
 
-    int cli_port = 50000;
-    int cli_port_base = 50000;
-    std::string cli_address = "127.0.0.1";
-    std::string cli_bind_interface;
     std::string cli_enable_password;
     bool cli_ssh_enabled = false;
     sx::comm::cli::SshConfig cli_ssh;

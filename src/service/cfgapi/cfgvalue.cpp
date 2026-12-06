@@ -493,15 +493,6 @@ void CfgValueHelp::init() {
 
 
     add("settings.cli", "** configure CLI specific settings");
-    add("settings.cli.port", "base port where CLI is listening for telnet connections")
-            .may_be_empty(false)
-            .value_filter(VALUE_UINT_RANGE<1024, 65535>);
-    add("settings.cli.address", "address where the plaintext CLI listener binds")
-            .may_be_empty(false)
-            .value_filter(CfgValue::VALUE_ANY);
-    add("settings.cli.bind_interface", "interface used by the plaintext CLI listener")
-            .may_be_empty(true)
-            .value_filter(CfgValue::VALUE_ANY);
     add("settings.cli.enable_password", "legacy CLI privilege password")
             .help_quick("<secret>: changed only by authenticated administrator channels; empty disables the prompt")
             .may_be_empty(true);

@@ -58,11 +58,10 @@ SSH CLI sessions at the next command or idle check. The second CLI PAM login
 is skipped, but the existing `cli.enable_password` policy is unchanged.
 
 The public Unix listener recognizes a reserved binary SSH bootstrap prefix
-sent immediately after connect. Legacy Unix clients remain supported; clients
-waiting for the prompt incur a maximum 200 ms bootstrap detection delay.
+sent immediately after connect. Local clients waiting for the prompt incur a
+maximum 200 ms bootstrap detection delay.
 Incomplete SSH prefixes have a one-second deadline. Late or invalid bootstrap
 cannot grant a session: SSH requires an explicit Core acknowledgement.
-TCP plaintext clients cannot select authenticated SSH mode.
 
 SSH authentication is polled without blocking the shared SSH event loop.
 Authentication requests expire after three seconds. The auth endpoint's kernel
@@ -83,7 +82,7 @@ ssh -tt -p 2200 -o PreferredAuthentications=password \
 
 Verify the displayed host fingerprint against the public key corresponding to the provisioned private key.
 Try `help`, `diag sys cli stats`, command history, and `quit`. Two clients can
-connect independently. The existing plaintext CLI remains available as before.
+connect independently. The authenticated local Unix CLI remains available.
 Each connection supports one session channel and interactive shell/PTY;
 remote commands (`ssh host command`), SFTP, forwarding and additional channels
 are rejected.
@@ -101,14 +100,12 @@ smithproxy-cli-broker --comm-cli /path/to/core.sock \
 
 The default SSH address is `127.0.0.1`; `--ssh-address ::1` selects IPv6
 loopback. IPv4 and IPv6 use the same address option and family-aware socket
-creation. Explicit wildcard addresses expose the SSH listener to the network. The broker's plaintext address/port options remain independent.
+creation. Explicit wildcard addresses expose the SSH listener to the network.
 
-Both `settings.cli.bind_interface` and `settings.cli.ssh.bind_interface` accept
-an optional Linux device name. They use `SO_BINDTODEVICE` before binding the
-address and port. An invalid name or insufficient permission fails startup;
-there is no unbound fallback. The standalone broker exposes these independently
-as `--bind-interface` and `--ssh-bind-interface`. The plaintext internal broker
-also accepts `settings.cli.address` (IPv4); its default remains `127.0.0.1`.
+`settings.cli.ssh.bind_interface` accepts an optional Linux device name. It uses
+`SO_BINDTODEVICE` before binding the address and port. An invalid name or
+insufficient permission fails startup; there is no unbound fallback. The
+standalone broker exposes the same setting as `--ssh-bind-interface`.
 
 Binding a device does not enter a different network namespace: the process must
 already run in the namespace containing that device. IPv6 `::1` accepts only
