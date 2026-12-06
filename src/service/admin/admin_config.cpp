@@ -84,6 +84,12 @@ bool Administrator::operator==(const Administrator& other) const noexcept {
            password_verifier == other.password_verifier;
 }
 
+Admins Admins::initial() {
+    Admins result;
+    result.upsert({"admin", true, std::nullopt});
+    return result;
+}
+
 // Parse the complete resource before exposing any administrator. This keeps a
 // malformed entry from activating an otherwise partially valid configuration.
 Admins Admins::parse(std::string_view content) {

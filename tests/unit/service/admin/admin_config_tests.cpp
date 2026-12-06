@@ -13,6 +13,19 @@ std::string verifier(std::string_view password = "test password") {
 
 } // namespace
 
+TEST(AdminConfig, InitialConfigContainsOnlyEnabledAdminWithUnsetPassword) {
+    const auto initial = sx::admin::Admins::initial();
+
+    ASSERT_EQ(initial.administrators().size(), 1U);
+    const auto& admin = initial.administrators().front();
+    EXPECT_EQ(admin.name, "admin");
+    EXPECT_TRUE(admin.enabled);
+    EXPECT_FALSE(admin.password_verifier.has_value());
+    EXPECT_EQ(
+        initial.authenticate("admin", ""),
+        sx::admin::AuthenticationStatus::password_change_required);
+}
+
 TEST(AdminConfig, RoundTripsTypedAdministratorRecords) {
     sx::admin::Admins config;
     const auto first_verifier = verifier("first password");

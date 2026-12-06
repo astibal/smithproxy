@@ -10,8 +10,6 @@
 
 namespace {
 
-constexpr std::string_view admin_config_path = "admin.cfg";
-
 std::string detail_for(sx::admin::ChangeStatus status) {
     using Status = sx::admin::ChangeStatus;
     switch(status) {
@@ -45,13 +43,18 @@ Admins ConfigStore::read() const {
     if(!context_.archive.available())
         throw std::runtime_error("native configuration archive is unavailable");
 
+    // The active generation is already loaded into memory. read_archive()
+    // currently requires source metadata even though this reader uses only
+    // the validated contents; keep the placeholder visibly non-filesystem.
     const auto archive = sx::cfg::CfgArchive::read_archive(
-        sx::cfg::smithproxy_schema(), "active.cftar", context_.archive.current());
-    if(!archive.archive().contains(admin_config_path)) {
+        sx::cfg::smithproxy_schema(),
+        "<active file path>",
+        context_.archive.current());
+    if(!archive.archive().contains(config_path)) {
         return {};
     }
 
-    return Admins::parse(archive.archive().at(admin_config_path).data);
+    return Admins::parse(archive.archive().at(config_path).data);
 }
 
 AuthenticationStatus ConfigStore::authenticate(
@@ -227,7 +230,7 @@ ChangeResult ConfigStore::apply_change(
     });
     auto persistence = writer.transform(
         std::move(expected_revision), std::move(expected_archive_hash),
-        std::string(admin_config_path),
+        std::string(config_path),
         [&change, &change_status](const std::optional<std::string>& content) {
             return apply_to_content(
                 content, change, change_status);

@@ -270,6 +270,9 @@ public:
     // Expose typed administrator operations without granting callers raw
     // archive or filesystem write capabilities.
     static sx::admin::Admins administrator_config();
+    // Validates an existing admin.cfg or atomically creates the initial admin
+    // account when the resource is missing. Returns true only when created.
+    static bool ensure_admin_config();
     static sx::admin::AuthenticationStatus authenticate_administrator(
         std::string_view name, std::string_view password);
     static sx::admin::ChangeResult create_administrator(

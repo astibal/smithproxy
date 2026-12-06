@@ -326,6 +326,34 @@ sx::admin::Admins CfgFactory::administrator_config() {
     return store.read();
 }
 
+bool CfgFactory::ensure_admin_config() {
+    auto factory = get();
+    const auto current = factory->archive_config(sx::admin::config_path);
+    if(current) {
+        (void)sx::admin::Admins::parse(*current);
+        return false;
+    }
+
+    const auto initial = sx::admin::Admins::initial().serialize();
+    const auto write = create_archive_resource_if_missing(
+        std::string(sx::admin::config_path), initial);
+    if(!write.ok()) {
+        auto detail = write.detail;
+        if(detail.empty()) {
+            detail = "cannot publish the initial admin configuration";
+        }
+        throw std::runtime_error(detail);
+    }
+
+    const auto published = factory->archive_config(sx::admin::config_path);
+    if(!published) {
+        throw std::runtime_error(
+            "initial admin configuration is unavailable after publication");
+    }
+    (void)sx::admin::Admins::parse(*published);
+    return true;
+}
+
 sx::admin::AuthenticationStatus CfgFactory::authenticate_administrator(
     std::string_view name, std::string_view password) {
     auto factory = get();

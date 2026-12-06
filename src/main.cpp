@@ -1354,6 +1354,23 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
+    try {
+        const bool admin_created = CfgFactory::ensure_admin_config();
+        if(admin_created) {
+            _not("created initial admin configuration");
+            log.event(
+                NOT,
+                "Initial admin account created; set its password at first login");
+        }
+    }
+    catch(const std::exception& error) {
+        _fat("Failed to prepare admin configuration: %s", error.what());
+        std::cerr << "Failed to prepare admin configuration: "
+                  << error.what() << std::endl;
+        CfgFactory::get()->cleanup();
+        return EXIT_FAILURE;
+    }
+
     if(CfgFactory::get()->cfg_mtrace_enable) {
 #ifdef MEM_DEBUG
         putenv("MALLOC_TRACE=/var/log/smithproxy/mtrace.log");

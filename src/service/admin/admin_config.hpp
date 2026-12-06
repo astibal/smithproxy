@@ -8,6 +8,7 @@
 namespace sx::admin {
 
 inline constexpr int config_schema_version = 1;
+inline constexpr std::string_view config_path = "admin.cfg";
 
 enum class AuthenticationStatus {
     pam_managed,
@@ -35,6 +36,10 @@ struct Administrator {
 // invalid credentials must never become a partially active configuration.
 class Admins {
 public:
+    // Builds the only valid missing-config replacement: one enabled admin
+    // account whose password must be initialized before any session opens.
+    static Admins initial();
+
     // Parses and validates the complete admin.cfg resource. Invalid schemas,
     // duplicate names and unsupported password verifiers are rejected.
     static Admins parse(std::string_view content);
