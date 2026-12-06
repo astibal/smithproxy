@@ -83,4 +83,11 @@ TEST_F(CliSocketTransportTest, ValidSessionCanExecuteCommand) {
     EXPECT_TRUE(command_executed);
 }
 
+TEST_F(CliSocketTransportTest, AuthenticatedAdminHasNoSecondPrivilegeTier) {
+    const auto output = run("enable\rdisable\rquit\r");
+    EXPECT_EQ(output.find("Enter privileged mode"), std::string::npos);
+    EXPECT_EQ(output.find("Leave privileged mode"), std::string::npos);
+    EXPECT_NE(output.find("unknown command"), std::string::npos);
+}
+
 } // namespace
