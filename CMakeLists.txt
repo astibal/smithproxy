@@ -806,6 +806,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/admin_recovery_archive_tests.cpp
                 src/utils/input_filter.cpp
                 tests/unit/utils/input_filter_tests.cpp
+                tests/unit/utils/fd_io_tests.cpp
                 src/service/admin/password_policy.cpp
                 tests/unit/service/admin/password_policy_tests.cpp
                 src/service/admin/access_revocation.cpp
