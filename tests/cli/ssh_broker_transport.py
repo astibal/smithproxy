@@ -248,6 +248,26 @@ class Lab:
             raise
         return tr
 
+    def connect_with_password_change(self, password, handler, user='admin'):
+        tr = paramiko.Transport((self.address, self.ssh))
+        tr.start_client(timeout=3)
+        expected_key = paramiko.Ed25519Key.from_private_key_file(str(self.key))
+        if tr.get_remote_server_key() != expected_key:
+            tr.close()
+            raise AssertionError('port belongs to another SSH server')
+        try:
+            try:
+                tr.auth_password(user, password, fallback=False)
+            except paramiko.BadAuthenticationType as failure:
+                self.last_authentication_banner = tr.get_banner()
+                if failure.allowed_types != ['keyboard-interactive']:
+                    raise
+            tr.auth_interactive(user, handler)
+        except BaseException:
+            tr.close()
+            raise
+        return tr
+
     def shell(self, tr):
         channel = tr.open_session(timeout=3)
         channel.settimeout(3)
@@ -327,6 +347,87 @@ class SshBrokerTests(unittest.TestCase):
         self.assertEqual(lab.front_connections, 0)
         self.assertEqual(lab.auth_requests[-1]['password'], 'wrong')
         self.assertIsNone(lab.last_authentication_banner)
+
+    def test_required_password_change_uses_keyboard_interactive(self):
+        lab = self.lab()
+
+        def auth_handler(request):
+            operation = request.get('operation')
+            password = request.get('password')
+            if operation == 'authenticate' and password == 'initial':
+                return {'version': 1, 'status': 'password_change_required',
+                        'identity': 'admin'}
+            if operation == 'initialize_password' and password == 'replacement':
+                return {'version': 1, 'status': 'password_initialized'}
+            if operation == 'authenticate' and password == 'replacement':
+                ticket = secrets.token_hex(32)
+                lab.tickets.add(ticket)
+                return {'version': 1, 'status': 'accepted', 'identity': 'admin',
+                        'authentication_method': 'password', 'cli_ticket': ticket}
+            return {'version': 1, 'status': 'rejected'}
+
+        observed = {}
+
+        def prompts(title, instruction, values):
+            observed['title'] = title
+            observed['instruction'] = instruction
+            observed['values'] = values
+            return ['replacement', 'replacement']
+
+        lab.auth_handler = auth_handler
+        lab.ready()
+        with lab.connect_with_password_change('initial', prompts) as transport:
+            self.assertIn(b'Password change required', lab.last_authentication_banner)
+            channel = lab.shell(transport)
+            channel.sendall(b'quit\r')
+            self.assertEqual(channel.recv(64), b'quit\r')
+
+        self.assertEqual(observed['title'], 'Password change required')
+        self.assertIn('initial password', observed['instruction'])
+        self.assertEqual(
+            observed['values'],
+            [('New password: ', False),
+             ('Confirm new password: ', False)])
+        self.assertEqual(
+            [request['operation'] for request in lab.auth_requests],
+            ['authenticate', 'initialize_password', 'authenticate'])
+
+    def test_required_password_change_is_visible_without_interactive(self):
+        lab = self.lab()
+        lab.auth_response = {
+            'version': 1,
+            'status': 'password_change_required',
+            'identity': 'admin',
+        }
+        lab.ready()
+
+        with self.assertRaises(paramiko.BadAuthenticationType) as failure:
+            lab.connect(user='admin', password='initial')
+
+        self.assertEqual(failure.exception.allowed_types, ['keyboard-interactive'])
+        self.assertIn(b'Password change required', lab.last_authentication_banner)
+        self.assertEqual(lab.front_connections, 0)
+
+    def test_password_change_confirmation_must_match(self):
+        lab = self.lab()
+
+        def auth_handler(request):
+            if request.get('operation') == 'authenticate':
+                return {'version': 1, 'status': 'password_change_required',
+                        'identity': 'admin'}
+            raise AssertionError('mismatched passwords reached initialization')
+
+        lab.auth_handler = auth_handler
+        lab.ready()
+        with self.assertRaises(paramiko.AuthenticationException):
+            lab.connect_with_password_change(
+                'initial',
+                lambda _title, _instruction, _prompts: ['first', 'second'])
+
+        self.assertEqual(
+            [request['operation'] for request in lab.auth_requests],
+            ['authenticate'])
+        self.assertEqual(lab.front_connections, 0)
 
     def test_missing_auth_socket_fails_closed(self):
         lab = self.lab()

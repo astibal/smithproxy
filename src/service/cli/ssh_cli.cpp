@@ -5,6 +5,7 @@
 #include <service/cli/ssh_handoff.hpp>
 
 #include <vars.hpp>
+#include <utils/crypto.hpp>
 #include <net/if.h>
 
 #include <libssh/libssh.h>
@@ -53,6 +54,22 @@ void close_descriptor(int &fd) {
         errno = saved_errno;
     }
 }
+
+// Keeps the password-change response scrubbed across the two asynchronous
+// auth-socket exchanges needed to initialize and then verify the credential.
+struct SecretString {
+    std::string value;
+
+    void clear() noexcept {
+        if(value.empty()) return;
+        {
+            sx::crypto::Cleanse cleanse{value};
+        }
+        value.clear();
+    }
+
+    ~SecretString() { clear(); }
+};
 
 using OwnedFd = socle::raw::unique<int>;
 
@@ -223,6 +240,14 @@ std::string peer_address(const sockaddr_storage &address) {
 }
 
 struct Session {
+    enum class PasswordChangeStage {
+        none,
+        awaiting_interactive_request,
+        awaiting_interactive_response,
+        initializing,
+        verifying,
+    };
+
     ssh_session ssh = ssh_new();
     ssh_channel channel = nullptr;
     ssh_event event = nullptr;
@@ -231,6 +256,9 @@ struct Session {
     OwnedFd core{-1, close_descriptor};
     AuthSocketClient authentication;
     ssh_message login_message = nullptr;
+    PasswordChangeStage password_change_stage {PasswordChangeStage::none};
+    std::string password_change_user;
+    SecretString password_change_secret;
     bool handoff_confirmed = false;
     std::string handoff_reply;
 
@@ -326,6 +354,141 @@ struct Session {
         return remove_event_session();
     }
 
+    // Advertises the only method that can collect and confirm a replacement
+    // password. The issue banner remains visible when a client has disabled
+    // keyboard-interactive and therefore cannot continue the required change.
+    bool require_password_change(const char* user) {
+        const bool valid_user = user != nullptr && printable_login(user, 128);
+        if(!valid_user || !restore_event_session()) return false;
+
+        const auto banner_text =
+            "Password change required. Enable keyboard-interactive authentication to continue.";
+        ssh_string banner = ssh_string_from_char(banner_text);
+        if(banner == nullptr) return false;
+        const bool banner_sent = ssh_send_issue_banner(ssh, banner) == SSH_OK;
+        ssh_string_free(banner);
+        if(!banner_sent) return false;
+
+        password_change_user = user;
+        password_change_stage = PasswordChangeStage::awaiting_interactive_request;
+        const bool methods_set = ssh_message_auth_set_methods(
+            login_message, SSH_AUTH_METHOD_INTERACTIVE) == SSH_OK;
+        const bool rejected = methods_set &&
+            ssh_message_reply_default(login_message) == SSH_OK;
+        ssh_message_free(login_message);
+        login_message = nullptr;
+        authentication.reset();
+        return rejected;
+    }
+
+    // Starts the two hidden password prompts for a user whose preceding
+    // password authentication was rejected specifically for policy setup.
+    bool request_new_password() {
+        const char* user = ssh_message_auth_user(login_message);
+        const bool matching_user = user != nullptr && password_change_user == user;
+        const bool response = ssh_message_auth_kbdint_is_response(login_message) == 1;
+        if(!matching_user || response) return false;
+
+        const char* prompts[] = {
+            "New password: ",
+            "Confirm new password: ",
+        };
+        char echo[] = {0, 0};
+        const int sent = ssh_message_auth_interactive_request(
+            login_message,
+            "Password change required",
+            "Set the initial password before login.",
+            2,
+            prompts,
+            echo);
+        ssh_message_free(login_message);
+        login_message = nullptr;
+        if(sent != SSH_OK) return false;
+        password_change_stage = PasswordChangeStage::awaiting_interactive_response;
+        return true;
+    }
+
+    void clear_password_change() {
+        password_change_secret.clear();
+        password_change_user.clear();
+        password_change_stage = PasswordChangeStage::none;
+    }
+
+    // Returns a failed password-change exchange to ordinary password login so
+    // the client may start a fresh attempt without retaining partial state.
+    bool reject_password_change() {
+        (void)ssh_message_auth_set_methods(
+            login_message, SSH_AUTH_METHOD_PASSWORD);
+        admission.fail(ip, SshClock::now());
+        clear_password_change();
+        return finish_authentication(false);
+    }
+
+    // Copies the confirmed answer into guarded storage, then asks libssh to
+    // overwrite its own answer buffers before the asynchronous Core request.
+    bool begin_password_initialization() {
+        const bool response = ssh_message_auth_kbdint_is_response(login_message) == 1;
+        const int answer_count = ssh_userauth_kbdint_getnanswers(ssh);
+        if(!response || answer_count != 2) {
+            if(answer_count > 0) {
+                (void)ssh_userauth_kbdint_setanswer(ssh, 0, "");
+            }
+            if(answer_count > 1) {
+                (void)ssh_userauth_kbdint_setanswer(ssh, 1, "");
+            }
+            return reject_password_change();
+        }
+
+        const char* first = ssh_userauth_kbdint_getanswer(ssh, 0);
+        const char* second = ssh_userauth_kbdint_getanswer(ssh, 1);
+        std::size_t first_size = 0U;
+        std::size_t second_size = 0U;
+        if(first != nullptr) first_size = ::strnlen(first, 1025U);
+        if(second != nullptr) second_size = ::strnlen(second, 1025U);
+        const bool bounded = first_size > 0U && first_size <= 1024U &&
+            second_size <= 1024U;
+        const bool confirmed = bounded && first_size == second_size &&
+            std::memcmp(first, second, first_size) == 0;
+        if(confirmed) {
+            password_change_secret.value.assign(first, first_size);
+        }
+
+        // libssh explicitly cleanses replaced answers before freeing them.
+        const bool first_cleared = ssh_userauth_kbdint_setanswer(ssh, 0, "") == SSH_OK;
+        const bool second_cleared = ssh_userauth_kbdint_setanswer(ssh, 1, "") == SSH_OK;
+        if(!confirmed || !first_cleared || !second_cleared) {
+            password_change_secret.clear();
+            return reject_password_change();
+        }
+
+        const bool started = authentication.start_password_initialization(
+            config.auth_socket_path,
+            password_change_user.c_str(),
+            password_change_secret.value.c_str(),
+            config.auth_socket_uid);
+        if(!started) {
+            password_change_secret.clear();
+            return reject_password_change();
+        }
+        password_change_stage = PasswordChangeStage::initializing;
+        return remove_event_session();
+    }
+
+    // Verifies the newly persisted password through the normal authentication
+    // operation; initialization alone is never sufficient to open a shell.
+    bool verify_initialized_password() {
+        const bool started = authentication.start(
+            config.auth_socket_path,
+            password_change_user.c_str(),
+            password_change_secret.value.c_str(),
+            config.auth_socket_uid,
+            ip);
+        password_change_secret.clear();
+        if(!started) return false;
+        password_change_stage = PasswordChangeStage::verifying;
+        return true;
+    }
+
     bool reject_with_methods(int methods) {
         if(!restore_event_session()) return false;
         if(ssh_message_auth_set_methods(login_message, methods) != SSH_OK) return false;
@@ -354,7 +517,11 @@ struct Session {
                 ? ssh_message_subtype(login_message) : 0;
             const bool none_request = method == SSH_AUTH_METHOD_NONE;
             const bool password_request = method == SSH_AUTH_METHOD_PASSWORD;
-            const bool supported_request = none_request || password_request;
+            const bool interactive_request = method == SSH_AUTH_METHOD_INTERACTIVE;
+            const bool changing_password =
+                password_change_stage != PasswordChangeStage::none;
+            const bool supported_request = none_request || password_request ||
+                (interactive_request && changing_password);
             if(!supported_request || authenticated) {
                 ssh_message_reply_default(login_message);
                 ssh_message_free(login_message);
@@ -363,6 +530,15 @@ struct Session {
             }
             if(none_request) {
                 return reject_with_methods(SSH_AUTH_METHOD_PASSWORD);
+            }
+            if(interactive_request) {
+                const bool awaiting_request = password_change_stage ==
+                    PasswordChangeStage::awaiting_interactive_request;
+                const bool awaiting_response = password_change_stage ==
+                    PasswordChangeStage::awaiting_interactive_response;
+                if(awaiting_request) return request_new_password();
+                if(awaiting_response) return begin_password_initialization();
+                return false;
             }
             const char* user = ssh_message_auth_user(login_message);
 #pragma GCC diagnostic push
@@ -376,11 +552,27 @@ struct Session {
         if(result == AuthSocketClient::State::pending) {
             return true;
         }
+        if(result == AuthSocketClient::State::password_change_required) {
+            const char* user = ssh_message_auth_user(login_message);
+            return require_password_change(user);
+        }
+        if(password_change_stage == PasswordChangeStage::initializing) {
+            if(result == AuthSocketClient::State::password_initialized) {
+                return verify_initialized_password();
+            }
+            admission.fail(ip, SshClock::now());
+            clear_password_change();
+            return finish_authentication(false);
+        }
         if(result == AuthSocketClient::State::rejected ||
            result == AuthSocketClient::State::throttled) {
             admission.fail(ip, SshClock::now());
         }
-        return finish_authentication(result == AuthSocketClient::State::accepted);
+        const bool accepted = result == AuthSocketClient::State::accepted;
+        if(password_change_stage == PasswordChangeStage::verifying) {
+            clear_password_change();
+        }
+        return finish_authentication(accepted);
     }
 
     bool finish_authentication(bool accepted) {
