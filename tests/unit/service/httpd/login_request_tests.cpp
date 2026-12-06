@@ -63,6 +63,8 @@ TEST(LoginRequestTest, RejectsUnsafeOrUnboundedCredentials) {
         "username=alice%0Aforged&password=secret").request);
     EXPECT_FALSE(sx::webserver::parse_login_request(
         "username=alice%1B%5B31m&password=secret").request);
+    EXPECT_FALSE(sx::webserver::parse_login_request(
+        "username=alice&password=line%0Abreak").request);
 
     const auto maximum_password = std::string(256U, 'p');
     EXPECT_TRUE(sx::webserver::parse_login_request(

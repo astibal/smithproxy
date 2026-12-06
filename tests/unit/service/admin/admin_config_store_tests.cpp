@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <service/admin/admin_config_store.hpp>
+#include <service/admin/admin_config.hpp>
 #include <utils/crypto.hpp>
 
 namespace {
@@ -222,6 +223,13 @@ TEST_F(AdminConfigStoreTest, RejectsInvalidInputsAndStaleArchiveGeneration) {
     EXPECT_EQ(store().create(board.revision_current(), hash(), "bad name", "password").status,
               sx::admin::ChangeStatus::invalid_name);
     EXPECT_EQ(store().create(board.revision_current(), hash(), "alice", "").status,
+              sx::admin::ChangeStatus::invalid_password);
+    EXPECT_EQ(store().create(
+                  board.revision_current(), hash(), "alice",
+                  std::string(sx::admin::new_password_input.maximum_bytes + 1U, 'p')).status,
+              sx::admin::ChangeStatus::invalid_password);
+    EXPECT_EQ(store().create(
+                  board.revision_current(), hash(), "alice", "line\nbreak").status,
               sx::admin::ChangeStatus::invalid_password);
 
     const auto stale = store().create(

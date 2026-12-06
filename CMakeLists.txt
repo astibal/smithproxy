@@ -342,6 +342,7 @@ add_executable(smithproxy
         src/main.cpp
         src/smithlog.cpp
         src/utils/crypto.cpp
+        src/utils/input_filter.cpp
         src/resources/default_templates.cpp
         src/service/cfgapi/cfgapi.cpp
         src/service/cfgapi/cfg_lease.cpp
@@ -803,6 +804,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/admin_recovery_tests.cpp
                 src/service/admin/admin_recovery_archive.cpp
                 tests/unit/service/admin/admin_recovery_archive_tests.cpp
+                src/utils/input_filter.cpp
+                tests/unit/utils/input_filter_tests.cpp
                 src/service/admin/password_policy.cpp
                 tests/unit/service/admin/password_policy_tests.cpp
                 src/service/admin/access_revocation.cpp

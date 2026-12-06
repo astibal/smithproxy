@@ -215,8 +215,16 @@ TEST_F(AdminAuthSocketTest, RejectsUnknownAndOversizedRequestsWithoutAuthenticat
         {"password", std::string(5000U, 'p')},
     });
     EXPECT_EQ(oversized_packet["status"], "invalid_request");
+
+    const auto control_password = exchange({
+        {"version", 1},
+        {"operation", "authenticate"},
+        {"username", "alice"},
+        {"password", "line\nbreak"},
+    });
+    EXPECT_EQ(control_password["status"], "invalid_request");
     EXPECT_EQ(authentication_calls, 0U);
-    EXPECT_EQ(server.invalid_requests(), 4U);
+    EXPECT_EQ(server.invalid_requests(), 5U);
 }
 
 TEST_F(AdminAuthSocketTest, RejectsMalformedAndIncompleteJsonWithoutAuthentication) {

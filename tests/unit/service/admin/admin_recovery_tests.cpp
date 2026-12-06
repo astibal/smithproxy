@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <service/admin/admin_recovery.hpp>
+#include <service/admin/admin_config.hpp>
 #include <utils/crypto.hpp>
 
 #include <stdexcept>
@@ -70,7 +71,17 @@ TEST(AdminRecovery, RejectsPasswordThatCannotBePersisted) {
     const auto current = sx::admin::Admins::initial();
     EXPECT_THROW({
         const auto recovered = sx::admin::recover_admins(
-            current, std::string(1025U, 'x'));
+            current,
+            std::string(sx::admin::new_password_input.maximum_bytes + 1U, 'x'));
+        static_cast<void>(recovered);
+    }, std::invalid_argument);
+}
+
+TEST(AdminRecovery, RejectsControlDataBeforePasswordPolicy) {
+    const auto current = sx::admin::Admins::initial();
+    EXPECT_THROW({
+        const auto recovered = sx::admin::recover_admins(
+            current, "line\nbreak");
         static_cast<void>(recovered);
     }, std::invalid_argument);
 }

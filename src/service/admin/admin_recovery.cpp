@@ -3,6 +3,7 @@
 #include "password_policy.hpp"
 
 #include <utils/crypto.hpp>
+#include <utils/input_filter.hpp>
 
 #include <optional>
 #include <stdexcept>
@@ -35,6 +36,12 @@ std::string random_password_verifier() {
 std::optional<std::string> recovered_admin_verifier(
     const std::string_view password) {
     if(password.empty()) return std::nullopt;
+
+    const bool valid_password = sx::validate::text_input(
+        password, new_password_input);
+    if(!valid_password) {
+        throw std::invalid_argument("admin recovery password is invalid");
+    }
 
     const PasswordPolicy policy;
     const bool compliant =

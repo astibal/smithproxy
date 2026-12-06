@@ -1,15 +1,14 @@
 #include "login_request.hpp"
 
+#include <service/admin/admin_config.hpp>
 #include <utils/crypto.hpp>
+#include <utils/input_filter.hpp>
 
-#include <algorithm>
 #include <map>
 #include <utility>
 
 namespace sx::webserver {
 namespace {
-
-constexpr std::size_t maximum_form_value_bytes = 256U;
 
 // Ensures rejected and partially decoded credential forms do not leave values
 // in temporary map storage. Successfully moved values are cleansed by LoginRequest.
@@ -59,18 +58,6 @@ std::optional<std::string> decode_component(std::string_view encoded) {
     return decoded;
 }
 
-bool safe_username(std::string_view username) {
-    const bool printable = !username.empty() &&
-        std::all_of(username.begin(), username.end(), [](const unsigned char byte) {
-            return byte >= 0x20U && byte != 0x7fU;
-        });
-    return printable;
-}
-
-bool safe_new_password(std::string_view password) {
-    return !password.empty();
-}
-
 }  // namespace
 
 LoginRequest::LoginRequest(
@@ -112,7 +99,7 @@ LoginRequestResult parse_login_request(std::string_view body) {
             return {std::nullopt, "login form contains invalid percent encoding"};
         // Guard the decoded copy until ownership moves into CredentialForm.
         sx::crypto::Cleanse value_cleanse{*value};
-        if(value->size() > maximum_form_value_bytes)
+        if(value->size() > sx::admin::new_password_input.maximum_bytes)
             return {std::nullopt, "login form value is too long"};
         if(!fields.values.emplace(std::move(*name), std::move(*value)).second)
             return {std::nullopt, "login form contains a duplicate field"};
@@ -126,8 +113,14 @@ LoginRequestResult parse_login_request(std::string_view body) {
     const bool complete = username != fields.values.end() &&
         password != fields.values.end();
     if(!complete) return {std::nullopt, "login requires username and password"};
-    if(!safe_username(username->second))
+    if(!sx::validate::text_input(
+           username->second, sx::admin::login_name_input)) {
         return {std::nullopt, "login username is invalid"};
+    }
+    if(!sx::validate::text_input(
+           password->second, sx::admin::current_password_input)) {
+        return {std::nullopt, "login password is invalid"};
+    }
 
     const auto new_password = fields.values.find("new_password");
     const auto confirmation = fields.values.find("confirm_password");
@@ -139,8 +132,10 @@ LoginRequestResult parse_login_request(std::string_view body) {
 
     std::optional<std::string> confirmed_password;
     if(has_new_password) {
-        const bool valid_new_password = safe_new_password(new_password->second);
-        const bool valid_confirmation = safe_new_password(confirmation->second);
+        const bool valid_new_password = sx::validate::text_input(
+            new_password->second, sx::admin::new_password_input);
+        const bool valid_confirmation = sx::validate::text_input(
+            confirmation->second, sx::admin::new_password_input);
         if(!valid_new_password || !valid_confirmation) {
             return {std::nullopt, "new password is invalid"};
         }

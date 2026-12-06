@@ -1,6 +1,9 @@
 #include "auth_socket.hpp"
+
+#include "admin_config.hpp"
 #include "cli_tickets.hpp"
 #include <utils/crypto.hpp>
+#include <utils/input_filter.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -443,10 +446,15 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                 else {
                     binding.emplace();
                 }
-                const bool valid_lengths = !username.empty() && username.size() <= 255U &&
-                    (!password.value.empty() || cli_requested) &&
-                    password.value.size() <= 1024U;
-                if(valid_lengths && source && binding) {
+                auto password_input = new_password_input;
+                if(cli_requested) {
+                    password_input = current_password_input;
+                }
+                const bool valid_username = sx::validate::text_input(
+                    username, login_name_input);
+                const bool valid_password = sx::validate::text_input(
+                    password.value, password_input);
+                if(valid_username && valid_password && source && binding) {
                     valid_request = true;
                     const auto result = authenticate_(*source, username, password.value);
                     response = response_for(result);
@@ -473,9 +481,11 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                 }
                 parsed_password.clear();
 
-                const bool valid_lengths = !username.empty() && username.size() <= 255U &&
-                    !password.value.empty() && password.value.size() <= 1024U;
-                if(valid_lengths) {
+                const bool valid_username = sx::validate::text_input(
+                    username, login_name_input);
+                const bool valid_password = sx::validate::text_input(
+                    password.value, new_password_input);
+                if(valid_username && valid_password) {
                     valid_request = true;
                     InitialPasswordStatus status = InitialPasswordStatus::unavailable;
                     if(initialize_password_) {

@@ -1,6 +1,8 @@
 #include "admin_config_store.hpp"
 #include "password_policy.hpp"
 
+#include <utils/input_filter.hpp>
+
 #include <service/cfgapi/cfg_archive.hpp>
 #include <utils/crypto.hpp>
 
@@ -75,6 +77,16 @@ ChangeResult ConfigStore::create(
         };
     }
 
+    const bool valid_password = sx::validate::text_input(
+        password, new_password_input);
+    if(!valid_password) {
+        return {
+            ChangeStatus::invalid_password,
+            {},
+            detail_for(ChangeStatus::invalid_password),
+        };
+    }
+
     const PasswordPolicy policy;
     const bool compliant_password =
         policy.evaluate_candidate(password) == PasswordPolicyStatus::compliant;
@@ -108,6 +120,16 @@ ChangeResult ConfigStore::change_password(
             ChangeStatus::invalid_name,
             {},
             detail_for(ChangeStatus::invalid_name),
+        };
+    }
+
+    const bool valid_password = sx::validate::text_input(
+        password, new_password_input);
+    if(!valid_password) {
+        return {
+            ChangeStatus::invalid_password,
+            {},
+            detail_for(ChangeStatus::invalid_password),
         };
     }
 
@@ -147,6 +169,16 @@ ChangeResult ConfigStore::initialize_password(
             ChangeStatus::invalid_name,
             {},
             detail_for(ChangeStatus::invalid_name),
+        };
+    }
+
+    const bool valid_password = sx::validate::text_input(
+        password, new_password_input);
+    if(!valid_password) {
+        return {
+            ChangeStatus::invalid_password,
+            {},
+            detail_for(ChangeStatus::invalid_password),
         };
     }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utils/input_filter.hpp>
+
 #include <optional>
 #include <string>
 #include <string_view>
@@ -9,6 +11,18 @@ namespace sx::admin {
 
 inline constexpr int config_schema_version = 1;
 inline constexpr std::string_view config_path = "admin.cfg";
+
+// Shared transport-boundary limits. Empty current passwords must reach Core
+// so an unset account can request initialization; persisted candidates cannot.
+inline constexpr sx::validate::TextInputRules login_name_input {
+    1U, 255U, false,
+};
+inline constexpr sx::validate::TextInputRules current_password_input {
+    0U, 256U, false,
+};
+inline constexpr sx::validate::TextInputRules new_password_input {
+    1U, 256U, false,
+};
 
 enum class AuthenticationStatus {
     pam_managed,

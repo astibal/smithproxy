@@ -4,6 +4,7 @@
 #include <service/core/authpam.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/httpd/login_throttle.hpp>
+#include <utils/input_filter.hpp>
 
 #include <openssl/crypto.h>
 
@@ -35,6 +36,14 @@ LoginResult authenticate(
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
+    const bool valid_username = sx::validate::text_input(
+        username, login_name_input);
+    const bool valid_password = sx::validate::text_input(
+        password, current_password_input);
+    if(!valid_username || !valid_password) {
+        return {LoginStatus::rejected, {}, {}, false, 0};
+    }
+
     // Charge the attempt before doing any expensive password-verifier or PAM work.
     auto& throttle = sx::webserver::LoginThrottle::instance();
     const auto throttle_decision = throttle.permit(source, username);
