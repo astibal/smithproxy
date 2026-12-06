@@ -26,7 +26,6 @@
 
 namespace {
 
-constexpr std::array<char, 8> cli_handshake{'S', 'C', 'C', 'L', 1, 0, 0, 0};
 constexpr std::array<char, 8> ssh_cli_handshake{'S', 'C', 'C', 'L', 2, 1, 0, 0};
 constexpr std::array<char, 8> gui_cli_handshake{'S', 'C', 'C', 'L', 3, 2, 0, 0};
 constexpr std::array<char, 8> local_cli_handshake{'S', 'C', 'C', 'L', 4, 3, 0, 0};
@@ -212,19 +211,18 @@ bool public_cli_preamble(
 }
 
 enum class IngressAuthentication {
-    required,
-    legacy_plaintext_tcp,
+    cli_handoff,
+    configured_preamble,
 };
 
-// Public ingress is fail-closed. The old plaintext TCP console is the only
-// explicit exception; every other listener must authenticate before Core sees
-// any terminal bytes. Internal broker traffic does not enter through this loop.
+// Unix CLI ingress authenticates before Core sees any terminal bytes. Generic
+// TCP consumers, such as the API broker, forward their configured preamble.
 bool authenticate_ingress(
     const IngressAuthentication policy,
     const int client,
     const std::shared_ptr<sx::comm::cli::RotatingComponentCredential>& ssh_credential,
     std::string& preamble) {
-    if(policy == IngressAuthentication::legacy_plaintext_tcp) {
+    if(policy == IngressAuthentication::configured_preamble) {
         return true;
     }
 
@@ -708,16 +706,16 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
         const bool unix_ready = descriptors[0].revents & POLLIN;
         const bool tcp_ready = descriptors[1].revents & POLLIN;
 
-        // Unix ingress always requires the authenticated handoff. The TCP
-        // exception exists only for the separately configured legacy listener.
+        // Unix CLI ingress requires an authenticated handoff. Generic TCP
+        // brokers forward the component preamble supplied by their caller.
         int ready_listener = -1;
-        auto ingress_authentication = IngressAuthentication::required;
+        auto ingress_authentication = IngressAuthentication::cli_handoff;
         if(unix_ready) {
             ready_listener = unix_listener;
         }
         else if(tcp_ready) {
             ready_listener = tcp_listener;
-            ingress_authentication = IngressAuthentication::legacy_plaintext_tcp;
+            ingress_authentication = IngressAuthentication::configured_preamble;
         }
         if(ready_listener < 0) continue;
 
@@ -858,10 +856,7 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
 namespace sx::comm::cli {
 
 std::string handshake(Transport transport) {
-    // Preserve the v1 wire format for existing Telnet brokers.
     switch(transport) {
-        case Transport::telnet:
-            return {cli_handshake.data(), cli_handshake.size()};
         case Transport::ssh:
             return {ssh_cli_handshake.data(), ssh_cli_handshake.size()};
         case Transport::gui:
@@ -1099,13 +1094,13 @@ bool ingress_peer_allowed(const int fd) noexcept {
     return credentials_read && peer.pid == expected_pid;
 }
 
-bool receive_handshake(int fd, int timeout_ms, Transport *transport) {
+bool receive_handshake(int fd, Transport& transport, int timeout_ms) {
     if(timeout_ms <= 0) {
         return false;
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    std::array<char, cli_handshake.size()> received{};
+    std::array<char, ssh_cli_handshake.size()> received{};
     std::size_t offset = 0;
 
     while(offset < received.size()) {
@@ -1144,24 +1139,15 @@ bool receive_handshake(int fd, int timeout_ms, Transport *transport) {
         offset += static_cast<std::size_t>(count);
     }
 
-    Transport decoded;
-    if(received == cli_handshake) {
-        decoded = Transport::telnet;
-    } else if(received == ssh_cli_handshake) {
-        decoded = Transport::ssh;
+    if(received == ssh_cli_handshake) {
+        transport = Transport::ssh;
     } else if(received == gui_cli_handshake) {
-        decoded = Transport::gui;
+        transport = Transport::gui;
     } else if(received == local_cli_handshake) {
-        decoded = Transport::local;
+        transport = Transport::local;
     } else {
         return false;
     }
-
-    // Legacy callers cannot silently accept a transport they do not understand.
-    if(!transport) {
-        return decoded == Transport::telnet;
-    }
-    *transport = decoded;
     return true;
 }
 

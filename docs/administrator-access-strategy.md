@@ -70,9 +70,8 @@ they do not by themselves complete this validation requirement.
 - Administrative frontends share the same Core authenticator and
   password-policy result.
 - SSH administration uses the configured listener, conventionally port 2200.
-- `sx_cli`/`smithproxy-cli` is a convenience client for the SSH administrative
-  console. It may default to local address, port 2200 and user `admin`, while
-  permitting explicit alternatives.
+- `sx_cli` is the compatibility command name for `smithproxy-cli`, the
+  authenticated local administrative console client.
 - The plaintext Telnet administrative listener is removed. No banner-only,
   first-login or compatibility state machine replaces it.
 - Short-lived internal capabilities used to hand an already authenticated SSH

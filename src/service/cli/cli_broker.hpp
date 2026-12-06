@@ -143,9 +143,10 @@ using CliBrokerServer = sx::comm::stream::BrokerServer;
 using BrokerConfig = sx::comm::stream::BrokerConfig;
 
 // Transport metadata only; it must never grant authentication or privileges.
-enum class Transport : std::uint8_t { telnet = 0, ssh = 1, gui = 2, local = 3 };
+// Explicit values preserve the authenticated handoff wire format.
+enum class Transport : std::uint8_t { ssh = 1, gui = 2, local = 3 };
 
-std::string handshake(Transport transport = Transport::telnet);
+std::string handshake(Transport transport);
 
 // Runs the authenticated local broker and optional SSH frontend under one
 // lifecycle. CLI callers cannot enable the generic broker's TCP listener.
@@ -156,7 +157,7 @@ int prepare_external_ingress(const std::string& path);
 int stop_broker();
 int ingress_fd();
 bool ingress_peer_allowed(int fd) noexcept;
-bool receive_handshake(int fd, int timeout_ms = 5000, Transport* transport = nullptr);
+bool receive_handshake(int fd, Transport& transport, int timeout_ms = 5000);
 void set_internal_failure_handler(std::function<void()> handler);
 pid_t internal_broker_pid() noexcept;
 sx::comm::stream::Stats stats() noexcept;

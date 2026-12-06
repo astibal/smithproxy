@@ -20,7 +20,6 @@ struct Libcli2SocketOptions {
     std::function<int(libcli2::Context&)> regular;
     std::function<bool()> session_valid;
     bool privilege_after_auth = false;
-    bool telnet = true;
 };
 
 // Returns zero on a normal disconnect. A regular callback may return 1 to close

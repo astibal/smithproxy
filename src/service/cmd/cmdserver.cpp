@@ -134,20 +134,17 @@ int regular(libcli2::Context& context) {
 
 struct CliTransportContext {
     const char* broker;
-    bool requires_authenticated_handoff;
 };
 
 std::optional<CliTransportContext> cli_transport_context(
     const sx::comm::cli::Transport transport) {
     switch(transport) {
-        case sx::comm::cli::Transport::telnet:
-            return CliTransportContext{"comm broker", false};
         case sx::comm::cli::Transport::gui:
-            return CliTransportContext{"GUI broker", true};
+            return CliTransportContext{"GUI broker"};
         case sx::comm::cli::Transport::ssh:
-            return CliTransportContext{"SSH broker", true};
+            return CliTransportContext{"SSH broker"};
         case sx::comm::cli::Transport::local:
-            return CliTransportContext{"local broker", true};
+            return CliTransportContext{"local broker"};
     }
     return std::nullopt;
 }
@@ -183,7 +180,6 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     load_defaults();
 
     Libcli2SocketOptions options;
-    options.telnet = metadata.transport == sx::comm::cli::Transport::telnet;
     options.banner = "--==[ Smithproxy command line utility ]==--";
     options.enable_password = std::move(enable_password);
     const bool authenticated_administrator =
@@ -255,8 +251,8 @@ void cli_loop(int server) {
             clients.push_back({
                 std::thread([client, finished] {
                     try {
-                        sx::comm::cli::Transport transport = sx::comm::cli::Transport::telnet;
-                        if(sx::comm::cli::receive_handshake(client, 5000, &transport)) {
+                        sx::comm::cli::Transport transport;
+                        if(sx::comm::cli::receive_handshake(client, transport, 5000)) {
                             const auto context = cli_transport_context(transport);
                             if(!context) {
                                 ::close(client);
@@ -264,8 +260,7 @@ void cli_loop(int server) {
                                 return;
                             }
                             CliSessionMetadata metadata{{}, {}, context->broker, transport};
-                            if(context->requires_authenticated_handoff &&
-                               !accept_cli_handoff(client, metadata)) {
+                            if(!accept_cli_handoff(client, metadata)) {
                                 ::close(client);
                                 finished->store(true, std::memory_order_release);
                                 return;

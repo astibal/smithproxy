@@ -340,7 +340,7 @@ TEST(CliBrokerTest, PublicUnixGuiHandoffRelaysWhileTcpConsoleIsDisabled) {
     ASSERT_GE(core, 0);
     EXPECT_TRUE(sx::comm::cli::ingress_peer_allowed(core));
     sx::comm::cli::Transport transport;
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, transport, 1000));
     EXPECT_EQ(transport, sx::comm::cli::Transport::gui);
     std::array<char, sx::comm::cli::internal_handoff_size> handoff{};
     ASSERT_TRUE(sx::comm::cli::receive_exact(
@@ -400,7 +400,7 @@ TEST(CliBrokerTest, PublicUnixLocalHandoffForwardsFreshPeerIdentity) {
     const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     ASSERT_GE(core, 0);
     sx::comm::cli::Transport transport;
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, 1000, &transport));
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(core, transport, 1000));
     EXPECT_EQ(transport, sx::comm::cli::Transport::local);
 
     std::array<char, sx::comm::cli::internal_handoff_size> handoff {};
@@ -569,7 +569,9 @@ TEST(CliBrokerTest, ExternalBrokerUsesFilesystemCommSocket) {
     ASSERT_GE(child, 0);
     if(child == 0) {
         sx::comm::cli::CliBrokerServer server(
-            {"127.0.0.1", port, path, sx::comm::cli::handshake(), {"*"}, {}, 256});
+            {"127.0.0.1", port, path,
+             sx::comm::cli::handshake(sx::comm::cli::Transport::ssh),
+             {"*"}, {}, 256});
         if(server.run() != 0) ::_exit(EXIT_FAILURE);
         ::_exit(EXIT_SUCCESS);
     }
@@ -580,7 +582,9 @@ TEST(CliBrokerTest, ExternalBrokerUsesFilesystemCommSocket) {
     const int core = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     ASSERT_GE(core, 0);
     EXPECT_TRUE(sx::comm::cli::ingress_peer_allowed(core));
-    EXPECT_TRUE(sx::comm::cli::receive_handshake(core));
+    sx::comm::cli::Transport transport;
+    EXPECT_TRUE(sx::comm::cli::receive_handshake(core, transport));
+    EXPECT_EQ(transport, sx::comm::cli::Transport::ssh);
     ASSERT_EQ(::send(tcp, "external", 8, MSG_NOSIGNAL), 8);
     std::array<char, 16> data{};
     ASSERT_EQ(::read(core, data.data(), data.size()), 8);
@@ -616,41 +620,21 @@ protected:
     }
 };
 
-TEST_F(CliHandshakeTest, PreservesLegacyWireFormatAndDefaultReader) {
-    const std::string expected("SCCL\1\0\0\0", 8);
-    EXPECT_EQ(sx::comm::cli::handshake(), expected);
-    send(expected);
-    EXPECT_TRUE(sx::comm::cli::receive_handshake(sockets[1]));
-}
-
 TEST_F(CliHandshakeTest, DecodesSshWithoutConsumingFirstCommand) {
     using sx::comm::cli::Transport;
     send(sx::comm::cli::handshake(Transport::ssh) + "help\r");
-    auto transport = Transport::telnet;
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(sockets[1], 100, &transport));
+    auto transport = Transport::local;
+    ASSERT_TRUE(sx::comm::cli::receive_handshake(sockets[1], transport, 100));
     EXPECT_EQ(transport, Transport::ssh);
     char command[5]{};
     ASSERT_EQ(::recv(sockets[1], command, sizeof(command), MSG_DONTWAIT), 5);
     EXPECT_EQ(std::string_view(command, 5), "help\r");
 }
 
-TEST_F(CliHandshakeTest, DecodesLegacyTransportExplicitly) {
-    using sx::comm::cli::Transport;
-    send(sx::comm::cli::handshake());
-    auto transport = Transport::ssh;
-    ASSERT_TRUE(sx::comm::cli::receive_handshake(sockets[1], 100, &transport));
-    EXPECT_EQ(transport, Transport::telnet);
-}
-
-TEST_F(CliHandshakeTest, LegacyReaderRejectsSshInsteadOfEnablingTelnet) {
-    send(sx::comm::cli::handshake(sx::comm::cli::Transport::ssh));
-    EXPECT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100));
-}
-
 TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata) {
     using sx::comm::cli::Transport;
     for(const auto type : {
-            Transport::telnet, Transport::ssh, Transport::gui, Transport::local}) {
+            Transport::ssh, Transport::gui, Transport::local}) {
         const auto valid = sx::comm::cli::handshake(type);
         for(std::size_t index = 0; index < valid.size(); ++index) {
             for(unsigned byte = 0; byte < 256; ++byte) {
@@ -658,9 +642,9 @@ TEST_F(CliHandshakeTest, RejectsEverySingleByteCorruptionWithoutChangingMetadata
                 auto malformed = valid;
                 malformed[index] = static_cast<char>(byte);
                 send(malformed);
-                auto output = Transport::telnet;
-                ASSERT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100, &output));
-                ASSERT_EQ(output, Transport::telnet);
+                auto output = Transport::local;
+                ASSERT_FALSE(sx::comm::cli::receive_handshake(sockets[1], output, 100));
+                ASSERT_EQ(output, Transport::local);
             }
         }
     }
@@ -675,11 +659,12 @@ TEST_F(CliHandshakeTest, UnknownTransportCannotProduceAHandshake) {
 TEST_F(CliHandshakeTest, TruncatedHeaderIsRejected) {
     send("SCCL");
     ASSERT_EQ(::shutdown(sockets[0], SHUT_WR), 0);
-    EXPECT_FALSE(sx::comm::cli::receive_handshake(sockets[1], 100));
+    auto transport = sx::comm::cli::Transport::local;
+    EXPECT_FALSE(sx::comm::cli::receive_handshake(sockets[1], transport, 100));
 }
 
 TEST_F(CliHandshakeTest, DeadlineAppliesToWholeHeader) {
-    const auto header = sx::comm::cli::handshake();
+    const auto header = sx::comm::cli::handshake(sx::comm::cli::Transport::ssh);
     std::thread sender([&] {
         for(char byte : header) {
             (void)::send(sockets[0], &byte, 1, MSG_NOSIGNAL);
@@ -687,7 +672,8 @@ TEST_F(CliHandshakeTest, DeadlineAppliesToWholeHeader) {
         }
     });
     const auto started = std::chrono::steady_clock::now();
-    const bool accepted = sx::comm::cli::receive_handshake(sockets[1], 70);
+    auto transport = sx::comm::cli::Transport::local;
+    const bool accepted = sx::comm::cli::receive_handshake(sockets[1], transport, 70);
     const auto elapsed = std::chrono::steady_clock::now() - started;
     sender.join();
     EXPECT_FALSE(accepted);

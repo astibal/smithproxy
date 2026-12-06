@@ -51,8 +51,6 @@ std::optional<HandoffContext> handoff_context(
             return HandoffContext{
                 sx::comm::cli::HandoffComponent::local, peer_uid,
                 peer_pid, proof};
-        case sx::comm::cli::Transport::telnet:
-            break;
     }
     return std::nullopt;
 }
@@ -60,7 +58,6 @@ std::optional<HandoffContext> handoff_context(
 // Render the closed transport enum for security audit events.
 const char* transport_name(const sx::comm::cli::Transport transport) {
     switch(transport) {
-        case sx::comm::cli::Transport::telnet: return "telnet";
         case sx::comm::cli::Transport::ssh: return "ssh";
         case sx::comm::cli::Transport::gui: return "gui";
         case sx::comm::cli::Transport::local: return "local";

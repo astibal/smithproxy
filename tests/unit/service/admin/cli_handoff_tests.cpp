@@ -50,9 +50,8 @@ TEST(CliHandoff, LocalTicketCreatesFullAdministratorMetadata) {
     ASSERT_TRUE(sx::comm::cli::send_exact(
         sockets.client(), handoff.data(), handoff.size(), 1000));
 
-    CliSessionMetadata metadata;
-    metadata.transport = sx::comm::cli::Transport::local;
-    metadata.broker = "local broker";
+    CliSessionMetadata metadata{
+        {}, {}, "local broker", sx::comm::cli::Transport::local};
     ASSERT_TRUE(accept_cli_handoff(sockets.core(), metadata));
     EXPECT_EQ(metadata.authenticated_user, "alice");
     EXPECT_EQ(metadata.source,
