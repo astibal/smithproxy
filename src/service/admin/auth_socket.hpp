@@ -11,19 +11,31 @@
 
 namespace sx::admin {
 
+// Stable transport result for the one-time initial-password transaction.
+// Detailed Core write failures remain private to the server process.
+enum class InitialPasswordStatus {
+    initialized,
+    rejected,
+    unavailable,
+};
+
 class AuthSocket {
 public:
     using Authenticate = std::function<LoginResult(
         std::string_view source,
         std::string_view username,
         std::string_view password)>;
+    using InitializePassword = std::function<InitialPasswordStatus(
+        std::string_view username,
+        std::string_view password)>;
     using Log = std::function<void(bool warning, std::string_view message)>;
 
-    // Creates a local JSON authentication endpoint. The callback owns the
-    // authentication policy; this class owns only transport and lifecycle.
+    // Creates a local JSON authentication endpoint. The callbacks own login
+    // and initial-password policy; this class owns transport and lifecycle.
     explicit AuthSocket(
         std::filesystem::path path,
         Authenticate authenticate,
+        InitializePassword initialize_password = {},
         Log log = {});
     ~AuthSocket();
 
@@ -53,6 +65,7 @@ private:
 
     std::filesystem::path path_;
     Authenticate authenticate_;
+    InitializePassword initialize_password_;
     Log log_;
     std::thread worker_;
     std::atomic_bool running_ {false};

@@ -143,6 +143,10 @@ nlohmann::json response_for(const sx::admin::LoginResult& result) {
             response["identity"] = result.identity;
             response["authentication_method"] = result.authentication_method;
             break;
+        case Status::password_change_required:
+            response["status"] = "password_change_required";
+            response["identity"] = result.identity;
+            break;
         case Status::rejected:
             response["status"] = "rejected";
             break;
@@ -217,9 +221,11 @@ namespace sx::admin {
 AuthSocket::AuthSocket(
     std::filesystem::path path,
     Authenticate authenticate,
+    InitializePassword initialize_password,
     Log log):
     path_(std::move(path)),
     authenticate_(std::move(authenticate)),
+    initialize_password_(std::move(initialize_password)),
     log_(std::move(log)) {}
 
 AuthSocket::~AuthSocket() { stop(); }
@@ -408,9 +414,18 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
             const bool cli_requested = request.value("purpose", std::string{}) == "cli";
             const auto operation = request.value("operation", std::string{});
 
-            if(valid_version && operation == "authenticate" &&
-               request.contains("username") && request["username"].is_string() &&
-               request.contains("password") && request["password"].is_string()) {
+            const bool authentication_request =
+                valid_version && operation == "authenticate";
+            const bool initialization_request =
+                valid_version && operation == "initialize_password";
+            const bool has_string_username =
+                request.contains("username") && request["username"].is_string();
+            const bool has_string_password =
+                request.contains("password") && request["password"].is_string();
+
+            if(authentication_request &&
+               has_string_username &&
+               has_string_password) {
                 const auto username = request["username"].get<std::string>();
                 auto& parsed_password = request["password"].get_ref<std::string&>();
                 Secret password{parsed_password};
@@ -444,6 +459,40 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                         } else {
                             response = {{"version", protocol_version}, {"status", "unavailable"}};
                         }
+                    }
+                }
+            }
+            if(initialization_request &&
+               has_string_username &&
+               has_string_password) {
+                const auto username = request["username"].get<std::string>();
+                auto& parsed_password = request["password"].get_ref<std::string&>();
+                Secret password{parsed_password};
+                {
+                    sx::crypto::Cleanse cleanse{parsed_password};
+                }
+                parsed_password.clear();
+
+                const bool valid_lengths = !username.empty() && username.size() <= 255U &&
+                    !password.value.empty() && password.value.size() <= 1024U;
+                if(valid_lengths) {
+                    valid_request = true;
+                    InitialPasswordStatus status = InitialPasswordStatus::unavailable;
+                    if(initialize_password_) {
+                        status = initialize_password_(username, password.value);
+                    }
+
+                    response = {{"version", protocol_version}};
+                    switch(status) {
+                        case InitialPasswordStatus::initialized:
+                            response["status"] = "password_initialized";
+                            break;
+                        case InitialPasswordStatus::rejected:
+                            response["status"] = "rejected";
+                            break;
+                        case InitialPasswordStatus::unavailable:
+                            response["status"] = "unavailable";
+                            break;
                     }
                 }
             }

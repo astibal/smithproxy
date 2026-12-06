@@ -287,6 +287,84 @@ TEST_F(AdminAuthSocketTest, PreservesThrottleResultInProtocol) {
     EXPECT_EQ(response["retry_after_seconds"], 17);
 }
 
+TEST_F(AdminAuthSocketTest, ReportsRequiredPasswordChangeWithoutIssuingCliTicket) {
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](std::string_view, std::string_view username, std::string_view) {
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::password_change_required,
+                std::string(username),
+                {},
+                true,
+            };
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "authenticate"},
+        {"purpose", "cli"},
+        {"username", "admin"},
+        {"password", ""},
+    });
+
+    EXPECT_EQ(response["status"], "password_change_required");
+    EXPECT_EQ(response["identity"], "admin");
+    EXPECT_FALSE(response.contains("cli_ticket"));
+}
+
+TEST_F(AdminAuthSocketTest, InitializesFirstPasswordWithoutCreatingSession) {
+    std::string observed_username;
+    std::string observed_password;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](std::string_view, std::string_view, std::string_view) {
+            return sx::admin::LoginResult{};
+        },
+        [&](const std::string_view username, const std::string_view password) {
+            observed_username = username;
+            observed_password = password;
+            return sx::admin::InitialPasswordStatus::initialized;
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "initialize_password"},
+        {"username", "admin"},
+        {"password", "new password"},
+    });
+
+    EXPECT_EQ(response["status"], "password_initialized");
+    EXPECT_EQ(observed_username, "admin");
+    EXPECT_EQ(observed_password, "new password");
+    EXPECT_FALSE(response.contains("cli_ticket"));
+}
+
+TEST_F(AdminAuthSocketTest, RejectsInvalidInitialPasswordRequest) {
+    std::size_t initialization_calls = 0;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](std::string_view, std::string_view, std::string_view) {
+            return sx::admin::LoginResult{};
+        },
+        [&](std::string_view, std::string_view) {
+            ++initialization_calls;
+            return sx::admin::InitialPasswordStatus::initialized;
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "initialize_password"},
+        {"username", "admin"},
+        {"password", ""},
+    });
+
+    EXPECT_EQ(response["status"], "invalid_request");
+    EXPECT_EQ(initialization_calls, 0U);
+}
+
 TEST_F(AdminAuthSocketTest, DoesNotReplaceAnotherLiveServer) {
     const auto accepted = [](std::string_view, std::string_view, std::string_view) {
         return sx::admin::LoginResult{

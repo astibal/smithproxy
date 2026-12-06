@@ -162,6 +162,17 @@ public:
         admin_auth_socket_(
             policy_.admin_socket_path,
             sx::admin::authenticate,
+            [](const std::string_view username, const std::string_view password) {
+                const auto result = CfgFactory::initialize_admin_password(
+                    username, password);
+                if(result.status == sx::admin::ChangeStatus::written) {
+                    return sx::admin::InitialPasswordStatus::initialized;
+                }
+                if(result.status == sx::admin::ChangeStatus::persistence_error) {
+                    return sx::admin::InitialPasswordStatus::unavailable;
+                }
+                return sx::admin::InitialPasswordStatus::rejected;
+            },
             report_auth_socket) {}
 
     ~AdminAuthProvider() { stop(); }

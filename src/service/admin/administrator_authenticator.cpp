@@ -48,10 +48,6 @@ LoginResult authenticate(
         };
     }
 
-    if(password.empty()) {
-        return {LoginStatus::rejected, {}, {}, false, 0};
-    }
-
     // A same-name managed record is authoritative. Parse or storage failures
     // fail closed and must never silently reopen the PAM path.
     AuthenticationStatus managed_status = AuthenticationStatus::denied;
@@ -73,6 +69,22 @@ LoginResult authenticate(
             true,
             0,
         };
+    }
+
+    const bool password_change_required =
+        managed_status == AuthenticationStatus::password_change_required;
+    if(password_change_required) {
+        return {
+            LoginStatus::password_change_required,
+            std::string(username),
+            {},
+            true,
+            0,
+        };
+    }
+
+    if(password.empty()) {
+        return {LoginStatus::rejected, {}, {}, false, 0};
     }
 
     const bool password_is_pam_managed =

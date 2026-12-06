@@ -9,6 +9,9 @@ namespace sx::admin {
 
 enum class LoginStatus {
     accepted,
+    // The managed identity exists, but policy requires its first password
+    // before authentication may create a session or capability.
+    password_change_required,
     rejected,
     throttled,
     unavailable,
