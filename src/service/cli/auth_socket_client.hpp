@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -13,6 +14,8 @@ public:
     enum class State {
         pending,
         accepted,
+        password_change_required,
+        password_initialized,
         rejected,
         throttled,
         unavailable,
@@ -24,7 +27,7 @@ public:
     AuthSocketClient(const AuthSocketClient&) = delete;
     AuthSocketClient& operator=(const AuthSocketClient&) = delete;
 
-    // Starts a password request over the trusted local authentication socket.
+    // Starts a login request over the trusted local authentication socket.
     bool start(
         const std::string& path,
         const char* username,
@@ -32,6 +35,14 @@ public:
         uid_t expected_uid,
         std::string_view remote_address = {},
         std::string_view handoff_proof = {});
+
+    // Starts the one-time transition from an unset to an initialized password.
+    // A successful response grants no session or CLI capability.
+    bool start_password_initialization(
+        const std::string& path,
+        const char* username,
+        const char* password,
+        uid_t expected_uid);
 
     // Advances nonblocking I/O and returns the current authentication outcome.
     State poll();
@@ -43,12 +54,23 @@ public:
     unsigned retry_after_seconds {0};
 
 private:
+    enum class RequestKind {
+        authentication,
+        password_initialization,
+    };
+
+    bool start_request(
+        const std::string& path,
+        nlohmann::json& document,
+        uid_t expected_uid,
+        RequestKind kind);
     bool connect(const std::string& path, uid_t expected_uid);
     static bool retryable();
     void clear_request();
 
     int fd_ {-1};
     std::string request_;
+    RequestKind request_kind_ {RequestKind::authentication};
     std::chrono::steady_clock::time_point deadline_;
 };
 

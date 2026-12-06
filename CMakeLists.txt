@@ -1656,6 +1656,8 @@ target_sources(smithproxy PRIVATE
 if(TARGET sx_gtests)
     target_sources(sx_gtests PRIVATE
             src/service/admin/auth_socket.cpp
+            src/service/cli/auth_socket_client.cpp
+            tests/unit/service/cli/auth_socket_client_tests.cpp
             tests/unit/service/admin/auth_socket_tests.cpp)
 endif()
 target_link_libraries (smithproxy curl)

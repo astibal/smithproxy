@@ -50,9 +50,6 @@ bool AuthSocketClient::start(
     const uid_t expected_uid,
     const std::string_view remote_address,
     const std::string_view handoff_proof) {
-    reset();
-    if(!connect(path, expected_uid)) return false;
-
     nlohmann::json document{
         {"version", 1},
         {"operation", "authenticate"},
@@ -60,14 +57,44 @@ bool AuthSocketClient::start(
         {"username", username},
         {"password", password},
     };
-    if(!add_transport_binding(document, remote_address, handoff_proof)) {
-        reset();
-        return false;
-    }
-
     auto& secret = document["password"].get_ref<std::string&>();
     sx::crypto::Cleanse cleanse{secret};
+    if(!add_transport_binding(document, remote_address, handoff_proof)) {
+        return false;
+    }
+    return start_request(
+        path, document, expected_uid, RequestKind::authentication);
+}
+
+bool AuthSocketClient::start_password_initialization(
+    const std::string& path,
+    const char* username,
+    const char* password,
+    const uid_t expected_uid) {
+    nlohmann::json document{
+        {"version", 1},
+        {"operation", "initialize_password"},
+        {"username", username},
+        {"password", password},
+    };
+    auto& secret = document["password"].get_ref<std::string&>();
+    sx::crypto::Cleanse cleanse{secret};
+    return start_request(
+        path, document, expected_uid, RequestKind::password_initialization);
+}
+
+// Serializes one bounded request only after the Unix peer has been verified.
+// The caller retains the parsed JSON so its plaintext password can be wiped.
+bool AuthSocketClient::start_request(
+    const std::string& path,
+    nlohmann::json& document,
+    const uid_t expected_uid,
+    const RequestKind kind) {
+    reset();
+    if(!connect(path, expected_uid)) return false;
+
     request_ = document.dump();
+    request_kind_ = kind;
     deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     return true;
 }
@@ -106,12 +133,24 @@ AuthSocketClient::State AuthSocketClient::poll() {
     }
 
     const auto status = document.value("status", std::string {});
-    if(status == "accepted") {
+    const bool authentication_response =
+        request_kind_ == RequestKind::authentication;
+    const bool initialization_response =
+        request_kind_ == RequestKind::password_initialization;
+    if(authentication_response && status == "accepted") {
         ticket = document.value("cli_ticket", std::string {});
         if(valid_cli_ticket(ticket)) return State::accepted;
         return State::unavailable;
     }
-    if(status == "throttled") {
+    if(authentication_response && status == "password_change_required") {
+        const auto identity = document.value("identity", std::string {});
+        if(identity.empty()) return State::unavailable;
+        return State::password_change_required;
+    }
+    if(initialization_response && status == "password_initialized") {
+        return State::password_initialized;
+    }
+    if(authentication_response && status == "throttled") {
         const auto retry = document.value("retry_after_seconds", 0);
         if(retry < 0 || retry > 3600) return State::unavailable;
         retry_after_seconds = static_cast<unsigned>(retry);
