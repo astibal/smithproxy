@@ -82,6 +82,7 @@
 #include <libconfig.h++>
 
 #include <service/auth/external_authentication.hpp>
+#include <service/admin/admin_recovery_command.hpp>
 #include <service/cfgapi/cfg_pack.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <utils/tenants.hpp>
@@ -792,6 +793,7 @@ void print_help() {
     std::cerr << "    --no-api                     :  disable the complete HTTP API listener" << std::endl;
     std::cerr << "    --console                    :  enable the legacy plaintext TCP console" << std::endl;
     std::cerr << "    --no-console                 :  disable the legacy plaintext TCP console" << std::endl;
+    std::cerr << "    --admin-recovery            :  interactively recover local administrator access (root only)" << std::endl;
     std::cerr << "    --run-as <user>              :  drop core identity after starting privileged helper" << std::endl;
     std::cerr << std::endl;
     std::cerr << "  Advanced deployment overrides:" << std::endl;
@@ -865,6 +867,7 @@ int main(int argc, char *argv[]) {
     constexpr int option_no_console = 1011;
     constexpr int option_cli_socket = 1012;
     constexpr int option_admin_auth_socket = 1013;
+    constexpr int option_admin_recovery = 1014;
     static struct option long_options[] =
             {
                     /* These options set a flag. */
@@ -891,6 +894,7 @@ int main(int argc, char *argv[]) {
                     {"no-console", no_argument, nullptr, option_no_console},
                     {"admin-auth-socket", required_argument, nullptr, option_admin_auth_socket},
                     {"cli-socket", required_argument, nullptr, option_cli_socket},
+                    {"admin-recovery", no_argument, nullptr, option_admin_recovery},
 
                     // multi-tenancy support: listening ports will be shifted by number 'i', while 't' controls logging, pidfile, etc.
                     // both, or none of them have to be set
@@ -920,6 +924,9 @@ int main(int argc, char *argv[]) {
     bool console_enabled = true;
     bool console_option_seen = false;
     bool no_console_option_seen = false;
+    bool admin_recovery_requested = false;
+    std::size_t parsed_option_count = 0;
+    std::size_t admin_recovery_option_count = 0;
 
     while(true) {
     /* getopt_long stores the option index here. */
@@ -928,6 +935,7 @@ int main(int argc, char *argv[]) {
         int c = getopt_long (argc, argv, "hvoc:t:D",
                         long_options, &option_index);
         if (c < 0) break;
+        ++parsed_option_count;
 
 
         switch(c) {
@@ -935,6 +943,7 @@ int main(int argc, char *argv[]) {
                 break;
                 
             case 'c':
+                ++admin_recovery_option_count;
                 CfgFactory::get()->config_file = std::string(optarg);
                 is_custom_config_file = true;
                 break;      
@@ -1056,6 +1065,11 @@ int main(int argc, char *argv[]) {
                 }
                 command_line_comm_sift = optarg;
                 break;
+
+            case option_admin_recovery:
+                ++admin_recovery_option_count;
+                admin_recovery_requested = true;
+                break;
                 
                 
             default:
@@ -1067,6 +1081,25 @@ int main(int argc, char *argv[]) {
     if(console_option_seen && no_console_option_seen) {
         std::cerr << "--console and --no-console cannot be used together" << std::endl;
         return EXIT_FAILURE;
+    }
+
+    if(admin_recovery_requested) {
+        const bool trailing_arguments = optind != argc;
+        const bool only_recovery_options =
+            parsed_option_count == admin_recovery_option_count;
+        if(!only_recovery_options || trailing_arguments) {
+            std::cerr << "--admin-recovery may be combined only with --config-file"
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+        const auto selected_path = CfgFactory::get()->config_file;
+        const bool native_path =
+            std::filesystem::path(selected_path).extension() == ".cftar";
+        std::string archive_path = selected_path;
+        if(!native_path) {
+            archive_path = sx::cfg::CfgArchive::native_path_for(selected_path);
+        }
+        return sx::admin::run_admin_recovery_command(archive_path);
     }
 
     // set synchronous logger for the beginning

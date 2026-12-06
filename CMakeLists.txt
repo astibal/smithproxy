@@ -359,6 +359,7 @@ add_executable(smithproxy
         src/service/admin/admin_config_store.cpp
         src/service/admin/admin_recovery.cpp
         src/service/admin/admin_recovery_archive.cpp
+        src/service/admin/admin_recovery_command.cpp
         src/service/admin/password_policy.cpp
         src/service/admin/access_revocation.cpp
         src/service/admin/cli_session_registry.cpp
