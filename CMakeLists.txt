@@ -358,6 +358,7 @@ add_executable(smithproxy
         src/service/admin/admin_config.cpp
         src/service/admin/admin_config_store.cpp
         src/service/admin/admin_recovery.cpp
+        src/service/admin/admin_recovery_archive.cpp
         src/service/admin/password_policy.cpp
         src/service/admin/access_revocation.cpp
         src/service/admin/cli_session_registry.cpp
@@ -799,6 +800,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/admin_config_store_tests.cpp
                 src/service/admin/admin_recovery.cpp
                 tests/unit/service/admin/admin_recovery_tests.cpp
+                src/service/admin/admin_recovery_archive.cpp
+                tests/unit/service/admin/admin_recovery_archive_tests.cpp
                 src/service/admin/password_policy.cpp
                 tests/unit/service/admin/password_policy_tests.cpp
                 src/service/admin/access_revocation.cpp
