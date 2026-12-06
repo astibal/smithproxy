@@ -31,7 +31,7 @@ def free_port(address="127.0.0.1"):
 
 class Lab:
     def __init__(self, key_type="ed25519", tenant=0, default_port=False, address="127.0.0.1",
-                 ssh_interface=None, plain_interface=None, omit_key=False):
+                 ssh_interface=None, omit_key=False):
         self.tmp = tempfile.TemporaryDirectory(prefix='ssh-cli-test-')
         self.path = Path(self.tmp.name)
         self.key = self.path / 'host'
@@ -81,19 +81,15 @@ class Lab:
         self.auth_thread.start()
         self.front_thread.start()
         self.address = address
-        self.plain = free_port()
         self.ssh = 2200 + tenant if default_port else free_port(address)
         self.log = open(self.path / 'log', 'w+')
-        args = [BROKER, '--comm-cli', str(self.path / 'core'), '--listen-port', str(self.plain),
-                '--tenant-index', str(tenant),
+        args = [BROKER, '--comm-cli', str(self.path / 'core'), '--tenant-index', str(tenant),
                 '--config', str(archive), '--ssh-auth-socket', str(self.path / 'auth'),
                 '--ssh-cli-socket', str(self.path / 'front')]
         if address != '127.0.0.1':
             args += ['--ssh-address', address]
         if ssh_interface is not None:
             args += ['--ssh-bind-interface', ssh_interface]
-        if plain_interface is not None:
-            args += ['--bind-interface', plain_interface]
         if not default_port:
             args += ['--ssh-port', str(self.ssh-tenant)]
         self.process = subprocess.Popen(args, stdout=self.log, stderr=self.log)
@@ -148,8 +144,6 @@ class Lab:
                 self.log.seek(0)
                 raise AssertionError(self.log.read())
             try:
-                with socket.create_connection(('127.0.0.1', self.plain), .1):
-                    pass
                 with socket.create_connection((self.address, self.ssh), .1):
                     pass
                 return
@@ -479,7 +473,7 @@ class SshBrokerTests(unittest.TestCase):
             finally:
                 thread.join(5)
 
-    def test_coexistence_tenant_port_and_independent_channels(self):
+    def test_tenant_port_and_independent_channels(self):
         lab = self.lab(tenant=3)
         lab.ready()
         with lab.connect() as first, lab.connect() as second:
@@ -489,10 +483,7 @@ class SshBrokerTests(unittest.TestCase):
             b.sendall(b'quit\r')
             self.assertEqual(b.recv(64), b'quit\r')
             self.assertEqual(b.recv_exit_status(), 0)
-            with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
-                self.assertEqual(plain.recv(64), b'hello\r\n')
             self.assertIn(b'SCCL\x02\x01\0\0', lab.headers)
-            self.assertIn(b'SCCL\x01\0\0\0', lab.headers)
 
     def test_default_port_and_next_tenant_coexist(self):
         for port in (2200, 2201):
@@ -538,14 +529,12 @@ class SshBrokerTests(unittest.TestCase):
             with self.assertRaises(paramiko.SSHException):
                 tr.request_port_forward('127.0.0.1', 0)
 
-    def test_five_failed_logins_ban_without_breaking_plaintext(self):
+    def test_five_failed_logins_ban_ssh(self):
         lab = self.lab(); lab.ready()
         for _ in range(5):
             with self.assertRaises((paramiko.AuthenticationException, paramiko.SSHException, EOFError)):
                 lab.connect(password='invalid\x01')
         self.assertTrue(lab.blocked())
-        with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
-            self.assertEqual(plain.recv(64), b'hello\r\n')
 
     def test_invalid_channel_data_immediately_bans_existing_and_new_sessions(self):
         lab = self.lab(); lab.ready()
@@ -589,27 +578,21 @@ class SshBrokerTests(unittest.TestCase):
         lab = self.lab(key_type='rsa')
         self.assertNotEqual(lab.process.wait(3), 0)
 
-    def test_interface_bind_on_both_listeners(self):
-        lab = self.lab(ssh_interface='lo', plain_interface='lo')
+    def test_interface_bind_on_ssh_listener(self):
+        lab = self.lab(ssh_interface='lo')
         lab.ready()
         with lab.connect() as transport:
             channel = lab.shell(transport)
             channel.sendall(b'help\r')
             self.assertEqual(channel.recv(64), b'help\r')
-        with socket.create_connection(('127.0.0.1', lab.plain), 2) as plain:
-            self.assertEqual(plain.recv(64), b'hello\r\n')
 
     def test_unknown_interfaces_fail_closed(self):
-        for option in ('ssh_interface', 'plain_interface'):
-            with self.subTest(option=option):
-                lab = self.lab(**{option: 'sx-no-such-if'})
-                self.assertNotEqual(lab.process.wait(3), 0)
+        lab = self.lab(ssh_interface='sx-no-such-if')
+        self.assertNotEqual(lab.process.wait(3), 0)
 
     def test_overlong_interfaces_fail_closed(self):
-        for option in ('ssh_interface', 'plain_interface'):
-            with self.subTest(option=option):
-                lab = self.lab(**{option: 'lo' + 'x' * 32})
-                self.assertNotEqual(lab.process.wait(3), 0)
+        lab = self.lab(ssh_interface='lo' + 'x' * 32)
+        self.assertNotEqual(lab.process.wait(3), 0)
 
     def test_openssh_client_verifies_host_key_and_exit_status(self):
         lab = self.lab(); lab.ready()

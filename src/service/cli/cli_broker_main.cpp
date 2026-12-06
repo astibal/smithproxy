@@ -13,17 +13,14 @@
 namespace {
 
 struct Options {
-    sx::comm::cli::BrokerConfig plain;
+    sx::comm::cli::BrokerConfig local;
     sx::comm::cli::SshConfig ssh;
     std::string archive = "/etc/smithproxy/smithproxy.cftar";
     bool ssh_requested = false;
 };
 
 enum Option {
-    address = 1000,
-    port,
-    interface,
-    ssh_address,
+    ssh_address = 1000,
     ssh_port,
     ssh_interface,
     tenant,
@@ -35,8 +32,7 @@ enum Option {
 
 void usage(const char *program) {
     std::cerr << "Usage: " << program
-              << " --comm-cli <path> [--listen-address <IPv4>] [--listen-port <port>]\n"
-              << "  [--bind-interface <name>] [--config <CFtar>] [--cli-socket <path>]\n"
+              << " --comm-cli <path> [--config <CFtar>] [--cli-socket <path>]\n"
               << "  [--ssh-address <IP>] [--ssh-port <base>] [--ssh-bind-interface <name>]\n"
               << "  [--tenant-index <offset>] [--ssh-auth-socket <path>] [--ssh-cli-socket <path>]\n";
 }
@@ -64,10 +60,6 @@ bool set_port(Options &options, int option, const char *argument) {
     }
 
     switch(option) {
-        case port:
-            options.plain.listen_port = static_cast<std::uint16_t>(number);
-            return true;
-
         case ssh_port:
             options.ssh.port_base = number;
             break;
@@ -102,9 +94,6 @@ int main(int argc, char **argv) {
 
     static const option long_options[] = {
         {"comm-cli", required_argument, nullptr, 's'},
-        {"listen-address", required_argument, nullptr, address},
-        {"listen-port", required_argument, nullptr, port},
-        {"bind-interface", required_argument, nullptr, interface},
         {"config", required_argument, nullptr, config_archive},
         {"ssh-address", required_argument, nullptr, ssh_address},
         {"ssh-port", required_argument, nullptr, ssh_port},
@@ -118,6 +107,7 @@ int main(int argc, char **argv) {
     };
 
     Options options;
+    options.local.tcp_enabled = false;
     for(;;) {
         const int selected = ::getopt_long(argc, argv, "hs:", long_options, nullptr);
         if(selected < 0) {
@@ -126,27 +116,19 @@ int main(int argc, char **argv) {
 
         switch(selected) {
             case 's':
-                options.plain.comm_path = optarg;
+                options.local.comm_path = optarg;
                 break;
 
             case 'h':
                 usage(argv[0]);
                 return EXIT_SUCCESS;
 
-            case address:
-                options.plain.listen_address = optarg;
-                break;
-
-            case interface:
-                options.plain.bind_interface = optarg;
-                break;
-
             case cli_socket:
-                options.plain.unix_socket_path = optarg;
-                options.plain.unix_socket_owner = ::geteuid();
-                options.plain.unix_socket_group = ::getegid();
-                options.plain.allowed_unix_uids = {0, ::geteuid()};
-                options.plain.filesystem_admitted_unix_peers = true;
+                options.local.unix_socket_path = optarg;
+                options.local.unix_socket_owner = ::geteuid();
+                options.local.unix_socket_group = ::getegid();
+                options.local.allowed_unix_uids = {0, ::geteuid()};
+                options.local.filesystem_admitted_unix_peers = true;
                 break;
 
             case ssh_auth_socket:
@@ -173,7 +155,6 @@ int main(int argc, char **argv) {
                 options.ssh_requested = true;
                 break;
 
-            case port:
             case ssh_port:
             case tenant:
                 if(!set_port(options, selected, optarg)) {
@@ -187,7 +168,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    const bool arguments_valid = !options.plain.comm_path.empty() && optind == argc;
+    const bool public_ingress_requested =
+        !options.local.unix_socket_path.empty() || options.ssh_requested;
+    const bool arguments_valid =
+        !options.local.comm_path.empty() && public_ingress_requested && optind == argc;
     if(!arguments_valid) {
         usage(argv[0]);
         return EXIT_FAILURE;
@@ -209,9 +193,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    options.plain.preamble = sx::comm::cli::handshake();
-    auto *ssh = options.ssh_requested ? &options.ssh : nullptr;
-    const int result = sx::comm::cli::run_brokers(std::move(options.plain), ssh);
+    sx::comm::cli::SshConfig *ssh = nullptr;
+    if(options.ssh_requested) {
+        ssh = &options.ssh;
+    }
+    const int result = sx::comm::cli::run_brokers(std::move(options.local), ssh);
     if(result != 0) {
         std::cerr << "CLI broker failed (code=" << result << "): " << std::strerror(errno) << '\n';
         return EXIT_FAILURE;

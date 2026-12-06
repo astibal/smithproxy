@@ -138,7 +138,7 @@ def cli_command(path, command):
 
 def launch(binary, archive, runtime, cli_socket):
     return subprocess.Popen(
-        [str(binary), "--config-file", str(archive), "--no-api", "--no-console",
+        [str(binary), "--config-file", str(archive), "--no-api",
          "--cli-socket", str(cli_socket), "--debug"],
         env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},
         stdout=subprocess.PIPE,

@@ -89,7 +89,7 @@ def run(args: argparse.Namespace) -> None:
         )
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--no-console",
+            [str(executable), "--config-file", str(config),
              "--cli-socket", str(cli_socket)],
             cwd=source,
             env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},

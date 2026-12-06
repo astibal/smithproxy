@@ -147,16 +147,11 @@ enum class Transport : std::uint8_t { telnet = 0, ssh = 1, gui = 2, local = 3 };
 
 std::string handshake(Transport transport = Transport::telnet);
 
-// Runs the configured plaintext/local broker and optional SSH frontend under
-// one lifecycle, returning only after every worker has stopped.
+// Runs the authenticated local broker and optional SSH frontend under one
+// lifecycle. CLI callers cannot enable the generic broker's TCP listener.
 int run_brokers(BrokerConfig config, SshConfig* ssh = nullptr, int stop_fd = -1,
                 sx::comm::stream::SharedStats* stats = nullptr);
-int start_internal_broker(std::uint16_t port, SshConfig* ssh = nullptr);
 int start_internal_broker(BrokerConfig config, SshConfig* ssh = nullptr);
-int start_internal_broker(std::uint16_t port, std::string public_socket_path,
-                          uid_t public_socket_owner = static_cast<uid_t>(-1),
-                          gid_t public_socket_group = static_cast<gid_t>(-1),
-                          bool console_enabled = true);
 int prepare_external_ingress(const std::string& path);
 int stop_broker();
 int ingress_fd();

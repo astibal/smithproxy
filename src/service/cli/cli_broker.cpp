@@ -931,6 +931,10 @@ void discard_internal_ingress() {
 
 int run_brokers(BrokerConfig config, SshConfig *ssh, int stop_fd,
                 stream::SharedStats *stats) {
+    // BrokerServer is also used by the HTTP API, where generic TCP is valid.
+    // Administrative CLI ingress is deliberately limited to Unix and SSH.
+    config.tcp_enabled = false;
+
     if(!ssh) {
         return run_plain_listener(config, stop_fd, nullptr, stats);
     }
@@ -971,26 +975,6 @@ int run_brokers(BrokerConfig config, SshConfig *ssh, int stop_fd,
     }
     return 0;
 #endif
-}
-
-int start_internal_broker(std::uint16_t port, SshConfig *ssh) {
-    BrokerConfig config;
-    config.listen_port = port;
-    return start_internal_broker(std::move(config), ssh);
-}
-
-int start_internal_broker(std::uint16_t port, std::string public_socket_path,
-                          uid_t public_socket_owner, gid_t public_socket_group,
-                          bool console_enabled) {
-    BrokerConfig config;
-    config.listen_port = port;
-    config.unix_socket_path = std::move(public_socket_path);
-    config.allowed_unix_uids = {0, public_socket_owner};
-    config.unix_socket_owner = public_socket_owner;
-    config.unix_socket_group = public_socket_group;
-    config.tcp_enabled = console_enabled;
-    config.filesystem_admitted_unix_peers = true;
-    return start_internal_broker(std::move(config));
 }
 
 int start_internal_broker(BrokerConfig config, SshConfig *ssh) {
@@ -1043,7 +1027,6 @@ int start_internal_broker(BrokerConfig config, SshConfig *ssh) {
         ::close(controls[0]);
         ::close(core_listener);
         config.comm_path = path;
-        config.preamble = handshake();
         const int result = run_brokers(config, ssh, controls[1], shared_stats);
         ::_exit(result == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }

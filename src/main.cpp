@@ -184,17 +184,15 @@ int drop_process_identity(const std::string& run_as) {
     return 0;
 }
 
-// Keep the standard deployment path stable while isolating tenants and
-// parallel instances that explicitly select a different CLI port.
-std::string cli_socket_path(const unsigned int tenant_index, const int cli_port) {
+// Keep the standard deployment path stable while isolating tenants.
+std::string cli_socket_path(const unsigned int tenant_index) {
     const std::string prefix = ::geteuid() == 0
         ? "/run/smithproxy-cli"
         : "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
     if(tenant_index != 0U) {
         return prefix + "-tenant-" + std::to_string(tenant_index) + ".sock";
     }
-    if(cli_port == 50000) return prefix + ".sock";
-    return prefix + "-port-" + std::to_string(cli_port) + ".sock";
+    return prefix + ".sock";
 }
 
 // Reject paths that cannot be represented safely by a filesystem Unix socket.
@@ -256,7 +254,7 @@ AdminHostKeyResult load_or_create_admin_host_key(const std::shared_ptr<CfgFactor
 
 // Optional administrative SSH must never prevent the proxy data plane from
 // starting. Keep both the persistent event and foreground startup output clear.
-int start_cli_without_ssh(sx::comm::cli::BrokerConfig plain,
+int start_cli_without_ssh(sx::comm::cli::BrokerConfig local,
                           const std::string& reason) {
     DaemonFactory::instance()->get_log().err(
         "administrative SSH disabled: %s", reason.c_str());
@@ -266,25 +264,20 @@ int start_cli_without_ssh(sx::comm::cli::BrokerConfig plain,
         reason.c_str());
     std::cerr << "Warning: proxy started without administrative SSH: "
               << reason << '.' << std::endl;
-    return sx::comm::cli::start_internal_broker(std::move(plain));
+    return sx::comm::cli::start_internal_broker(std::move(local));
 }
 
 int prepare_cli_transport(const std::optional<std::string>& external_path,
                           const std::optional<std::string>& run_as,
                           const std::optional<std::string>& public_socket,
-                          const std::filesystem::path& admin_auth_socket,
-                          const bool console_enabled) {
+                          const std::filesystem::path& admin_auth_socket) {
     if(external_path) {
         return sx::comm::cli::prepare_external_ingress(*external_path);
     }
 
     const auto config = CfgFactory::get();
 
-    // apply_tenant_config() has already added the plaintext CLI port offset.
-    sx::comm::cli::BrokerConfig plain;
-    plain.listen_port = static_cast<std::uint16_t>(config->cli_port);
-    plain.listen_address = config->cli_address;
-    plain.bind_interface = config->cli_bind_interface;
+    sx::comm::cli::BrokerConfig local;
 
     const auto identity = run_as
         ? lookup_process_identity(*run_as)
@@ -295,22 +288,22 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
         return -1;
     }
 
-    plain.unix_socket_path = public_socket.value_or(
-        cli_socket_path(config->tenant_index, config->cli_port));
-    plain.allowed_unix_uids = {0, identity->uid};
-    plain.unix_socket_owner = identity->uid;
-    plain.unix_socket_group = identity->gid;
-    plain.tcp_enabled = console_enabled;
-    plain.filesystem_admitted_unix_peers = true;
+    local.unix_socket_path = public_socket.value_or(
+        cli_socket_path(config->tenant_index));
+    local.allowed_unix_uids = {0, identity->uid};
+    local.unix_socket_owner = identity->uid;
+    local.unix_socket_group = identity->gid;
+    local.tcp_enabled = false;
+    local.filesystem_admitted_unix_peers = true;
 
     if(!config->cli_ssh_enabled) {
-        return sx::comm::cli::start_internal_broker(std::move(plain));
+        return sx::comm::cli::start_internal_broker(std::move(local));
     }
 
     // SSH has its own base port and tenant offset.
     auto ssh = config->cli_ssh;
     ssh.tenant_index = config->tenant_index;
-    ssh.cli_socket_path = plain.unix_socket_path;
+    ssh.cli_socket_path = local.unix_socket_path;
     ssh.auth_socket_uid = identity->uid;
     ssh.auth_socket_path = admin_auth_socket.string();
 
@@ -324,11 +317,11 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
 
     auto host_key = load_or_create_admin_host_key(config);
     if(!host_key.content) {
-        return start_cli_without_ssh(std::move(plain), host_key.error);
+        return start_cli_without_ssh(std::move(local), host_key.error);
     }
     if(!sx::comm::cli::valid_admin_host_key(*host_key.content)) {
         return start_cli_without_ssh(
-            std::move(plain),
+            std::move(local),
             "the configured host key is not a valid Ed25519 private key");
     }
     if(host_key.created) {
@@ -340,7 +333,7 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
 
     ssh.host_key_pem = std::move(*host_key.content);
 
-    return sx::comm::cli::start_internal_broker(std::move(plain), &ssh);
+    return sx::comm::cli::start_internal_broker(std::move(local), &ssh);
 }
 
 int prepare_privilege_separation(DaemonFactory& daemon, const std::string& config_file,
@@ -351,8 +344,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                                  const std::optional<std::string>& comm_webhook,
                                  const std::optional<std::string>& comm_sift,
                                  const std::optional<std::string>& public_cli_socket,
-                                 const std::filesystem::path& admin_auth_socket,
-                                 const bool console_enabled) {
+                                 const std::filesystem::path& admin_auth_socket) {
     auto const& log = DaemonFactory::instance()->get_log();
 
     if(!prepare_admin_auth_directory(run_as, admin_auth_socket)) {
@@ -387,7 +379,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
     }
 
     const int cli_result = prepare_cli_transport(
-        comm_cli, run_as, public_cli_socket, admin_auth_socket, console_enabled);
+        comm_cli, run_as, public_cli_socket, admin_auth_socket);
     if(cli_result != 0) {
         _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
@@ -791,8 +783,6 @@ void print_help() {
     std::cerr << "    --no-pidfile                 :  disable PID file management (for service managers)" << std::endl;
     std::cerr << "    --no-gui                     :  disable GUI credentials and administrator entry points" << std::endl;
     std::cerr << "    --no-api                     :  disable the complete HTTP API listener" << std::endl;
-    std::cerr << "    --console                    :  enable the legacy plaintext TCP console" << std::endl;
-    std::cerr << "    --no-console                 :  disable the legacy plaintext TCP console" << std::endl;
     std::cerr << "    --admin-recovery            :  interactively recover local administrator access (root only)" << std::endl;
     std::cerr << "    --run-as <user>              :  drop core identity after starting privileged helper" << std::endl;
     std::cerr << std::endl;
@@ -863,8 +853,6 @@ int main(int argc, char *argv[]) {
     constexpr int option_comm_auth = 1007;
     constexpr int option_no_gui = 1008;
     constexpr int option_no_api = 1009;
-    constexpr int option_console = 1010;
-    constexpr int option_no_console = 1011;
     constexpr int option_cli_socket = 1012;
     constexpr int option_admin_auth_socket = 1013;
     constexpr int option_admin_recovery = 1014;
@@ -890,8 +878,6 @@ int main(int argc, char *argv[]) {
                     {"comm-auth", required_argument, nullptr, option_comm_auth},
                     {"no-gui", no_argument, nullptr, option_no_gui},
                     {"no-api", no_argument, nullptr, option_no_api},
-                    {"console", no_argument, nullptr, option_console},
-                    {"no-console", no_argument, nullptr, option_no_console},
                     {"admin-auth-socket", required_argument, nullptr, option_admin_auth_socket},
                     {"cli-socket", required_argument, nullptr, option_cli_socket},
                     {"admin-recovery", no_argument, nullptr, option_admin_recovery},
@@ -921,9 +907,6 @@ int main(int argc, char *argv[]) {
     std::optional<std::string> command_line_comm_sift;
     std::optional<std::string> command_line_admin_auth_socket;
     std::optional<std::string> command_line_cli_socket;
-    bool console_enabled = true;
-    bool console_option_seen = false;
-    bool no_console_option_seen = false;
     bool admin_recovery_requested = false;
     std::size_t parsed_option_count = 0;
     std::size_t admin_recovery_option_count = 0;
@@ -987,16 +970,6 @@ int main(int argc, char *argv[]) {
 
             case option_no_api:
                 CfgFactory::get()->api_enabled = false;
-                break;
-
-            case option_console:
-                console_enabled = true;
-                console_option_seen = true;
-                break;
-
-            case option_no_console:
-                console_enabled = false;
-                no_console_option_seen = true;
                 break;
 
             case option_cli_socket:
@@ -1076,11 +1049,6 @@ int main(int argc, char *argv[]) {
                 std::cerr << "unknown option: '" << (char)c << "'"<< std::endl;
                 return EXIT_FAILURE;
         }
-    }
-
-    if(console_option_seen && no_console_option_seen) {
-        std::cerr << "--console and --no-console cannot be used together" << std::endl;
-        return EXIT_FAILURE;
     }
 
     if(admin_recovery_requested) {
@@ -1522,7 +1490,7 @@ int main(int argc, char *argv[]) {
                                     command_line_comm_gre, command_line_comm_cli,
                                     command_line_comm_api, command_line_comm_webhook,
                                     command_line_comm_sift, command_line_cli_socket,
-                                    admin_auth_socket, console_enabled) != 0) {
+                                    admin_auth_socket) != 0) {
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
     }
