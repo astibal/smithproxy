@@ -29,7 +29,7 @@ std::filesystem::path admin_auth_socket_path(const unsigned int tenant_index) {
 }
 
 bool prepare_admin_auth_socket_directory(
-    const unsigned int tenant_index,
+    const std::filesystem::path& socket_path,
     const uid_t owner_uid,
     const gid_t owner_gid) {
     const auto prepare = [owner_uid, owner_gid](const std::filesystem::path& directory) {
@@ -61,10 +61,19 @@ bool prepare_admin_auth_socket_directory(
         return expected_owner && safe_mode;
     };
 
-    const auto root = std::filesystem::path("/run/smithproxy");
-    if(!prepare(root)) return false;
-    if(tenant_index == 0U) return true;
-    return prepare(root / ("tenant-" + std::to_string(tenant_index)));
+    const auto directory = socket_path.parent_path();
+    if(directory.empty()) {
+        errno = EINVAL;
+        return false;
+    }
+
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if(error) {
+        errno = error.value();
+        return false;
+    }
+    return prepare(directory);
 }
 
 namespace {
@@ -120,13 +129,15 @@ void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
     }
 }
 
-ExternalAuthenticationPolicy load_policy() {
-    // GUI owns runtime API credential policy. The local administrator socket
-    // is always available at its tenant-aware runtime path.
+ExternalAuthenticationPolicy load_policy(
+    const std::optional<std::filesystem::path>& admin_socket_path) {
+    // GUI owns runtime API credential policy. The administrator socket uses
+    // its explicit process override or the tenant-aware runtime path.
     const auto tenant_index = CfgFactory::get()->tenant_index;
     ExternalAuthenticationPolicy policy;
     policy.runtime_credentials = default_gui_runtime_credentials(tenant_index);
-    policy.admin_socket_path = admin_auth_socket_path(tenant_index);
+    policy.admin_socket_path = admin_socket_path.value_or(
+        admin_auth_socket_path(tenant_index));
     if(CfgFactory::get()->using_native_archive()) {
         try {
             const auto gui_config = CfgFactory::get()->archive_config("gui.cfg");
@@ -241,7 +252,9 @@ std::unique_ptr<AdminAuthProvider> provider;
 
 } // namespace
 
-void manage_external_authentication(const bool gui_enabled) {
+void manage_external_authentication(
+    const bool gui_enabled,
+    std::optional<std::filesystem::path> admin_socket_path) {
     // Keep main() independent of credential and socket implementation details.
     // The singleton lifetime also makes repeated lifecycle calls harmless.
     auto lock = std::scoped_lock(manager_mutex);
@@ -249,7 +262,7 @@ void manage_external_authentication(const bool gui_enabled) {
         return;
     }
 
-    auto policy = load_policy();
+    auto policy = load_policy(admin_socket_path);
     if(!gui_enabled) {
         // Keep local administrator authentication available to SSH while
         // continuously withdrawing both GUI-facing credential generations.

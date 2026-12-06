@@ -19,7 +19,7 @@ import time
 import unittest
 
 
-DRIVER = str(Path(sys.argv.pop(1)).resolve())
+CLIENT = str(Path(sys.argv.pop(1)).resolve())
 LOCAL_MAGIC = b"\0SXLOC1\n"
 ACK = b"SXAUTH1\n"
 
@@ -104,8 +104,11 @@ class LocalConsoleLab:
     def start_client(self, username="alice"):
         pid, master = pty.fork()
         if pid == 0:
-            os.execv(DRIVER, [
-                DRIVER, str(self.auth_path), str(self.cli_path), username,
+            os.execv(CLIENT, [
+                CLIENT,
+                "--auth-socket", str(self.auth_path),
+                "--cli-socket", str(self.cli_path),
+                "--user", username,
             ])
         self.pid = pid
         self.master = master

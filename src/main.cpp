@@ -136,7 +136,7 @@ std::optional<ProcessIdentity> lookup_process_identity(const std::string& user) 
 // The runtime owner must be able to create and later replace its Unix socket.
 bool prepare_admin_auth_directory(
     const std::optional<std::string>& run_as,
-    const unsigned int tenant_index) {
+    const std::filesystem::path& socket_path) {
     ProcessIdentity owner{::geteuid(), ::getegid()};
     if(run_as) {
         const auto identity = lookup_process_identity(*run_as);
@@ -144,7 +144,7 @@ bool prepare_admin_auth_directory(
         owner = *identity;
     }
     return sx::auth::prepare_admin_auth_socket_directory(
-        tenant_index, owner.uid, owner.gid);
+        socket_path, owner.uid, owner.gid);
 }
 
 int drop_process_identity(const std::string& run_as) {
@@ -197,7 +197,7 @@ std::string cli_socket_path(const unsigned int tenant_index, const int cli_port)
 }
 
 // Reject paths that cannot be represented safely by a filesystem Unix socket.
-bool valid_cli_socket_path(const std::string& path) {
+bool valid_unix_socket_path(const std::string& path) {
     return !path.empty() && path.front() == '/' &&
         path.size() < sizeof(sockaddr_un::sun_path) &&
         path.find_first_of("\r\n") == std::string::npos;
@@ -271,6 +271,7 @@ int start_cli_without_ssh(sx::comm::cli::BrokerConfig plain,
 int prepare_cli_transport(const std::optional<std::string>& external_path,
                           const std::optional<std::string>& run_as,
                           const std::optional<std::string>& public_socket,
+                          const std::filesystem::path& admin_auth_socket,
                           const bool console_enabled) {
     if(external_path) {
         return sx::comm::cli::prepare_external_ingress(*external_path);
@@ -310,8 +311,7 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
     ssh.tenant_index = config->tenant_index;
     ssh.cli_socket_path = plain.unix_socket_path;
     ssh.auth_socket_uid = identity->uid;
-    ssh.auth_socket_path =
-        sx::auth::admin_auth_socket_path(config->tenant_index).string();
+    ssh.auth_socket_path = admin_auth_socket.string();
 
     const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
     const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;
@@ -350,10 +350,11 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                                  const std::optional<std::string>& comm_webhook,
                                  const std::optional<std::string>& comm_sift,
                                  const std::optional<std::string>& public_cli_socket,
+                                 const std::filesystem::path& admin_auth_socket,
                                  const bool console_enabled) {
     auto const& log = DaemonFactory::instance()->get_log();
 
-    if(!prepare_admin_auth_directory(run_as, CfgFactory::get()->tenant_index)) {
+    if(!prepare_admin_auth_directory(run_as, admin_auth_socket)) {
         log.war(
             "cannot prepare administrator authentication socket directory: %s",
             string_error().c_str());
@@ -384,7 +385,8 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    const int cli_result = prepare_cli_transport(comm_cli, run_as, public_cli_socket, console_enabled);
+    const int cli_result = prepare_cli_transport(
+        comm_cli, run_as, public_cli_socket, admin_auth_socket, console_enabled);
     if(cli_result != 0) {
         _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
@@ -790,8 +792,15 @@ void print_help() {
     std::cerr << "    --no-api                     :  disable the complete HTTP API listener" << std::endl;
     std::cerr << "    --console                    :  enable the legacy plaintext TCP console" << std::endl;
     std::cerr << "    --no-console                 :  disable the legacy plaintext TCP console" << std::endl;
-    std::cerr << "    --cli-socket <path>          :  override the public CLI Unix socket path" << std::endl;
     std::cerr << "    --run-as <user>              :  drop core identity after starting privileged helper" << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "  Advanced deployment overrides:" << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "    You normally do not need these options." << std::endl;
+    std::cerr << "    They are intended only for highly customized installations." << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "    --admin-auth-socket <path>   :  override the administrator authentication socket path" << std::endl;
+    std::cerr << "    --cli-socket <path>          :  override the public CLI Unix socket path" << std::endl;
     std::cerr << "    --comm-gre <path>            :  use an external GRE comm broker" << std::endl;
     std::cerr << "    --comm-cli <path>            :  use an external CLI comm broker" << std::endl;
     std::cerr << "    --comm-api <path>            :  use an external API comm broker" << std::endl;
@@ -855,6 +864,7 @@ int main(int argc, char *argv[]) {
     constexpr int option_console = 1010;
     constexpr int option_no_console = 1011;
     constexpr int option_cli_socket = 1012;
+    constexpr int option_admin_auth_socket = 1013;
     static struct option long_options[] =
             {
                     /* These options set a flag. */
@@ -879,6 +889,7 @@ int main(int argc, char *argv[]) {
                     {"no-api", no_argument, nullptr, option_no_api},
                     {"console", no_argument, nullptr, option_console},
                     {"no-console", no_argument, nullptr, option_no_console},
+                    {"admin-auth-socket", required_argument, nullptr, option_admin_auth_socket},
                     {"cli-socket", required_argument, nullptr, option_cli_socket},
 
                     // multi-tenancy support: listening ports will be shifted by number 'i', while 't' controls logging, pidfile, etc.
@@ -904,6 +915,7 @@ int main(int argc, char *argv[]) {
     std::optional<std::string> command_line_comm_api;
     std::optional<std::string> command_line_comm_webhook;
     std::optional<std::string> command_line_comm_sift;
+    std::optional<std::string> command_line_admin_auth_socket;
     std::optional<std::string> command_line_cli_socket;
     bool console_enabled = true;
     bool console_option_seen = false;
@@ -979,12 +991,21 @@ int main(int argc, char *argv[]) {
                 break;
 
             case option_cli_socket:
-                if(optarg == nullptr || !valid_cli_socket_path(optarg)) {
+                if(optarg == nullptr || !valid_unix_socket_path(optarg)) {
                     std::cerr << "--cli-socket requires a bounded absolute Unix socket path"
                               << std::endl;
                     return EXIT_FAILURE;
                 }
                 command_line_cli_socket = optarg;
+                break;
+
+            case option_admin_auth_socket:
+                if(optarg == nullptr || !valid_unix_socket_path(optarg)) {
+                    std::cerr << "--admin-auth-socket requires a bounded absolute Unix socket path"
+                              << std::endl;
+                    return EXIT_FAILURE;
+                }
+                command_line_admin_auth_socket = optarg;
                 break;
 
             case option_comm_gre:
@@ -1451,6 +1472,10 @@ int main(int argc, char *argv[]) {
     });
 
     const auto run_as = resolve_run_as(command_line_run_as);
+    const auto admin_auth_socket = std::filesystem::path(
+        command_line_admin_auth_socket.value_or(
+            sx::auth::admin_auth_socket_path(
+                CfgFactory::get()->tenant_index).string()));
     if(command_line_comm_webhook
        && CfgFactory::get()->settings_webhook.sift
        && !command_line_comm_sift) {
@@ -1464,7 +1489,7 @@ int main(int argc, char *argv[]) {
                                     command_line_comm_gre, command_line_comm_cli,
                                     command_line_comm_api, command_line_comm_webhook,
                                     command_line_comm_sift, command_line_cli_socket,
-                                    console_enabled) != 0) {
+                                    admin_auth_socket, console_enabled) != 0) {
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
     }
@@ -1497,7 +1522,8 @@ int main(int argc, char *argv[]) {
     }();
 
     sx::auth::manage_external_authentication(
-        CfgFactory::get()->gui_enabled && CfgFactory::get()->api_enabled);
+        CfgFactory::get()->gui_enabled && CfgFactory::get()->api_enabled,
+        admin_auth_socket);
 
     // create utility threads
     SmithProxy::instance().create_log_writer_thread();

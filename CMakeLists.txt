@@ -590,17 +590,10 @@ target_link_libraries(smithproxy-webhook-broker pthread crypto)
 option(SMITHPROXY_OPTIMIZED_TESTS "Build native tests outside Debug" OFF)
 if(BUILD_TESTING)
         find_program(PATCH_RUNNER_PYTHON NAMES python3 REQUIRED)
-        add_executable(smithproxy-cli-test-driver
-                tests/cli/local_console_test_driver.cpp
-                src/service/cli/local_console.cpp
-                src/service/cli/auth_socket_client.cpp)
-        target_include_directories(smithproxy-cli-test-driver PRIVATE ${PROJECT_SOURCE_DIR}/src)
-        target_link_libraries(smithproxy-cli-test-driver PRIVATE
-                nlohmann_json::nlohmann_json pthread crypto)
         add_test(NAME integration.local_console
                 COMMAND ${PATCH_RUNNER_PYTHON}
                 ${PROJECT_SOURCE_DIR}/tests/cli/local_console_process.py
-                $<TARGET_FILE:smithproxy-cli-test-driver>)
+                $<TARGET_FILE:smithproxy-cli>)
         set_tests_properties(integration.local_console PROPERTIES
                 LABELS "native;integration;cli;security" TIMEOUT 30)
         add_test(NAME unit.cftar_help COMMAND smithproxy-cftar --help)
