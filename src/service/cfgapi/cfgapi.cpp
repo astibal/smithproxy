@@ -367,6 +367,22 @@ sx::admin::ChangeResult CfgFactory::change_administrator_password(
         std::move(expected_revision), std::move(expected_archive_hash), name, password);
 }
 
+// Snapshots the current native generation for the trusted Core-only first
+// password operation. A concurrent configuration write makes the guarded
+// transform stale; it can never turn this operation into a password replace.
+sx::admin::ChangeResult CfgFactory::initialize_admin_password(
+    std::string_view name,
+    std::string_view password) {
+    auto factory = get();
+    const auto revision = board()->revision_state();
+    const auto archive = factory->archive_info();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.initialize_password(
+        revision.current_id, archive.content_hash, name, password);
+}
+
 sx::admin::ChangeResult CfgFactory::set_administrator_enabled(
     std::string expected_revision,
     std::string expected_archive_hash,

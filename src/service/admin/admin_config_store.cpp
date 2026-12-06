@@ -131,6 +131,49 @@ ChangeResult ConfigStore::change_password(
         });
 }
 
+// Uses the same guarded archive transform as ordinary admin changes,
+// but permits only the one-way unset-to-verifier transition. Competing first
+// password attempts therefore serialize at the configuration write gate.
+ChangeResult ConfigStore::initialize_password(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string_view name,
+    std::string_view password) {
+    if(!valid_name(name)) {
+        return {
+            ChangeStatus::invalid_name,
+            {},
+            detail_for(ChangeStatus::invalid_name),
+        };
+    }
+
+    const PasswordPolicy policy;
+    const bool compliant_password =
+        policy.evaluate_candidate(password) == PasswordPolicyStatus::compliant;
+    std::optional<std::string> verifier;
+    if(compliant_password) {
+        verifier = sx::crypto::password_verifier(password);
+    }
+    if(!verifier) {
+        return {
+            ChangeStatus::invalid_password,
+            {},
+            detail_for(ChangeStatus::invalid_password),
+        };
+    }
+
+    auto result = apply_change(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        [name = std::string(name), verifier = std::move(*verifier)](Admins& admins) mutable {
+            return initialize_unset_password(
+                admins, std::move(name), std::move(verifier));
+        });
+    if(result.status == ChangeStatus::already_exists) {
+        result.detail = "admin password is already initialized";
+    }
+    return result;
+}
+
 ChangeResult ConfigStore::set_enabled(
     std::string expected_revision,
     std::string expected_archive_hash,
@@ -257,6 +300,21 @@ ChangeStatus ConfigStore::replace_password(
 
     const bool enabled = current->enabled;
     admins.upsert({std::move(name), enabled, std::move(verifier)});
+    return ChangeStatus::written;
+}
+
+ChangeStatus ConfigStore::initialize_unset_password(
+    Admins& admins, std::string name, std::string verifier) {
+    const auto* current = admins.find(name);
+    const bool available = current != nullptr && current->enabled;
+    if(!available) {
+        return ChangeStatus::not_found;
+    }
+    if(current->password_verifier) {
+        return ChangeStatus::already_exists;
+    }
+
+    admins.upsert({std::move(name), true, std::move(verifier)});
     return ChangeStatus::written;
 }
 

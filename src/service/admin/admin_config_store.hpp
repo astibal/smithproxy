@@ -62,6 +62,12 @@ public:
                                  std::string expected_archive_hash,
                                  std::string_view name,
                                  std::string_view password);
+    // Sets the first verifier only while the named enabled admin is
+    // still in the explicit unset state. It never replaces a live credential.
+    ChangeResult initialize_password(std::string expected_revision,
+                                     std::string expected_archive_hash,
+                                     std::string_view name,
+                                     std::string_view password);
     ChangeResult set_enabled(std::string expected_revision,
                              std::string expected_archive_hash,
                              std::string_view name,
@@ -88,6 +94,8 @@ private:
     static ChangeStatus add_administrator(
         Admins& admins, std::string name, std::string verifier);
     static ChangeStatus replace_password(
+        Admins& admins, std::string name, std::string verifier);
+    static ChangeStatus initialize_unset_password(
         Admins& admins, std::string name, std::string verifier);
     static ChangeStatus update_enabled(
         Admins& admins, std::string_view name, bool enabled);

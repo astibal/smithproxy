@@ -52,6 +52,12 @@ protected:
         return sx::admin::ConfigStore({board, gate, mutex, archive});
     }
 
+    void install_admin_config(const sx::admin::Admins& admins) {
+        const auto prepared = archive.source->prepare_resource(
+            "admin.cfg", admins.serialize(), false);
+        archive.source->accept_saved_archive(prepared.replacement);
+    }
+
     UpdateBoard board;
     sx::cfg::CfgWriteGate gate;
     std::recursive_mutex mutex;
@@ -121,6 +127,53 @@ TEST_F(AdminConfigStoreTest, ChangesPasswordThroughTypedResourceUpdate) {
         "first password", *administrator->password_verifier));
     EXPECT_TRUE(sx::crypto::password_matches(
         "second password", *administrator->password_verifier));
+}
+
+TEST_F(AdminConfigStoreTest, InitializesOnlyAnUnsetAdminPassword) {
+    sx::admin::Admins admins;
+    admins.upsert({"admin", true, std::nullopt});
+    install_admin_config(admins);
+
+    const auto first = store().initialize_password(
+        board.revision_current(), hash(), "admin", "first password");
+
+    ASSERT_TRUE(first.ok());
+    EXPECT_TRUE(first.changed);
+    EXPECT_EQ(archive.writes, 1);
+    EXPECT_EQ(
+        store().authenticate("admin", "first password"),
+        sx::admin::AuthenticationStatus::authenticated);
+
+    const auto second = store().initialize_password(
+        board.revision_current(), hash(), "admin", "attacker password");
+
+    EXPECT_EQ(second.status, sx::admin::ChangeStatus::already_exists);
+    EXPECT_EQ(second.detail, "admin password is already initialized");
+    EXPECT_EQ(archive.writes, 1);
+    EXPECT_EQ(
+        store().authenticate("admin", "first password"),
+        sx::admin::AuthenticationStatus::authenticated);
+    EXPECT_EQ(
+        store().authenticate("admin", "attacker password"),
+        sx::admin::AuthenticationStatus::denied);
+}
+
+TEST_F(AdminConfigStoreTest, RejectsUnavailableInitialPasswordTargets) {
+    sx::admin::Admins admins;
+    admins.upsert({"disabled", false, std::nullopt});
+    install_admin_config(admins);
+
+    const auto disabled = store().initialize_password(
+        board.revision_current(), hash(), "disabled", "password");
+    const auto missing = store().initialize_password(
+        board.revision_current(), hash(), "missing", "password");
+    const auto empty = store().initialize_password(
+        board.revision_current(), hash(), "disabled", "");
+
+    EXPECT_EQ(disabled.status, sx::admin::ChangeStatus::not_found);
+    EXPECT_EQ(missing.status, sx::admin::ChangeStatus::not_found);
+    EXPECT_EQ(empty.status, sx::admin::ChangeStatus::invalid_password);
+    EXPECT_EQ(archive.writes, 0);
 }
 
 TEST_F(AdminConfigStoreTest, IdenticalStateChangeDoesNotPublishOrRequireRestart) {
