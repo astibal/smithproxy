@@ -83,9 +83,6 @@ layout:
   /var/smithproxy:
     bind: $SNAP_DATA/captures
 
-  /usr/bin/telnet:
-    bind-file: $SNAP/usr/bin/telnet.netkit
-
 apps:
   svc-core:
     command: usr/bin/smithproxy --tenant-name default
@@ -185,7 +182,6 @@ parts:
       - libcurl4-openssl-dev
 
       - python3-distutils
-      - telnet
 
     stage-packages:
       - ca-certificates
@@ -193,7 +189,6 @@ parts:
       - libconfig++9v5
       - libmicrohttpd12
       - libcurl4
-      - telnet
       - wget
       - python3
       - python3-wheel

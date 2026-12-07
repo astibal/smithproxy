@@ -57,7 +57,7 @@ install_apt_dependencies() {
         libconfig-dev libconfig++-dev \
         libssl-dev libssh-4 libssh-dev libarchive-dev libunwind-dev libmicrohttpd-dev libcurl4-openssl-dev \
         libpam0g-dev \
-        iptables iproute2 telnet \
+        iptables iproute2 \
         swig libffi-dev libxml2-dev libxslt1-dev xmlsec1
 }
 
@@ -81,7 +81,7 @@ install_dnf_dependencies() {
         python3 python3-devel python3-cryptography python3-pyroute2 python3-pyparsing \
         libconfig-devel openssl-devel libssh libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
         libcurl-devel pam-devel \
-        iptables iproute telnet \
+        iptables iproute \
         swig libffi-devel libxml2-devel libxslt-devel xmlsec1-devel
 }
 
@@ -100,7 +100,7 @@ install_zypper_dependencies() {
         python3 python3-devel python3-cryptography python3-pyroute2 python3-pyparsing \
         libconfig-devel libopenssl-devel libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
         libcurl-devel pam-devel \
-        iptables iproute2 telnet \
+        iptables iproute2 \
         swig libffi-devel libxml2-devel libxslt-devel xmlsec1-devel
 }
 
