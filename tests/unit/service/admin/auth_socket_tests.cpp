@@ -433,6 +433,12 @@ TEST(CliTickets, BoundUidSingleUseAndDeadline) {
     EXPECT_FALSE(tickets.redeem_ticket(*expired, 1000));
 }
 
+TEST(CliTickets, RejectsEmptyAdministratorIdentity) {
+    sx::admin::CliTickets tickets;
+
+    EXPECT_FALSE(tickets.issue(1000, {""}));
+}
+
 TEST(CliTickets, ComponentBindingPreventsCrossFrontendUse) {
     sx::admin::CliTickets tickets;
     const auto token = tickets.issue(
