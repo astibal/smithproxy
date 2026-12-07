@@ -8,6 +8,7 @@
 
 #include <array>
 #include <poll.h>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -48,6 +49,18 @@ TEST(AdministratorCliSessionRegistry, ReportsLocalTransportAndRevokesSocket) {
         char byte = 0;
         EXPECT_EQ(::recv(sockets.peer(), &byte, sizeof(byte), 0), 0);
     }
+    EXPECT_TRUE(sx::admin::administrator_cli_sessions().empty());
+}
+
+TEST(AdministratorCliSessionRegistry, RejectsEmptyAdministratorIdentity) {
+    SocketPair sockets;
+    ASSERT_TRUE(sockets.valid());
+
+    EXPECT_THROW(
+        sx::admin::AdministratorCliSessionRegistration(
+            "", "unix:uid=1000,pid=42", "local broker",
+            sx::comm::cli::Transport::local, sockets.session()),
+        std::invalid_argument);
     EXPECT_TRUE(sx::admin::administrator_cli_sessions().empty());
 }
 
