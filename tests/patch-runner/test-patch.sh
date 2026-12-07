@@ -927,6 +927,10 @@ run_distributed_sections() {
 
 BUILD_RC=0
 BUILD_TARGETS=(smithproxy)
+if [[ $PROFILE != quick && $PROFILE != native && $PROFILE != coverage ]]; then
+    # Runtime sections stage the local console client alongside Smithproxy.
+    BUILD_TARGETS+=(smithproxy-cli)
+fi
 CMAKE_PROFILE_ARGS=()
 if [[ $PROFILE == lifecycle || $PROFILE == full || $ONLY_SUITE == lifecycle ]]; then
     if [[ -z $PROXY_NIGHTMARE_ROOT ]]; then
