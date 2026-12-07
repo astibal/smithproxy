@@ -653,7 +653,8 @@ run_distributed_sections() {
     cp "$ROOT/tools/wireshark/spquic.lua" "$bundle_local/tools/wireshark/"
     cp "$FUZZ_SEED_REGISTRY" "$bundle_local/tests/docs/covered-seeds"
     cp "$BUILD_DIR/smithproxy" "$bundle_local/build/smithproxy"
-    chmod 0555 "$bundle_local/build/smithproxy"
+    cp "$BUILD_DIR/smithproxy-cli" "$bundle_local/build/smithproxy-cli"
+    chmod 0555 "$bundle_local/build/smithproxy" "$bundle_local/build/smithproxy-cli"
     if [[ " ${sections[*]} " == *" lifecycle "* ]]; then
         mkdir -p "$bundle_local/proxy-nightmare/build"
         cp "$PROXY_NIGHTMARE_ROOT/build/pn" "$bundle_local/proxy-nightmare/build/pn"
@@ -1036,7 +1037,9 @@ elif [[ ( $PROFILE == full || $PROFILE == sanity || $PROFILE == traffic || $PROF
     run_distributed_sections
 else
     BINARY=$BUILD_DIR/smithproxy
+    CLI_BINARY=$BUILD_DIR/smithproxy-cli
     [[ -x $BINARY ]] || { echo "Missing executable: $BINARY" >&2; exit 1; }
+    [[ -x $CLI_BINARY ]] || { echo "Missing executable: $CLI_BINARY" >&2; exit 1; }
     CONFIG_SCHEMA=$(sed -nE 's/.*\bSCHEMA_VERSION[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*;.*/\1/p' \
         "$ROOT/src/service/cfgapi/cfgapi.hpp")
     CONFIG_VERSION=$(sed -nE 's/^#define[[:space:]]+SMITH_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
@@ -1078,8 +1081,11 @@ print(*(x.getsockname()[1] for x in s))'
         ssh "${SSH_OPTIONS[@]}" "$REMOTE" "mkdir -p '$LAB_ROOT/bin' '$LAB_ROOT/runner/tests' '$LAB_ROOT/corpus' '$LAB_ROOT/src/etc/msg/en'"
         if [[ -n $SHARED_BINARY ]]; then
             ssh "${SSH_OPTIONS[@]}" "$REMOTE" "test -x '$SHARED_BINARY' && ln -s '$SHARED_BINARY' '$LAB_ROOT/bin/smithproxy'"
+            shared_cli_binary=$(dirname "$SHARED_BINARY")/smithproxy-cli
+            ssh "${SSH_OPTIONS[@]}" "$REMOTE" "test -x '$shared_cli_binary' && ln -s '$shared_cli_binary' '$LAB_ROOT/bin/smithproxy-cli'"
         else
             scp "${SCP_OPTIONS[@]}" "$BINARY" "$REMOTE:$LAB_ROOT/bin/smithproxy" >/dev/null
+            scp "${SCP_OPTIONS[@]}" "$CLI_BINARY" "$REMOTE:$LAB_ROOT/bin/smithproxy-cli" >/dev/null
         fi
         scp "${SCP_OPTIONS[@]}" "$HERE/smithproxy.runner" "$REMOTE:$LAB_ROOT/runner/" >/dev/null
         scp "${SCP_OPTIONS[@]}" -r "$HERE/harness/." "$REMOTE:$LAB_ROOT/runner/tests/" >/dev/null
@@ -1112,8 +1118,12 @@ print(*(x.getsockname()[1] for x in s))'
         if [[ -n $SHARED_BINARY ]]; then
             [[ -x $SHARED_BINARY ]] || { echo "Shared binary is not executable: $SHARED_BINARY" >&2; exit 2; }
             ln -s "$SHARED_BINARY" "$LAB_ROOT/bin/smithproxy"
+            shared_cli_binary=$(dirname "$SHARED_BINARY")/smithproxy-cli
+            [[ -x $shared_cli_binary ]] || { echo "Shared CLI binary is not executable: $shared_cli_binary" >&2; exit 2; }
+            ln -s "$shared_cli_binary" "$LAB_ROOT/bin/smithproxy-cli"
         else
             cp "$BINARY" "$LAB_ROOT/bin/smithproxy"
+            cp "$CLI_BINARY" "$LAB_ROOT/bin/smithproxy-cli"
         fi
         cp "$HERE/smithproxy.runner" "$LAB_ROOT/runner/"
         cp -a "$HERE/harness/." "$LAB_ROOT/runner/tests/"

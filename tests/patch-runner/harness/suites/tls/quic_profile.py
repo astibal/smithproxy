@@ -4,11 +4,12 @@
 import argparse
 import asyncio
 import json
-import socket
 import ssl
 import sys
-import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from admin_cli import AdminCli
 
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.h3.connection import H3Connection
@@ -24,18 +25,13 @@ PROFILES = (*HANDSHAKE_PROFILES, *CERTIFICATE_PROFILES)
 
 def enable_diagnostics():
     """Enable the existing logger in the proxy namespace before probing."""
-    with socket.create_connection(("127.0.0.1", 50000), timeout=5) as cli:
-        cli.settimeout(.5)
-        time.sleep(.1)
-        cli.recv(65536)
+    with AdminCli.from_environment() as cli:
         # Child topics have independent levels; certificate rejection evidence
         # lives in cb.info/cb.verify rather than the transport root logger.
-        for command in ("enable", "debug set com.quic 6",
+        for command in ("debug set com.quic 6",
                         "debug set com.quic.cb.info 6", "debug set com.quic.cb.verify 6"):
-            cli.sendall(command.encode() + b"\r\n")
-            time.sleep(.1)
-            response = cli.recv(65536)
-            if command.startswith("debug set") and b"debug level:" not in response:
+            response = cli.command(command)
+            if "debug level:" not in response:
                 raise AssertionError("cannot enable QUIC diagnostics")
 
 

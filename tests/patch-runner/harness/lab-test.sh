@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT=${1:-/opt/lab/smithproxy-runner}
 export PATH="$ROOT/bin:$PATH"
 export SMITHPROXY_BIN="$ROOT/bin/smithproxy"
+export SMITHPROXY_CLI_CLIENT="$ROOT/bin/smithproxy-cli"
+export SMITHPROXY_ADMIN_AUTH_SOCKET=/run/smithproxy/admin-auth.sock
+export SMITHPROXY_CLI_SOCKET=/run/smithproxy-cli.sock
+export SMITHPROXY_CLI_NAMESPACE_PID_FILE="$ROOT/data/proxy.pid"
+export SMITHPROXY_ADMIN_PASSWORD=patch-runner-admin-password
+
+admin_cli() {
+    python3 "$ROOT/runner/tests/admin_cli.py" "$@"
+}
 if [[ -n ${QUIC_PYTHONPATH:-} ]]; then
     export PYTHONPATH="$QUIC_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"
 fi
@@ -352,9 +361,7 @@ fi
 if [[ ${QUIC_LATE_CAPTURE_TEST:-0} == 1 ]]; then
     # Exercise runtime activation on the original listener, not a restart.
     cp "$ROOT/config/capture-enabled.cfg" "$ROOT/config/smithproxy.cfg"
-    { printf 'enable\r\nexecute reload\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 \
-        > "$ROOT/results/late-capture-reload.txt" 2>&1
+    admin_cli 'execute reload' > "$ROOT/results/late-capture-reload.txt" 2>&1
     grep -q 'Configuration file reloaded' "$ROOT/results/late-capture-reload.txt"
     echo 'PASS capture activated after listener startup'
 fi
@@ -371,20 +378,10 @@ if [[ $QUIC_TEST == 1 ]]; then
 fi
 
 if [[ $RUN_MODE == 1 ]]; then
-    setsid socat "TCP4-LISTEN:$CLI_RELAY_PORT,bind=127.0.0.1,reuseaddr,fork" \
-        "EXEC:ip netns exec $NS socat STDIO TCP4\:127.0.0.1\:50000" \
-        > "$ROOT/results/cli-relay.log" 2>&1 &
-    CLI_RELAY_PID=$!
-    for attempt in $(seq 1 50); do
-        ss -ltnH "sport = :$CLI_RELAY_PORT" | grep -q . && break
-        kill -0 "$CLI_RELAY_PID"
-        sleep 0.1
-    done
-    ss -ltnH "sport = :$CLI_RELAY_PORT" | grep -q .
     API_KEY=$(<"$ROOT/config/api.key")
     echo
     echo 'Smithproxy interactive lab READY'
-    echo "CLI:    nc 127.0.0.1 $CLI_RELAY_PORT"
+    echo "CLI:    nsenter --mount=/proc/\$(cat $SMITHPROXY_CLI_NAMESPACE_PID_FILE)/ns/mnt --net=/proc/\$(cat $SMITHPROXY_CLI_NAMESPACE_PID_FILE)/ns/net $SMITHPROXY_CLI_CLIENT --auth-socket $SMITHPROXY_ADMIN_AUTH_SOCKET --cli-socket $SMITHPROXY_CLI_SOCKET"
     echo "API:    https://localhost:$API_RELAY_PORT"
     echo "API key: $API_KEY"
     echo "CA cert: $ROOT/config/certs/ca-cert.pem"
@@ -471,8 +468,8 @@ if [[ $PRIVSEP_TEST == 1 ]]; then
     [[ $(stat -c %a "$internal_pid") == 644 ]]
     echo 'PASS privsep PID: root helper created the private PID file'
 
-    { printf 'enable\r\ndiag sys priv stats\r\ndiag sys cli stats\r\nsave config\r\nexecute reload\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 > "$ROOT/results/privsep-stats.txt" 2>&1
+    admin_cli 'diag sys priv stats' 'diag sys cli stats' 'save config' 'execute reload' \
+        > "$ROOT/results/privsep-stats.txt" 2>&1
     grep -q 'user: nobody' "$ROOT/results/privsep-stats.txt"
     grep -q "uid: $nobody_uid" "$ROOT/results/privsep-stats.txt"
     grep -q 'Privileged helper stats:' "$ROOT/results/privsep-stats.txt"
@@ -689,12 +686,9 @@ if [[ $QUIC_TEST == 1 ]]; then
 
     # Exercise the unified list while HTTP/3 streams are live, then retain
     # compatibility coverage for the dedicated transport view and SSH filter.
-    { printf 'enable\r\ndiag proxy session list\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 > "$QUIC_CLI" 2>&1
-    { printf 'enable\r\ndiag proxy quic list\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 > "$QUIC_RESULT/cli-quic.txt" 2>&1
-    { printf 'enable\r\ndiag proxy session list ssh\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 > "$QUIC_RESULT/cli-ssh.txt" 2>&1
+    admin_cli 'diag proxy session list' > "$QUIC_CLI" 2>&1
+    admin_cli 'diag proxy quic list' > "$QUIC_RESULT/cli-quic.txt" 2>&1
+    admin_cli 'diag proxy session list ssh' > "$QUIC_RESULT/cli-ssh.txt" 2>&1
     wait "$QUIC_CLIENT_PID"
     QUIC_CLIENT_PID=
     kill -INT "$QUIC_GRE_PID" "$QUIC_NATIVE_PID" 2>/dev/null || true
@@ -852,9 +846,7 @@ if [[ $KTLS_PROBE_TEST == 1 ]]; then
     KTLS_PROBE_PID=$!
     sleep 1
     kill -0 "$KTLS_PROBE_PID"
-    { printf 'enable\r\ndiag proxy session list tls 8\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 8 ip netns exec "$NS" nc 127.0.0.1 50000 \
-        > "$ROOT/results/ktls-session.txt" 2>&1
+    admin_cli 'diag proxy session list tls 8' > "$ROOT/results/ktls-session.txt" 2>&1
     wait "$KTLS_PROBE_PID"
     KTLS_PROBE_PID=
     python3 "$ROOT/runner/tests/ktls-report.py" \
@@ -932,8 +924,7 @@ PYSTARTTLS
     echo 'PASS4 STARTTLS suite: all configured signatures upgraded through TLS MITM'
 fi
 if [[ $POLICY_TEST == 1 ]]; then
-    { printf 'enable\r\ndiag proxy policy list 8\r\n'; sleep 1; printf 'quit\r\n'; } | \
-        timeout 5 ip netns exec "$NS" nc 127.0.0.1 50000 > "$ROOT/results/policy-list.txt" 2>&1
+    admin_cli 'diag proxy policy list 8' > "$ROOT/results/policy-list.txt" 2>&1
     set +e
     ip netns exec "$CLIENT" python3 "$ROOT/runner/tests/suites/policy/run.py" \
         --host 198.18.20.2 > "$ROOT/results/policy-suite4.json"
@@ -1237,8 +1228,7 @@ if [[ ${HTTP2_OBSERVABILITY_TEST:-0} == 1 ]]; then
             sleep 0.1
         done
         [[ -f $ready ]]
-        { printf 'enable\r\ndiag proxy session list 8\r\n'; sleep 3; printf 'quit\r\n'; } | \
-            timeout 10 ip netns exec "$NS" nc 127.0.0.1 50000 > "$cli" 2>&1
+        admin_cli 'diag proxy session list 8' > "$cli" 2>&1
         wait "$HTTP2_CLIENT_PID"; HTTP2_CLIENT_PID=
         wait "$PPLAY_SERVER_PID"; PPLAY_SERVER_PID=
         kill "$HTTP2_TCPDUMP_PID" 2>/dev/null || true
