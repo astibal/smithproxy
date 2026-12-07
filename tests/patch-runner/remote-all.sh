@@ -17,6 +17,9 @@ for ((i=1; i<${#ORIGINAL_ARGS[@]}; i++)); do
         --remote) ((i += 1)) ;;
         --local) ;;
         --dir) ((i += 1)) ;;
+        # The coordinator already applied this label to WORK_DIR. Passing it
+        # again would move the remote report away from REMOTE_RUN/results.
+        --unique|--unique=*) ;;
         --build-dir|--shared-binary|--proxy-nightmare-root)
             echo "$argument names a coordinator-local path and cannot be used with remote-all execution" >&2
             exit 2
