@@ -61,6 +61,10 @@ public:
         std::optional<pid_t> pid,
         const std::string_view proof,
         Identity identity) {
+        // A ticket represents an already authenticated administrator. Reject
+        // an empty identity before allocating capability material or state.
+        if(identity.username.empty()) return std::nullopt;
+
         const auto now = clock_();
         const auto guard = std::scoped_lock(mutex_);
         for(auto it = entries_.begin(); it != entries_.end();) {
