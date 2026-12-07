@@ -94,7 +94,7 @@ TEST(AdminConfig, AuthenticatesEnabledAdministratorsWithoutLeakingUnknownNames) 
     EXPECT_EQ(config.authenticate("disabled-initial", ""),
               sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(config.authenticate("missing", "correct password"),
-              sx::admin::AuthenticationStatus::pam_managed);
+              sx::admin::AuthenticationStatus::pam_candidate);
 }
 
 TEST(AdminConfig, RejectsUnknownSchemaIncompleteRecordsAndDuplicateNames) {

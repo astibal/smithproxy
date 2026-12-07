@@ -90,7 +90,7 @@ TEST_F(AdminConfigStoreTest, MissingAdminConfigIsAnInertLegacyState) {
 
     EXPECT_TRUE(config.administrators().empty());
     EXPECT_EQ(store().authenticate("legacy-admin", "password"),
-              sx::admin::AuthenticationStatus::pam_managed);
+              sx::admin::AuthenticationStatus::pam_candidate);
     EXPECT_EQ(archive.writes, 0);
     EXPECT_FALSE(archive.restart_needed);
     EXPECT_FALSE(archive.source->archive().contains("admin.cfg"));

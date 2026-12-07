@@ -25,7 +25,7 @@ inline constexpr sx::validate::TextInputRules new_password_input {
 };
 
 enum class AuthenticationStatus {
-    pam_managed,
+    pam_candidate,
     denied,
     password_change_required,
     authenticated,
@@ -63,7 +63,7 @@ public:
     [[nodiscard]] const std::vector<Administrator>& administrators() const noexcept;
     [[nodiscard]] const Administrator* find(std::string_view name) const noexcept;
 
-    // Authenticates one enabled administrator. Returns pam_managed when this
+    // Authenticates one enabled administrator. Returns pam_candidate when this
     // name has no local record and PAM must decide its administrator access.
     [[nodiscard]] AuthenticationStatus authenticate(
         std::string_view name, std::string_view password) const;

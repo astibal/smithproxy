@@ -96,8 +96,8 @@ LoginResult authenticate(
         return {LoginStatus::rejected, {}, {}, false, 0};
     }
 
-    const bool password_is_pam_managed =
-        managed_status == AuthenticationStatus::pam_managed;
+    const bool pam_candidate =
+        managed_status == AuthenticationStatus::pam_candidate;
     const bool pam_enabled = pam_login_available();
     std::string administrator_group;
     {
@@ -110,7 +110,7 @@ LoginResult authenticate(
     // managed account shadows PAM, including when disabled or denied.
 #ifdef USE_PAM
     const PamCredentials credentials{std::string(username), std::string(password)};
-    const bool pam_authenticated = pam_enabled && password_is_pam_managed &&
+    const bool pam_authenticated = pam_enabled && pam_candidate &&
         sx::auth::pam_auth_user_pass(
             credentials.username.c_str(), credentials.password.c_str()) &&
         sx::auth::unix_is_group_member(

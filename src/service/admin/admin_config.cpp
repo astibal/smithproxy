@@ -179,7 +179,7 @@ AuthenticationStatus Admins::authenticate(
         verifier = *administrator->password_verifier;
     }
     const bool matches = sx::crypto::password_matches(password, verifier);
-    if(!configured) return AuthenticationStatus::pam_managed;
+    if(!configured) return AuthenticationStatus::pam_candidate;
     if(!enabled) return AuthenticationStatus::denied;
     if(!verifier_present) return AuthenticationStatus::password_change_required;
     if(matches) return AuthenticationStatus::authenticated;
