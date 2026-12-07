@@ -1053,7 +1053,13 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
         if(BUILD_TESTING)
             add_test(NAME unit.core COMMAND sx_gtests
-                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*:ResolverSetTest.*:DnsCacheTrust.*)
+                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*:ResolverSetTest.*:DnsCacheTrust.*:OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            # Keep certificate parsing and identity regressions visible in native/full.
+            add_test(NAME unit.crypto COMMAND sx_gtests
+                    --gtest_filter=OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            set_tests_properties(unit.crypto PROPERTIES
+                    LABELS "native;unit;crypto"
+                    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120)
             # Separate processes give Full P8 independent scheduling slots;
             # these loopback-only cases bind ephemeral ports and share no fixtures.
             add_test(NAME unit.dns_resolvers COMMAND sx_gtests
