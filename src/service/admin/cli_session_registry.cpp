@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <utility>
 
@@ -32,9 +33,12 @@ AdministratorCliSessionRegistration::AdministratorCliSessionRegistration(
     const sx::comm::cli::Transport transport,
     const int socket)
     : administrator_(std::move(administrator)), socket_(socket) {
-    // Unauthenticated legacy sessions have no administrator identity and are
-    // intentionally outside administrator-scoped diagnostics and revocation.
-    if(administrator_.empty()) return;
+    // Every registered CLI session has already passed the authenticated-admin
+    // gate. Reject an empty identity instead of silently creating an
+    // untracked session if a future caller violates that invariant.
+    if(administrator_.empty()) {
+        throw std::invalid_argument("CLI session administrator is empty");
+    }
     const auto guard = std::scoped_lock(active_sessions_lock);
     active_sessions.push_back({
         administrator_, std::move(source), std::move(broker), transport,
@@ -43,7 +47,6 @@ AdministratorCliSessionRegistration::AdministratorCliSessionRegistration(
 }
 
 AdministratorCliSessionRegistration::~AdministratorCliSessionRegistration() {
-    if(administrator_.empty()) return;
     const auto guard = std::scoped_lock(active_sessions_lock);
     // Match both identity and descriptor: either value alone may be reused
     // after a session closes, while their pair identifies this registration.
