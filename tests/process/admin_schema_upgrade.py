@@ -133,6 +133,11 @@ def run(args: argparse.Namespace) -> None:
         upgraded = archive_contents(archive)["smithproxy.cfg"]
         assert b"retired-test-password" not in upgraded
         assert b"enable_password" not in upgraded
+        admin = archive_contents(archive).get("admin.cfg")
+        assert admin is not None, "startup did not create admin.cfg"
+        assert re.search(rb'name\s*=\s*"admin"', admin)
+        assert re.search(rb'enabled\s*=\s*true', admin, re.I)
+        assert b"password_verifier" not in admin
 
 
 def main() -> None:

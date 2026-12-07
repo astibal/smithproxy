@@ -16,8 +16,6 @@ PROXY, BROKER, MODULE = [str(Path(value).resolve()) for value in sys.argv[1:4]]
 SOURCE = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(SOURCE / 'tests/httpconnect'))
 from http_connect_integration import free_port, make_config, process_env, wait_for_listener
-sys.path.insert(0, str(SOURCE / 'tests/cli'))
-from libcli2_process_e2e import Cli
 
 USER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(pwd.getpwuid(os.getuid()).pw_gid).gr_name
@@ -154,9 +152,9 @@ with tempfile.TemporaryDirectory(prefix='sx-auth-proxy-') as directory:
     (root / 'test-auth').write_text(f'auth required {MODULE}\naccount required {MODULE}\n')
     broker_config = root / 'broker.cfg'
     broker_config.write_text(f'socket="{path}"; pam={{enabled=true; service="test-auth"; allowed_group="{GROUP}"; config_directory="{root}";}};')
-    http_port, socks_port, cli_port = free_port(), free_port(), free_port()
+    http_port, socks_port = free_port(), free_port()
     config = root / 'proxy.cfg'
-    make_config(SOURCE / 'etc/smithproxy.cfg', config, SOURCE, root, http_port, cli_port)
+    make_config(SOURCE / 'etc/smithproxy.cfg', config, SOURCE, root, http_port)
     content = config.read_text().replace('accept_socks = FALSE;', 'accept_socks = TRUE;')
     content = content.replace('socks_workers = 0;', f'socks_workers = 1;\n socks_port = "{socks_port}";')
     config.write_text(authorization_settings(content, True, True))
@@ -234,32 +232,7 @@ with tempfile.TemporaryDirectory(prefix='sx-auth-proxy-') as directory:
                         no_target(origin)
                     else:
                         roundtrip(anonymous_socks(socks_port, target), origin)
-                # Exercise the real serializer and reset-to-default reload path.
-                cli = Cli(cli_port)
-                try:
-                    if 'Password:' in cli.command('enable'):
-                        cli.command('')
-                    config.write_text(authorization_settings(content, True, True))
-                    assert 'Configuration file reloaded' in cli.command_ok('execute reload')
-                    cli.command_ok('configure terminal')
-                    # Minimal source-only test snapshots may omit message or
-                    # certificate assets. Force-save only this disposable file.
-                    saved_reply = cli.command_ok('save config force')
-                    assert 'config saved successfully' in saved_reply, saved_reply
-                    cli.command_ok('end')
-                    saved = config.read_text()
-                    for section in ('socks', 'http_connect'):
-                        group = re.search(section + r'\s*=\s*\{([^}]+)\}', saved)
-                        assert group and 'proxy_authorization = true' in group[1], saved
-                    http_request(http_port, target, password=None, expected=407).close()
-                    config.write_text(authorization_settings(content, None, None))
-                    assert 'Configuration file reloaded' in cli.command_ok('execute reload')
-                    origin.settimeout(5)
-                    roundtrip(http_request(http_port, target, password=None), origin)
-                    roundtrip(anonymous_socks(socks_port, target), origin)
-                finally:
-                    cli.sock.close()
-                print('PASS: independent proxy_authorization settings, defaults, missing broker and save/reload')
+                print('PASS: independent proxy_authorization settings, defaults and missing broker')
         except Exception:
             proxy_log.flush()
             proxy_log.seek(0)

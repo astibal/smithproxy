@@ -21,7 +21,9 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SOURCE / 'tests/cli'))
-from libcli2_process_e2e import Cli, replace_or_add_setting, socks_connect
+from authenticated_cli import AuthenticatedCli
+from process_test_support import replace_or_add_setting, socks_connect
+from legacy_admin_cli import LegacyAdminCli
 sys.path.insert(0, str(SOURCE / 'tests/install'))
 from cftar_install import install
 
@@ -120,9 +122,18 @@ def run_inside(args):
         offset = {'default': 0, 'blue': 3, 'green': 7}[tenant]
         sequence = counter
         logpath = root / f'boot-{sequence:03}-{tenant}.log'
+        legacy_binary = Path(binary).resolve() == (
+            args.baseline / 'smithproxy').resolve()
+        auth_socket = root / f'admin-auth-{sequence:03}-{tenant}.sock'
+        cli_socket = root / f'cli-{sequence:03}-{tenant}.sock'
         with logpath.open('w') as log:
             command = [str(binary), '--no-pidfile']
             if not implicit: command += ['--tenant-name', tenant]
+            if not legacy_binary:
+                command += [
+                    '--admin-auth-socket', str(auth_socket),
+                    '--cli-socket', str(cli_socket),
+                ]
             p = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                  start_new_session=True, cwd=root,
                                  env={**os.environ, 'SMITHPROXY_PID_FILE': str(root / 'proxy.pid')})
@@ -131,13 +142,25 @@ def run_inside(args):
                 deadline = time.monotonic() + 20
                 while p.poll() is None and time.monotonic() < deadline:
                     try:
-                        cli = Cli(port + offset)
+                        if legacy_binary:
+                            cli = LegacyAdminCli(port + offset)
+                            cli.command('enable')
+                            password = 'upgrade-matrix' + (
+                                f'-{tenant}' if tenant != 'default' else '')
+                            response = cli.command(password)
+                            assert '#' in response, (
+                                'wrong tenant configuration/password')
+                        else:
+                            if not auth_socket.is_socket() or not cli_socket.is_socket():
+                                raise FileNotFoundError
+                            cli = AuthenticatedCli(
+                                Path(binary).with_name('smithproxy-cli'),
+                                auth_socket,
+                                cli_socket,
+                            )
                         break
                     except OSError: time.sleep(.1)
                 assert cli is not None, logpath.read_text()
-                cli.command('enable')
-                password = 'upgrade-matrix' + (f'-{tenant}' if tenant != 'default' else '')
-                assert '#' in cli.command(password), 'wrong tenant configuration/password'
                 settings = cli.command_ok('show config settings')
                 # A live SOCKS session must carry bytes after each migration/restart.
                 import threading
@@ -164,7 +187,7 @@ def run_inside(args):
             finally:
                 if cli:
                     (root / f'cli-{sequence:03}.txt').write_bytes(cli.transcript)
-                    cli.sock.close()
+                    cli.close()
                 if p.poll() is None:
                     os.killpg(p.pid, signal.SIGTERM)
                     try: p.wait(timeout=10)

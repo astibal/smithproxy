@@ -14,7 +14,7 @@ import time
 SOURCE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SOURCE / 'tests/cli'))
 from authenticated_cli import AuthenticatedCli
-from libcli2_process_e2e import replace_or_add_setting
+from process_test_support import replace_or_add_setting
 
 PREFIX = 'templates/replacement/en/'
 
@@ -141,6 +141,11 @@ def main():
         assert migration_backup.is_file(), 'schema migration backup is missing'
         assert migration_backup.read_bytes() == before, 'backup does not preserve original archive'
         upgraded = contents(archive)
+        assert 'admin.cfg' in upgraded, 'startup did not create admin.cfg'
+        initial_admin = upgraded['admin.cfg']
+        assert re.search(rb'name\s*=\s*"admin"', initial_admin)
+        assert re.search(rb'enabled\s*=\s*true', initial_admin, re.I)
+        assert b'password_verifier' not in initial_admin
         expected_schema = str(current_schema()).encode()
         assert re.search(
             rb'schema\s*=\s*' + expected_schema + rb'\b',

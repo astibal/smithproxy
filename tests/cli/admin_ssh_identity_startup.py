@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import time
 
+from authenticated_cli import AuthenticatedCli
+
 
 def free_port():
     with socket.socket() as listener:
@@ -77,13 +79,20 @@ def wait_until(process, predicate, description, timeout=15):
         if predicate():
             return
         time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for {description}")
+    process.terminate()
+    try:
+        output, _ = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        output, _ = process.communicate(timeout=5)
+    raise AssertionError(
+        f"timed out waiting for {description}:\n{output}")
 
 
-def unix_ready(path):
+def unix_ready(path, socket_type=socket.SOCK_STREAM):
     def ready():
         try:
-            with socket.socket(socket.AF_UNIX) as client:
+            with socket.socket(socket.AF_UNIX, socket_type) as client:
                 client.settimeout(0.1)
                 client.connect(path)
             return True
@@ -102,43 +111,10 @@ def tcp_ready(port):
     return ready
 
 
-def read_available(client, wait=0.2):
-    time.sleep(wait)
-    chunks = bytearray()
-    while True:
-        try:
-            part = client.recv(65536)
-        except TimeoutError:
-            break
-        if not part:
-            break
-        chunks.extend(part)
-    return bytes(chunks)
-
-
-def confirmed_cli_command(path, command, answer):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(0.2)
-        client.connect(path)
-        read_available(client)
-        client.sendall(command.encode() + b"\r\n")
-        output = read_available(client)
-        client.sendall(answer.encode() + b"\r\n")
-        return output + read_available(client, 0.5)
-
-
-def cli_command(path, command):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(0.2)
-        client.connect(path)
-        read_available(client)
-        client.sendall(command.encode() + b"\r\n")
-        return read_available(client, 0.5)
-
-
-def launch(binary, archive, runtime, cli_socket):
+def launch(binary, archive, runtime, auth_socket, cli_socket):
     return subprocess.Popen(
         [str(binary), "--config-file", str(archive), "--no-api",
+         "--admin-auth-socket", str(auth_socket),
          "--cli-socket", str(cli_socket), "--debug"],
         env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},
         stdout=subprocess.PIPE,
@@ -159,7 +135,7 @@ def stop(process):
 def run(args):
     binary = args.smithproxy.resolve()
     cftar = binary.with_name("smithproxy-cftar")
-    default_archive = binary.parent / "defaults" / "smithproxy.cftar"
+    default_archive = args.native_archive.resolve()
 
     with tempfile.TemporaryDirectory(prefix="smithproxy-admin-ssh-identity-") as temporary:
         root = Path(temporary)
@@ -169,39 +145,46 @@ def run(args):
         writable_archive = writable / "smithproxy.cftar"
         writable_port = free_port()
         configure_archive(cftar, default_archive, writable_archive, writable_port)
+        writable_auth = writable / "admin-auth.sock"
         writable_cli = writable / "cli.sock"
-        process = launch(binary, writable_archive, writable, writable_cli)
+        process = launch(
+            binary, writable_archive, writable, writable_auth, writable_cli)
+        cli = None
         try:
+            wait_until(
+                process,
+                unix_ready(str(writable_auth), socket.SOCK_SEQPACKET),
+                "admin authentication")
             wait_until(process, unix_ready(str(writable_cli)), "local CLI")
             wait_until(process, tcp_ready(writable_port), "administrative SSH")
+            cli = AuthenticatedCli(
+                binary.with_name("smithproxy-cli"), writable_auth, writable_cli)
             listed = subprocess.run(
                 [str(cftar), "list", str(writable_archive)],
                 check=True, capture_output=True, text=True).stdout
             assert "pki/admin/ssh/hostkeys/ed25519" in listed
 
-            admin_auth = cli_command(
-                str(writable_cli), "diag sys admin-auth status")
-            assert b"Administrator authentication listener:" in admin_auth, admin_auth
-            assert b"provider running: yes" in admin_auth, admin_auth
-            assert b"socket path: /run/smithproxy/admin-auth.sock" in admin_auth, admin_auth
-            assert b"socket listening:" in admin_auth, admin_auth
+            admin_auth = cli.command_ok("diag sys admin-auth status")
+            assert "Administrator authentication listener:" in admin_auth
+            assert "provider running: yes" in admin_auth
+            assert f"socket path: {writable_auth}" in admin_auth
+            assert "socket listening:" in admin_auth
 
-            credentials = cli_command(
-                str(writable_cli), "diag sys runtime-credentials status")
-            assert b"Runtime credential workers:" in credentials
-            assert b"Management API credential:" in credentials
-            assert b"Gateway credential:" in credentials
-            assert b"current generation present:" in credentials
-            assert b"previous generation present:" in credentials
+            credentials = cli.command_ok("diag sys runtime-credentials status")
+            assert "Runtime credential workers:" in credentials
+            assert "Management API credential:" in credentials
+            assert "Gateway credential:" in credentials
+            assert "current generation present:" in credentials
+            assert "previous generation present:" in credentials
 
-            ssh_status = cli_command(str(writable_cli), "diag sys ssh status")
-            assert b"Administrative SSH listener:" in ssh_status
-            assert b"configured: yes" in ssh_status
-            assert f"effective port: {writable_port}".encode() in ssh_status
-            assert b"host key present: yes" in ssh_status
-            assert b"host key valid: yes" in ssh_status
-            assert b"authentication failures:" in ssh_status
-            assert b"worker start failures:" in ssh_status
+            ssh_status = cli.command_ok("diag sys ssh status")
+            assert "Administrative SSH listener:" in ssh_status
+            assert "configured: yes" in ssh_status
+            assert f"effective port: {writable_port}" in ssh_status
+            assert "host key present: yes" in ssh_status
+            assert "host key valid: yes" in ssh_status
+            assert "authentication failures:" in ssh_status
+            assert "worker start failures:" in ssh_status
 
             get_key = [
                 str(cftar), "get", str(writable_archive),
@@ -209,35 +192,103 @@ def run(args):
             ]
             original = subprocess.run(
                 get_key, check=True, capture_output=True).stdout
-            cancelled = confirmed_cli_command(
-                str(writable_cli), "execute ssh host-key regenerate", "n")
+            cancelled = cli.command_until(
+                "execute ssh host-key regenerate", "[y/N]")
+            cancelled += cli.command("n")
             after_cancel = subprocess.run(
                 get_key, check=True, capture_output=True).stdout
             assert original == after_cancel
-            assert b"Administrative SSH host key regenerated" not in cancelled
+            assert "Administrative SSH host key regenerated" not in cancelled
 
-            regenerated = confirmed_cli_command(
-                str(writable_cli), "execute ssh host-key regenerate", "y")
+            regenerated = cli.command_until(
+                "execute ssh host-key regenerate", "[y/N]")
+            regenerated += cli.command_ok("y")
             replacement = subprocess.run(
                 get_key, check=True, capture_output=True).stdout
             assert original != replacement
-            assert b"Restart Smithproxy to activate it" in regenerated
+            assert "Restart Smithproxy to activate it" in regenerated
         finally:
+            if cli is not None:
+                cli.close()
             output = stop(process)
         assert "invalid CfgTar resource path: gui.cfg" not in output
+
+        # A privileged test process can bypass ordinary read-only directory
+        # modes. Keep the degradation assertion for normal developer runs;
+        # root P8 still covers provisioning, diagnostics and regeneration.
+        if os.geteuid() == 0:
+            print("administrative SSH identity startup: PASS "
+                  "(read-only degradation skipped as root)")
+            return
 
         locked = root / "locked"
         locked.mkdir()
         locked_archive = locked / "smithproxy.cftar"
         configure_archive(cftar, default_archive, locked_archive, free_port())
-        locked_cli = root / "locked-cli.sock"
-        locked.chmod(0o500)
-        process = launch(binary, locked_archive, root, locked_cli)
+        # Prepare admin.cfg while the archive is writable, then remove only the
+        # host key so the locked run exercises SSH degradation rather than
+        # failing the mandatory administrator bootstrap.
+        preparation_auth = locked / "preparation-auth.sock"
+        preparation_cli = locked / "preparation-cli.sock"
+        process = launch(
+            binary, locked_archive, locked,
+            preparation_auth, preparation_cli)
+        preparation = None
         try:
+            wait_until(
+                process,
+                unix_ready(str(preparation_auth), socket.SOCK_SEQPACKET),
+                "admin preparation")
+            wait_until(process, unix_ready(str(preparation_cli)), "CLI preparation")
+            preparation = AuthenticatedCli(
+                binary.with_name("smithproxy-cli"),
+                preparation_auth,
+                preparation_cli,
+            )
+        finally:
+            if preparation is not None:
+                preparation.close()
+            stop(process)
+        subprocess.run(
+            [str(cftar), "resource", "remove", str(locked_archive),
+             "pki/admin/ssh/hostkeys/ed25519"],
+            check=True, capture_output=True, text=True)
+
+        degraded_runtime = root / "degraded-runtime"
+        degraded_runtime.mkdir()
+        degraded_runtime.chmod(0o777)
+        locked_auth = degraded_runtime / "admin-auth.sock"
+        locked_cli = degraded_runtime / "cli.sock"
+        root.chmod(0o755)
+        locked_archive.chmod(0o600)
+        locked.chmod(0o500)
+        process = launch(
+            binary,
+            locked_archive,
+            degraded_runtime,
+            locked_auth,
+            locked_cli,
+        )
+        degraded_cli = None
+        try:
+            wait_until(
+                process,
+                unix_ready(str(locked_auth), socket.SOCK_SEQPACKET),
+                "degraded admin authentication")
             wait_until(process, unix_ready(str(locked_cli)), "degraded local CLI")
+            degraded_cli = AuthenticatedCli(
+                binary.with_name("smithproxy-cli"),
+                locked_auth,
+                locked_cli,
+                password_is_set=True,
+            )
+            assert "configured: yes" in degraded_cli.command_ok(
+                "diag sys ssh status")
             time.sleep(0.5)
             assert process.poll() is None
         finally:
+            if degraded_cli is not None:
+                degraded_cli.close()
             output = stop(process)
             locked.chmod(0o700)
         assert "proxy started without administrative SSH" in output, output
@@ -247,6 +298,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--smithproxy", type=Path, required=True)
+    parser.add_argument("--native-archive", type=Path, required=True)
     run(parser.parse_args())
 
 

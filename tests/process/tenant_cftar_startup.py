@@ -12,7 +12,7 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SOURCE / 'tests/cli'))
-from libcli2_process_e2e import replace_or_add_setting
+from process_test_support import replace_or_add_setting
 
 
 def inside(build, root):
@@ -98,7 +98,7 @@ def inside(build, root):
     check()
     boot('native-only')
     assert not legacy.exists()
-    print('PASS native-only named tenant starts with offset CLI port', flush=True)
+    print('PASS native-only named tenant starts with tenant-scoped admin sockets', flush=True)
     legacy.write_text('invalid stale tenant configuration')
     check()
     boot('retire-stale')

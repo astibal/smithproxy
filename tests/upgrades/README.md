@@ -23,9 +23,11 @@ python3 tests/upgrades/cftar_upgrade.py \
   --output /var/tmp/cftar-upgrade-unique-run
 ```
 
-`--master-source` must match the master binary. The CLI helper comes from this
-suite's source checkout. Build both binaries from recorded commits first; the
-suite records binary hashes and its own script hash in `builds.json`.
+`--master-source` must match the master binary. The suite uses its isolated
+historical plaintext client only against that pre-admin-stack executable. The
+candidate is always driven through its built `smithproxy-cli` and protected
+Unix sockets. Build both binaries from recorded commits first; the suite
+records binary hashes and its own script hash in `builds.json`.
 
 The seed step starts master, creates `upgrade_marker` with CIDR `192.0.2.0/24`,
 verifies it through CLI, and issues `save config`. Scenario copies relocate only
@@ -73,10 +75,12 @@ traffic load. Keep the full P8 gate separate.
 
 ## Tenant upgrade matrix
 
-`tenant_upgrade_matrix.py` compares a binary without the tenant hotfix against
-the candidate, then exercises default/tenant migration order, concurrent starts,
-shared certificates and templates, distinct tenant credentials, repeated starts,
-tenant-local saves, and staged installation of both legacy and native layouts.
+`tenant_upgrade_matrix.py` compares a legacy baseline without the tenant hotfix
+against the candidate, then exercises default/tenant migration order, concurrent
+starts, shared certificates and templates, distinct tenant credentials, repeated
+starts, tenant-local saves, and staged installation of both legacy and native
+layouts. Only the baseline uses the historical plaintext test client; candidate
+and staged-install runs use `smithproxy-cli`.
 It uses private user/network/PID/mount namespaces. Firewall commands are recorded
 by stubs; real proxy processes forward SOCKS traffic. It does not run systemd or a
 distribution package manager.

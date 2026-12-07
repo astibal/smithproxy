@@ -1397,6 +1397,11 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         ${PROJECT_SOURCE_DIR}/tests/cli/public_unix_cli_integration.py
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.admin_ssh_identity
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/cli/admin_ssh_identity_startup.py
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --native-archive ${SMITHPROXY_DEFAULT_CFTAR})
                 add_test(NAME integration.main_process
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/process/main_process_e2e.py
@@ -1477,7 +1482,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         ${PROJECT_SOURCE_DIR}/tools/wireshark/test_spquic.py)
                 set_tests_properties(
                         integration.httpconnect integration.starttls_socks integration.socks5_udp integration.core-api integration.http_api_no_gui integration.http_api_no_api
-                        integration.public_unix_cli integration.main_process integration.redirect integration.wireshark_spq1
+                        integration.public_unix_cli integration.admin_ssh_identity integration.main_process integration.redirect integration.wireshark_spq1
                         PROPERTIES LABELS "native;integration")
                 set_tests_properties(unit.logging_concurrency PROPERTIES LABELS "native;unit" TIMEOUT 30)
                 # This test already creates its own concurrent load and starts
@@ -1490,6 +1495,9 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         integration.main_process integration.redirect PROPERTIES TIMEOUT 120)
                 set_tests_properties(integration.public_unix_cli PROPERTIES
                         LABELS "native;integration;security;cli" TIMEOUT 45)
+                set_tests_properties(integration.admin_ssh_identity PROPERTIES
+                        LABELS "native;integration;security;cli;ssh" TIMEOUT 90
+                        RUN_SERIAL TRUE)
                 set_tests_properties(
                         unit.patch_runner_fuzz_areas unit.patch_runner_fuzz_seeds
                         unit.patch_runner_pplay unit.patch_runner_native_parallel

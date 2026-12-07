@@ -85,7 +85,9 @@ TEST_F(AdminConfigStoreTest, CreatesFirstAdministratorWithoutPersistingPlaintext
                   "correct horse battery staple"), std::string::npos);
 }
 
-TEST_F(AdminConfigStoreTest, MissingAdminConfigIsAnInertLegacyState) {
+TEST_F(AdminConfigStoreTest, MissingAdminConfigWaitsForStartupBootstrap) {
+    // ConfigStore is deliberately side-effect free. Production startup calls
+    // ensure_admin_config() before exposing authentication or CLI transports.
     const auto config = store().read();
 
     EXPECT_TRUE(config.administrators().empty());
