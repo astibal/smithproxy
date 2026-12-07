@@ -167,8 +167,8 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
         metadata.transport, client_socket);
     UpdateBoardSubscriber subscriber(cli_id(), CfgFactory::board());
     Log::get()->events().insert(NOT, "admin CLI access via %s user=%s",
-                                metadata.broker.empty() ? "unknown transport" : metadata.broker.c_str(),
-                                metadata.authenticated_user.empty() ? "local" : metadata.authenticated_user.c_str());
+                                metadata.broker.c_str(),
+                                metadata.authenticated_user.c_str());
     auto profile = std::make_shared<logger_profile>();
     profile->level_ = CfgFactory::get()->cli_init_level;
     if(!Log::get()->add_remote_target(string_format("cli-%d", client_socket), client_socket, profile)) {
@@ -182,8 +182,7 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.banner = "--==[ Smithproxy command line utility ]==--";
     options.config_access = make_smithproxy_config_access(cli_id());
     if(CfgFactory::get()->using_native_archive()) {
-        options.config_documents.push_back(
-            make_admin_config_document(authenticated_admin));
+        options.config_documents.push_back(make_admin_config_document());
         options.config_documents.push_back(
             make_gui_config_document());
     }

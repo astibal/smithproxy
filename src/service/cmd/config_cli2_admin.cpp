@@ -50,10 +50,7 @@ bool parse_boolean(const std::vector<std::string>& values, bool& result) {
 
 class AdminConfigDocument {
 public:
-    explicit AdminConfigDocument(const bool authenticated_administrator)
-        : authenticated_administrator_(authenticated_administrator) {
-        refresh();
-    }
+    AdminConfigDocument() { refresh(); }
 
     ConfigCli2Document mount() {
         // This adapter presents a small safe tree to the generic CLI engine.
@@ -82,8 +79,7 @@ public:
         };
         access.authorize_mutation = [this](
             std::string_view, std::string_view, ConfigMutation, int privilege) {
-            return load_error_.empty() &&
-                authenticated_administrator_ && privilege >= 15;
+            return load_error_.empty() && privilege >= 15;
         };
         access.set = [this](
             const std::string_view path, const std::string_view property,
@@ -279,7 +275,6 @@ private:
         return finish(result, error);
     }
 
-    bool authenticated_administrator_ = false;
     std::recursive_mutex mutex_;
     std::unique_ptr<libconfig::Config> document_;
     std::string load_error_;
@@ -287,8 +282,8 @@ private:
 
 } // namespace
 
-ConfigCli2Document make_admin_config_document(const bool authenticated_administrator) {
-    auto document = std::make_shared<AdminConfigDocument>(authenticated_administrator);
+ConfigCli2Document make_admin_config_document() {
+    auto document = std::make_shared<AdminConfigDocument>();
     auto mount = document->mount();
     // Member callbacks capture a raw `this`; root owns the shared state for as
     // long as the access table exists and therefore anchors every callback.
