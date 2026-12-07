@@ -44,6 +44,9 @@
 #include <vector>
 #include <mutex>
 #include <unordered_map>
+#include <set>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <ctime>
@@ -327,6 +330,11 @@ private:
 class DNS_Response : public DNS_Packet {
 
 public:
+    // Configured UDP is correlated, not cryptographically authenticated.
+    enum class Provenance { observed, configured };
+    Provenance provenance() const { return provenance_; }
+    std::string const& resolver_endpoint() const { return resolver_endpoint_; }
+
     std::unique_ptr<buffer> cached_packet = nullptr;
     unsigned int cached_id_idx = 0;
 
@@ -351,7 +359,43 @@ public:
     DECLARE_LOGGING(to_string)
 
 private:
+    friend class DNSFactory;
+    Provenance provenance_ = Provenance::observed;
+    std::string resolver_endpoint_;
+
     logan_lite log {"com.dns"};
+};
+
+
+// Readers use an immutable endpoint snapshot, independently of DNS cache locks.
+// Only whole-set replacement is exposed; count() is a cached atomic read.
+class ResolverSet {
+public:
+    std::size_t count() const { return count_.load(std::memory_order_relaxed); }
+
+    bool contains(std::string const& endpoint) const {
+
+        auto snapshot = std::atomic_load(&endpoints_);
+        return snapshot->find(endpoint) != snapshot->end();
+    }
+
+    bool set(std::set<std::string> endpoints) {
+
+        auto lock = std::scoped_lock(update_lock_);
+        if(*std::atomic_load(&endpoints_) == endpoints) return false;
+
+        const auto count = endpoints.size();
+        std::atomic_store(&endpoints_,
+            std::make_shared<const std::set<std::string>>(std::move(endpoints)));
+        count_.store(count, std::memory_order_relaxed);
+        return true;
+    }
+
+private:
+    std::shared_ptr<const std::set<std::string>> endpoints_ {
+        std::make_shared<const std::set<std::string>>()};
+    std::atomic<std::size_t> count_ {0};
+    std::mutex update_lock_;
 };
 
 
@@ -367,18 +411,40 @@ private:
     using  domain_cache_entry_t = ptr_cache<std::string,expiring_int>;
     using  domain_cache_t = ptr_cache<std::string,domain_cache_entry_t>;
 
+    // Reporting and decision data have independent capacity and replacement.
+    // Observations must never evict a routing answer or suppress its refresh.
     dns_cache_t dns_cache_;
+    dns_cache_t routing_cache_;
     domain_cache_t domain_cache_;
+    ResolverSet resolvers_;
 
 
     DNS() :
         dns_cache_("dns.cache", cache_size, true),
+        routing_cache_("dns.routing", cache_size, true),
         domain_cache_("dns.domains", cache_size, true)
     {}
 
 public:
 
+    // Expire reporting and routing entries; return the next cleanup delay.
+    unsigned int cleanup();
+
+    ResolverSet const& resolvers() const { return resolvers_; }
+
+    // Serialize replacement with publication, revoking routing and wildcard
+    // entries together. Resolver membership reads never acquire these locks.
+    void set_resolvers(std::set<std::string> endpoints) {
+
+        auto lock = std::scoped_lock(dns_cache_.getlock(), domain_cache_.getlock());
+        if(!resolvers_.set(std::move(endpoints))) return;
+
+        routing_cache_.clear();
+        domain_cache_.clear();
+    }
+
     inline dns_cache_t& dns_cache() { return dns_cache_; };
+    inline dns_cache_t& routing_cache() { return routing_cache_; };
     inline domain_cache_t& domain_cache() { return domain_cache_; };
 
     inline auto& dns_lock() { return dns_cache().getlock(); };
@@ -386,6 +452,7 @@ public:
 
 
     static dns_cache_t& get_dns_cache() { return get().dns_cache(); };
+    static dns_cache_t& get_routing_cache() { return get().routing_cache(); };
     static domain_cache_t& get_domain_cache() { return get().domain_cache(); };
 
     static auto& get_dns_lock() { return get().dns_lock(); };

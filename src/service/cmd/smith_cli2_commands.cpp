@@ -24,10 +24,11 @@
 #include <socle.hpp>
 
 #include <main.hpp>
-#include "smithproxy_version.h"
-#include "socle_version.h"
 
 #include <libconfig.h++>
+#ifdef USE_UNWIND
+#include <libunwind.h>
+#endif
 
 #include <charconv>
 #include <algorithm>
@@ -153,61 +154,84 @@ bool write_trusted_keys(std::vector<std::string> const& lines, std::string& erro
 #endif
 
 std::string status_text(const libcli2::Decorator& decor) {
-    std::ostringstream output;
-    const auto smith_version = *sx::status_build::smithproxy_version
-        ? sx::status_build::smithproxy_version : SMITH_VERSION;
-    const auto socle_version = *sx::status_build::socle_version
-        ? sx::status_build::socle_version : SOCLE_VERSION;
-    output << '\n' << decor.key("Version:") << ' ' << decor.value(smith_version) << (SMITH_DEVEL ? decor.warning(" (dev)") : "") << "\n";
-    output << decor.key("Socle:") << ' ' << decor.value(socle_version) << (SOCLE_DEVEL ? decor.warning(" (dev)") : "") << '\n';
-#if (SMITH_DEVEL > 0) || (SOCLE_DEVEL > 0)
-    output << "Smithproxy source info: " << SX_GIT_VERSION << '\n';
-    output << "                branch: " << SX_GIT_BRANCH << " commit: " << SX_GIT_COMMIT_HASH << '\n';
-    output << " Socle lib source info: " << SOCLE_GIT_VERSION << '\n';
-    output << "                branch: " << SOCLE_GIT_BRANCH << " commit: " << SOCLE_GIT_COMMIT_HASH << '\n';
-#endif
-    output << '\n';
-    const auto libraries = sx::dependencies::status();
-    const auto& openssl = libraries.at("openssl");
-    output << decor.key("OpenSSL:") << ' ' << openssl.at("version").get<std::string>()
-           << " (" << openssl.at("linkage").get<std::string>() << ", external)\n"
-           << "  Built against: " << openssl.at("build_version").get<std::string>() << '\n';
-    for(const auto* field : {"loaded_library", "crypto_loaded_library"}) {
-        const auto path = openssl.at(field).get<std::string>();
-        if(!path.empty()) output << "  Loaded: " << path << '\n';
-    }
-    const auto& ngtcp2 = libraries.at("ngtcp2");
-    output << decor.key("ngtcp2:") << ' ';
-    if(ngtcp2.at("enabled").get<bool>()) {
-        output << ngtcp2.at("version").get<std::string>() << " (static, submodule, ossl adapter)\n"
-               << "  Commit: " << ngtcp2.at("commit").get<std::string>() << '\n';
-    } else {
-        output << "disabled at build time\n";
-    }
 
-    output << '\n' << decor.key("Built with:") << ' ';
-#ifndef BUILD_RELEASE
-    output << "DEBUG ";
+    std::ostringstream output;
+    // Pad plain labels before decoration: ANSI escape sequences have no width.
+    const auto field = [&](std::string_view label, const std::string& value, int indent = 2) {
+
+        std::ostringstream padded;
+        padded << std::string(indent, ' ') << std::left << std::setw(18 - indent) << label;
+        output << decor.key(padded.str()) << value << '\n';
+    };
+    output << '\n' << decor.heading("Build info") << '\n';
+    field("Smithproxy:", decor.value(sx::status_build::smithproxy_version));
+    field("Commit:", decor.muted(sx::status_build::smithproxy_commit));
+#ifdef BUILD_RELEASE
+    field("Build type:", "Release");
+#else
+    field("Build type:", "Debug");
 #endif
-#ifdef USE_UNWIND
-    output << "UNWIND ";
-#endif
+    // Keep optional diagnostics visible without a list of library feature macros.
+    std::string options;
 #ifdef MEMPOOL_ALL
-    output << "MEMPOOL_ALL ";
+    options += "MEMPOOL_ALL ";
 #endif
 #ifdef MEMPOOL_DEBUG
-    output << "MEMPOOL_DEBUG ";
+    options += "MEMPOOL_DEBUG ";
 #endif
 #ifdef USE_PYTHON
-    output << "PYTHON ";
-#endif
-#ifdef USE_LMHPP
-    output << "LMHPP ";
+    options += "PYTHON ";
 #endif
 #ifdef USE_EXPERIMENT
-    output << "EXPERIMENTAL ";
+    options += "EXPERIMENTAL ";
 #endif
-    output << '\n';
+    if(!options.empty()) field("Options:", options);
+
+    output << '\n' << decor.heading("Libraries") << '\n';
+    output << "  " << decor.key("Socle") << '\n';
+    field("Commit:", decor.muted(sx::status_build::socle_commit), 6);
+    const auto libraries = sx::dependencies::status();
+    const auto& openssl = libraries.at("openssl");
+    auto openssl_version = openssl.at("version").get<std::string>();
+
+    if(openssl_version.compare(0, 8, "OpenSSL ") == 0) {
+        openssl_version.erase(0, 8);
+    }
+    field("OpenSSL", openssl_version);
+    field("Linkage:", openssl.at("linkage").get<std::string>(), 6);
+    field("Built with:", openssl.at("build_version").get<std::string>(), 6);
+    bool first_path = true;
+
+    for(const auto* name : {"loaded_library", "crypto_loaded_library"}) {
+        const auto path = openssl.at(name).get<std::string>();
+
+        if(!path.empty()) {
+            field(first_path ? "Loaded:" : "", path, 6);
+            first_path = false;
+        }
+    }
+    const auto& ngtcp2 = libraries.at("ngtcp2");
+
+    if(ngtcp2.at("enabled").get<bool>()) {
+        field("ngtcp2", ngtcp2.at("version").get<std::string>());
+        field("Commit:", decor.muted(ngtcp2.at("commit").get<std::string>()), 6);
+        field("Linkage:", ngtcp2.at("linkage").get<std::string>(), 6);
+    } else {
+        field("ngtcp2", decor.muted("disabled"));
+    }
+#ifdef USE_UNWIND
+    const auto unwind_version = std::to_string(UNW_VERSION_MAJOR) + "." +
+        std::to_string(UNW_VERSION_MINOR) + "." + std::to_string(UNW_VERSION_EXTRA);
+    field("libunwind", unwind_version);
+#else
+    field("libunwind", decor.muted("disabled"));
+#endif
+#ifdef USE_LMHPP
+    output << "  " << decor.key("LMHPP") << '\n';
+    field("Commit:", decor.muted(sx::status_build::lmhpp_commit), 6);
+#else
+    field("LMHPP", decor.muted("disabled"));
+#endif
 
     const auto workers = [](const auto& proxies) {
         std::size_t count = 0;
@@ -216,18 +240,31 @@ std::string status_text(const libcli2::Decorator& decor) {
     };
     auto& smith = SmithProxy::instance();
 
-    const auto acceptors = [&](std::string_view title, std::string_view protocol, const auto& proxies) {
-        output << "\n" << decor.heading(std::string(title) + ":") << "\n  " << protocol << ": " << proxies.size()
-               << " workers: " << workers(proxies) << '\n';
+    output << '\n' << decor.heading("Traffic ingress") << '\n'
+           << "  Mode           Protocol   Listeners   Workers\n";
+    const auto ingress = [&](std::string_view mode, std::string_view protocol,
+                             std::size_t listeners, std::size_t worker_count) {
+
+        output << "  " << std::left << std::setw(15) << mode << std::setw(10) << protocol
+               << std::right << std::setw(10) << listeners << std::setw(10) << worker_count << '\n';
     };
-    if (CfgFactory::get()->accept_tproxy) {
-        output << "\n" << decor.heading("Tproxy acceptors:") << "\n";
-        output << "  TCP: " << smith.plain_proxies.size() << " workers: " << workers(smith.plain_proxies) << '\n';
-        output << "  UDP: " << smith.udp_proxies.size() << " workers: " << workers(smith.udp_proxies) << '\n';
-        output << "  TLS: " << smith.ssl_proxies.size() << " workers: " << workers(smith.ssl_proxies) << '\n';
-        output << "  DTLS: " << smith.dtls_proxies.size() << " workers: " << workers(smith.dtls_proxies) << '\n';
+    const auto disabled = [&](std::string_view mode) {
+
+        output << "  " << std::left << std::setw(15) << mode << decor.muted("disabled") << '\n';
+    };
+    const auto acceptors = [&](std::string_view mode, std::string_view protocol, const auto& proxies) {
+
+        ingress(mode, protocol, proxies.size(), workers(proxies));
+    };
+
+    if(CfgFactory::get()->accept_tproxy) {
+        acceptors("TPROXY", "TCP", smith.plain_proxies);
+        acceptors("", "UDP", smith.udp_proxies);
+        acceptors("", "TLS", smith.ssl_proxies);
+        acceptors("", "DTLS", smith.dtls_proxies);
+    } else {
+        disabled("TPROXY");
     }
-    output << "\n" << decor.heading("QUIC listeners:") << "\n";
     std::size_t quic_listeners = 0;
     std::size_t quic_workers = 0;
     for(auto const& service : smith.quic_services) {
@@ -236,30 +273,36 @@ std::string status_text(const libcli2::Decorator& decor) {
         if(service->worker_index() == 0) ++quic_listeners;
         ++quic_workers;
     }
-    output << "  UDP: " << quic_listeners << " workers: " << quic_workers << '\n';
-    if (CfgFactory::get()->accept_redirect) {
-        output << "\n" << decor.heading("Redirect acceptors:") << "\n";
-        output << "  TCP: " << smith.redir_plain_proxies.size() << " workers: " << workers(smith.redir_plain_proxies) << '\n';
-        output << "  UDP: " << smith.redir_udp_proxies.size() << " workers: " << workers(smith.redir_udp_proxies) << '\n';
-        output << "  TLS: " << smith.redir_ssl_proxies.size() << " workers: " << workers(smith.redir_ssl_proxies) << '\n';
+    ingress("QUIC", "UDP", quic_listeners, quic_workers);
+
+    if(CfgFactory::get()->accept_socks) {
+        acceptors("SOCKS", "TCP", smith.socks_proxies);
     } else {
-        output << "\n" << decor.heading("Redirect acceptors:") << ' ' << decor.muted("disabled") << "\n";
+        disabled("SOCKS");
     }
-    if (CfgFactory::get()->accept_socks) acceptors("SOCKS acceptors", "TCP", smith.socks_proxies);
-    else output << "\n" << decor.heading("SOCKS acceptors:") << ' ' << decor.muted("disabled") << "\n";
+    if(CfgFactory::get()->accept_redirect) {
+        acceptors("Redirect", "TCP", smith.redir_plain_proxies);
+        acceptors("", "UDP", smith.redir_udp_proxies);
+        acceptors("", "TLS", smith.redir_ssl_proxies);
+    } else {
+        disabled("Redirect");
+    }
+    if(CfgFactory::get()->accept_http_connect) {
+        acceptors("HTTP CONNECT", "TCP", smith.http_connect_proxies);
+    } else {
+        disabled("HTTP CONNECT");
+    }
 
-    if (CfgFactory::get()->accept_http_connect)
-        acceptors("HTTP CONNECT acceptors", "TCP", smith.http_connect_proxies);
-    else output << "\n" << decor.heading("HTTP CONNECT acceptors:") << ' ' << decor.muted("disabled") << "\n";
-
-    output << "\n" << decor.key("Uptime:") << ' ' << decor.value(uptime_string(time(nullptr) - smith.ts_sys_started)) << '\n';
+    output << '\n' << decor.heading("Runtime") << '\n';
+    field("Uptime:", decor.value(uptime_string(time(nullptr) - smith.ts_sys_started)));
     const unsigned long upload = MitmProxy::total_mtr_up().get();
     const unsigned long download = MitmProxy::total_mtr_down().get();
-    output << decor.key("Performance:") << " upload " << decor.success(number_suffixed(upload * 8) + "bps")
-           << ", download " << decor.success(number_suffixed(download * 8) + "bps") << " in last 60 seconds\n";
     const unsigned long total = MitmProxy::total_mtr_up().total() + MitmProxy::total_mtr_down().total();
-    output << "Transferred: " << number_suffixed(total) << " bytes\n";
-    output << "Total sessions: " << MitmProxy::total_sessions().load() << '\n';
+    field("Upload:", decor.success(number_suffixed(upload * 8) + "bps"));
+    field("Download:", decor.success(number_suffixed(download * 8) + "bps"));
+    field("Rate window:", "last 60 seconds");
+    field("Transferred:", number_suffixed(total) + " bytes");
+    field("Total sessions:", std::to_string(MitmProxy::total_sessions().load()));
     if (CfgFactory::board()->version_saved() < CfgFactory::board()->version_current())
         output << "\n" << decor.warning("*** Configuration changes NOT saved ***") << "\n";
     return output.str();

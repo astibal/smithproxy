@@ -502,7 +502,8 @@ namespace sx::proxymaker {
                     result.failed_check_override = profile->failed_certcheck_override;
                     result.failed_check_override_timeout = profile->failed_certcheck_override_timeout;
                     result.failed_check_override_timeout_type = profile->failed_certcheck_override_timeout_type;
-                    result.ct_enable = profile->opt_ct_enable;
+                    result.ct_enable = profile->opt_ct_enable &&
+                        !config->configured_ctlog_file.empty();
                     result.ocsp_stapling = profile->ocsp_stapling;
                     result.ocsp_stapling_mode = profile->ocsp_stapling_mode;
                     result.ocsp_mode = profile->ocsp_mode;

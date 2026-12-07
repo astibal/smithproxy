@@ -1,0 +1,101 @@
+# Changelog
+
+User-facing changes in Smithproxy. Entries summarize features, fixes, and
+upgrade considerations rather than listing every commit.
+
+This changelog supersedes [Release_Notes.md](Release_Notes.md). The entries for
+0.9.49.9 and 0.9.50.0 are retrospective summaries reconstructed from Git history;
+they bridge the documentation gap after 0.9.32 and are not exhaustive.
+Older release notes remain available in the historical document.
+
+## [Unreleased]
+
+## [0.9.51.0] - 2026-12-05
+
+### Added
+- HTTP/3 inspection and TLS replacement pages, with QUIC and HTTP/3 details in
+  session diagnostics, captures, and webhooks.
+- JA4 client grouping and Neighbor fingerprint history, including HTTP/3 and
+  QUIC metadata.
+- Administrator enrollment with single-use GUI tokens and boot-scoped API
+  credentials; maintenance commands for embedded templates and auxiliary
+  CFtar configurations.
+- Asynchronous Certificate Transparency log-list maintenance and optional
+  synchronous webhook processing.
+
+### Changed
+- Use ngtcp2 as the default QUIC backend, with its source pinned as a submodule.
+- Refresh `show status` with Git-derived build identity, library details, and
+  a compact traffic ingress overview. Versions use tag distance (`+N`) and
+  `-mod` for local modifications; commit IDs are displayed separately.
+- Flush and rotate captures asynchronously with bounded queues; add explicit
+  PCAP rotation and independently configurable capture metadata options.
+
+### Fixed
+- Preserve HTTP/3 responses after request half-close and recover metadata from
+  fragmented resumed handshakes; improve QUIC ownership and wakeup handling.
+- Preserve tenant configuration, custom resources, ownership, and runtime
+  directory access through CFtar upgrades and atomic saves.
+- Keep observed DNS data separate from routing and policy decisions, select
+  routed TLS certificates using the original destination, and retain closed
+  session diagnostics.
+
+### Upgrade notes
+- Configuration migration and its required backup depend on the configuration
+  schema, not the product version. A version-only change no longer rewrites the
+  configuration; a failed migration backup prevents startup.
+- Saved version provenance and API version fields now use Git identity instead
+  of the legacy hardcoded version. Consumers should accept `+N` and `-mod`.
+- Remove the obsolete version-triggered PCAP quota conversion; the configured
+  quota remains expressed in megabytes.
+
+## [0.9.50.0] - 2026-11-10
+
+### Added
+- Native CFtar configuration archives and the `smithproxy-cftar` administration
+  tool, including archive inspection, validation, download, restore, and migration
+  of configuration resources such as PKI material, templates, and scripts.
+- Configuration transactions in CLI and API, revision history, explicit save,
+  and configuration lifecycle diagnostics.
+
+### Changed
+- Publish configuration updates atomically, serialize writers, and monitor
+  external archive changes and restart requirements.
+
+### Upgrade notes
+- Legacy configuration is migrated into a native archive with a durable
+  pre-upgrade backup. Legacy inputs are retired after successful native startup;
+  review custom configuration paths and use archive-aware administration tools.
+
+## [0.9.49.9] - 2026-11-10
+
+Retrospective highlights since 0.9.32.
+
+### Added
+- Transparent QUIC interception and HTTP/3 decoding, an explicit HTTP CONNECT
+  listener, and SSH MITM with channel forwarding and upstream host-key policies.
+- JA4, JA4S, and JA4H fingerprints, richer session diagnostics, and configurable
+  Neighbor history.
+- Privilege-separated socket and file operations and communication brokers for
+  CLI, API, and GRE export.
+- Interface-role policy matching, network-change tracking, session policy
+  revalidation, and outbound TLS SNI rewriting.
+- Native QUIC capture, GRE traffic/PCAPNG export, and expanded webhook support
+  for content replacement, directional injection, and external classification.
+
+### Changed
+- Replace the legacy CLI with libcli2 and add semantic color themes.
+- Expand TLS, STARTTLS, DNS, HTTP, UDP, authentication, and transport lifecycle
+  validation and fixes, with broader integration, stress, and sanitizer tests.
+
+### Upgrade notes
+- KTLS is opt-in (`settings/ssl_use_ktls`, default `false`).
+- Authentication moves toward explicit proxy settings and an external PAM
+  broker; the authentication daemon moves to Smithproxy Keyway. The obsolete
+  captive portal identity backend, smithdog supervisor, and smithd backend are
+  removed. Review deployments relying on those components before upgrading.
+
+[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.51.0...master
+[0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...0.9.51.0
+[0.9.50.0]: https://github.com/astibal/smithproxy/compare/0.9.49.9...0.9.50.0
+[0.9.49.9]: https://github.com/astibal/smithproxy/compare/0.9.32...0.9.49.9

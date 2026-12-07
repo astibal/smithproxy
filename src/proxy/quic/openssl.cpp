@@ -136,9 +136,12 @@ unique_ssl_ctx make_openssl_quic_context(bool server) {
     if (context && !SSLFactory::factory().set_verify_locations(context.get())) {
         return nullptr;
     }
-    if (context && !server && SSLFactory::factory().is_ct_available()
-        && SSL_CTX_set_ctlog_list_file(context.get(), SSLFactory::factory().ctlogfile().c_str()) != 1)
-        return nullptr;
+    const auto ctlog_file = SSLFactory::factory().ctlogfile_snapshot();
+    if (context && !server && !ctlog_file.empty() &&
+        SSLFactory::factory().is_ct_available()) {
+        if (SSL_CTX_set_ctlog_list_file(context.get(), ctlog_file.c_str()) != 1)
+            return nullptr;
+    }
     // Capture only the intercepted/downstream leg. Upstream secrets describe
     // a different QUIC connection and must not be mixed into its wire capture.
     // The callback always runs so production can retain secrets internally;

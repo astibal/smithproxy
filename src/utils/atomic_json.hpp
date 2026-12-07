@@ -91,9 +91,34 @@ void replace(std::string const& destination, Writer&& writer) {
         struct stat created{};
         if (::fstat(::fileno(file.get()), &created) != 0)
             detail::fail("stat JSON snapshot temporary file");
-        if ((created.st_uid != previous.st_uid || created.st_gid != previous.st_gid) &&
-            ::fchown(::fileno(file.get()), previous.st_uid, previous.st_gid) != 0)
-            detail::fail("preserve JSON snapshot ownership");
+        const bool ownership_changed = created.st_uid != previous.st_uid || created.st_gid != previous.st_gid;
+        if (ownership_changed && ::fchown(::fileno(file.get()), previous.st_uid, previous.st_gid) != 0) {
+            const int ownership_error = errno;
+            // A service cannot chown its new inode back to root. A root-owned,
+            // group-writable snapshot may instead become service-owned, but
+            // only when the service can write the original and retain its group.
+            const bool service_owned = created.st_uid == ::geteuid() && created.st_uid != 0;
+            const bool shared_root_snapshot = previous.st_uid == 0 && (previous.st_mode & S_IWGRP);
+            const bool can_adopt = ownership_error == EPERM && service_owned && shared_root_snapshot;
+            if (!can_adopt)
+                throw std::system_error(ownership_error, std::generic_category(),
+                                        "fchown JSON snapshot to uid=" + std::to_string(previous.st_uid) +
+                                        " gid=" + std::to_string(previous.st_gid));
+
+            detail::fd_owner original{::open(destination.c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+            if (original.fd < 0)
+                detail::fail("open original JSON snapshot for ownership adoption");
+            struct stat writable{};
+            if (::fstat(original.fd, &writable) != 0)
+                detail::fail("stat original JSON snapshot for ownership adoption");
+            const bool unchanged = writable.st_dev == previous.st_dev && writable.st_ino == previous.st_ino &&
+                                   writable.st_uid == previous.st_uid && writable.st_gid == previous.st_gid &&
+                                   writable.st_mode == previous.st_mode;
+            if (!unchanged)
+                throw std::runtime_error("JSON snapshot changed during ownership adoption");
+            if (::fchown(::fileno(file.get()), static_cast<uid_t>(-1), previous.st_gid) != 0)
+                detail::fail("fchown JSON snapshot: preserve group during ownership adoption");
+        }
         if (::fchmod(::fileno(file.get()), previous.st_mode & 0777) != 0)
             detail::fail("preserve JSON snapshot permissions");
     }

@@ -435,8 +435,10 @@ unique_ssl_ctx make_ngtcp2_context(bool server) {
     if (!context || SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION) != 1
         || SSL_CTX_set_max_proto_version(context.get(), TLS1_3_VERSION) != 1
         || !SSLFactory::factory().set_verify_locations(context.get())) return {};
-    if (!server && SSLFactory::factory().is_ct_available()
-        && SSL_CTX_set_ctlog_list_file(context.get(), SSLFactory::factory().ctlogfile().c_str()) != 1) return {};
+    const auto ctlog_file = SSLFactory::factory().ctlogfile_snapshot();
+    if (!server && !ctlog_file.empty() && SSLFactory::factory().is_ct_available()) {
+        if (SSL_CTX_set_ctlog_list_file(context.get(), ctlog_file.c_str()) != 1) return {};
+    }
     SSL_CTX_set_info_callback(context.get(), logging::tls_info);
     if (server) SSL_CTX_set_keylog_callback(context.get(), ng::connection::record_keylog);
     return context;

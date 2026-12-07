@@ -66,12 +66,11 @@ def configuration_environment(source):
     """Version the fixture from the tested source, including coordinator bundles."""
     schema = re.search(r"\bSCHEMA_VERSION\s*=\s*(\d+)\s*;",
                        (source / "src/service/cfgapi/cfgapi.hpp").read_text())
-    version = re.search(r'#define\s+SMITH_VERSION\s+"([0-9A-Za-z.+_-]+)"',
-                        (source / "src/main.hpp").read_text())
-    if not schema or not version:
-        raise RuntimeError("cannot determine tested configuration schema and version")
+    if not schema:
+        raise RuntimeError("cannot determine tested configuration schema")
     return {"SMITHPROXY_CONFIG_SCHEMA": schema.group(1),
-            "SMITHPROXY_CONFIG_VERSION": version.group(1)}
+            "SMITHPROXY_CONFIG_VERSION": "test-fixture"}
+
 
 
 def wait_for_lab(lab, console, work):

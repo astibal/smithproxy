@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import time
 
+SOURCE = Path(__file__).resolve().parents[2]
+
 
 def archive_contents(path: Path) -> dict[str, bytes]:
     with tarfile.open(path) as archive:
@@ -19,6 +21,14 @@ def archive_contents(path: Path) -> dict[str, bytes]:
             for member in archive.getmembers()
             if member.isfile()
         }
+
+
+def current_schema() -> int:
+    header = (SOURCE / "src/service/cfgapi/cfgapi.hpp").read_text()
+    match = re.search(r"SCHEMA_VERSION\s*=\s*(\d+)", header)
+    if not match:
+        raise AssertionError("cannot determine current configuration schema")
+    return int(match[1])
 
 
 def legacy_config(config: bytes, runtime: Path) -> bytes:
@@ -102,12 +112,15 @@ def run(args: argparse.Namespace) -> None:
                         log.seek(0)
                         raise AssertionError("Smithproxy exited early:\n" + log.read())
                     upgraded = archive_contents(archive)["smithproxy.cfg"]
-                    current_schema = re.search(rb"schema\s*=\s*1057\b", upgraded)
-                    if current_schema and b"enable_password" not in upgraded:
+                    schema = str(current_schema()).encode()
+                    schema_is_current = re.search(
+                        rb"schema\s*=\s*" + schema + rb"\b", upgraded)
+                    if schema_is_current and b"enable_password" not in upgraded:
                         break
                     time.sleep(0.1)
                 else:
-                    raise AssertionError("schema 1057 was not published")
+                    raise AssertionError(
+                        f"schema {current_schema()} was not published")
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)

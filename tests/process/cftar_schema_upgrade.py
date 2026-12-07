@@ -39,6 +39,7 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     tool = binary.with_name('smithproxy-cftar')
+    provenance = subprocess.check_output([str(binary), '--version'], text=True).split()[0]
     with tempfile.TemporaryDirectory(prefix='cftar-schema-upgrade-') as temporary:
         root = Path(temporary)
         archive = root / 'old.cftar'
@@ -49,7 +50,8 @@ def main():
         cli_socket = root / 'cli.sock'
         config = payload['smithproxy.cfg'].decode()
         config = re.sub(r'\*_internal_\*\s*[:=]\s*\{[^}]*\}\s*;?', '', config)
-        config += '\n*_internal_* : { schema = %d; version = "schema-upgrade-test"; };\n' % args.schema
+        # Equal product identity must not suppress a required schema backup.
+        config += f'\n*_internal_* : {{ schema = {args.schema}; version = "{provenance}"; }};\n'
         for name, value in {
             'accept_tproxy': 'FALSE;', 'accept_redirect': 'FALSE;',
             'accept_socks': 'FALSE;', 'accept_http_connect': 'FALSE;', 'accept_api': 'FALSE;',
@@ -92,6 +94,16 @@ def main():
         result = subprocess.run(check, cwd=root, env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
         assert archive.read_bytes() == before, 'check-only wrote schema/resources'
+        assert not list(root.glob('*.bak.cftar')), 'check-only created a backup'
+        # A failed durable backup must prevent schema mutation/publication.
+        blocked_backup = Path(str(archive) + f'.{provenance}.bak.cftar')
+        blocked_backup.mkdir()
+        failed = subprocess.run([str(binary), '--no-pidfile', '-c', str(archive)],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=30)
+        assert failed.returncode != 0, 'startup continued after backup failure'
+        assert 'cannot back up configuration' in failed.stdout + failed.stderr
+        assert archive.read_bytes() == before, 'backup failure rewrote the archive'
+        blocked_backup.rmdir()
 
         def boot(label, action=None):
             with (root / f'{label}.log').open('w+') as log:
@@ -125,12 +137,16 @@ def main():
                             process.wait()
 
         boot('upgrade')
+        migration_backup = Path(str(archive) + f'.{provenance}.bak.cftar')
+        assert migration_backup.is_file(), 'schema migration backup is missing'
+        assert migration_backup.read_bytes() == before, 'backup does not preserve original archive'
         upgraded = contents(archive)
         expected_schema = str(current_schema()).encode()
         assert re.search(
             rb'schema\s*=\s*' + expected_schema + rb'\b',
             upgraded['smithproxy.cfg'])
         assert b'enable_password' not in upgraded['smithproxy.cfg']
+        assert b'certs_ctlog_url' in upgraded['smithproxy.cfg']
         options = re.search(rb'captures\s*[:=]\s*\{.*?options\s*[:=]\s*\{([^}]*)',
                             upgraded['smithproxy.cfg'], re.S)
         assert options, 'capture options were not saved'
@@ -147,9 +163,34 @@ def main():
         for name, value in previous.items():
             if name != 'smithproxy.cfg':
                 assert upgraded[name] == value, f'overwritten existing resource: {name}'
+        # Changing product provenance at a current schema must not migrate or save.
+        changed_version, replacements = re.subn(
+            rb'(\*_internal_\*\s*[:=]\s*\{[^}]*?version\s*=\s*)"[^"]*"',
+            rb'\1"different-product-build"', upgraded['smithproxy.cfg'], count=1)
+        assert replacements == 1, 'fixture provenance was not changed'
+        (root / 'version-only.cfg').write_bytes(changed_version)
+        # Main configuration is not a resource-import path. Build a new valid
+        # fixture with the public create command, preserving the resource bytes.
+        version_archive = root / 'version-only.cftar'
+        (root / 'version-startup.cfg').write_bytes(upgraded['smithproxy.startup.cfg'])
+        command = [str(tool), 'create', '--config', str(root / 'version-only.cfg'),
+                   '--startup', str(root / 'version-startup.cfg'), '--output', str(version_archive)]
+        for index, (name, value) in enumerate(upgraded.items()):
+            if name in {'manifest.json', 'smithproxy.cfg', 'smithproxy.startup.cfg'}:
+                continue
+
+            resource = root / f'version-resource-{index}'
+            resource.write_bytes(value)
+            command += ['--file', f'{name}={resource}']
+
+        subprocess.run(command, check=True, capture_output=True)
+        version_archive.replace(archive)
         saved = archive.read_bytes()
+        backups = {path.name: path.read_bytes() for path in root.glob('*.bak.cftar')}
         boot('restart')
-        assert archive.read_bytes() == saved, 'second boot rewrote the archive'
+        assert archive.read_bytes() == saved, 'version-only change rewrote the archive'
+        after_backups = {path.name: path.read_bytes() for path in root.glob('*.bak.cftar')}
+        assert after_backups == backups, 'version-only change created or rewrote a backup'
 
         def maintenance():
             with AuthenticatedCli(

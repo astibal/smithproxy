@@ -311,6 +311,8 @@ def main() -> None:
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--port", type=int)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--status-output", type=Path)
+    parser.add_argument("--section", choices=("full", "status"), default="full")
     args = parser.parse_args()
     source = args.source.resolve()
     binary = args.binary.resolve()
@@ -448,10 +450,19 @@ script_profiles = {
             cli.command_ok("end")
             cli.command_ok("exit")
 
-            require(cli.command_ok("show"), "Version:")
+            require(cli.command_ok("show"), "Build info")
             status_text = cli.command_ok("show status")
-            for field in ("Total sessions:", "OpenSSL:", "Built against:", "ngtcp2:"):
+            if args.status_output:
+                plain_status = ANSI.sub("", status_text).replace("\r", "")
+                start = plain_status.index("Build info")
+                end = plain_status.rfind("\n")
+                args.status_output.write_text(plain_status[start:end].rstrip() + "\n")
+            for field in ("Build info", "Libraries", "Traffic ingress", "Workers", "Runtime",
+                          "Total sessions:", "OpenSSL", "Built with:", "ngtcp2"):
                 require(status_text, field)
+            if args.section == "status":
+                print("PASS: real CLI show/status layout and library details")
+                return
             require(cli.command_ok("execute events clear"), "Events cleared")
             require(cli.command_ok("show event list"), "events cleared by admin")
             require(cli.command_ok("execute kb print"), "Knowledgebase dump:")
@@ -789,7 +800,8 @@ script_profiles = {
             for section, name, _ in named_objects:
                 require(cli.command_ok(f"show config {section}"), name)
             status_text = cli.command_ok("show status")
-            for field in ("Total sessions:", "OpenSSL:", "Built against:", "ngtcp2:"):
+            for field in ("Build info", "Libraries", "Traffic ingress", "Workers", "Runtime",
+                          "Total sessions:", "OpenSSL", "Built with:", "ngtcp2"):
                 require(status_text, field)
             cli.command_ok(f"test webhook http://127.0.0.1:{webhook_port}/stall")
             if not WebhookHandler.stall_started.wait(timeout=3):
@@ -834,6 +846,13 @@ script_profiles = {
                 "", upgraded_text, count=1)
             if removed_options != 1:
                 raise AssertionError("cannot prepare pre-capture-options migration fixture")
+            # An implicit resolver fallback must never become explicit trust
+            # when migration serializes the running settings.
+            upgraded_text, replacements = re.subn(
+                r"nameservers\s*=\s*(?:\[[^]]*\]|\([^)]*\))\s*;?",
+                "nameservers = [ ];", upgraded_text, count=1)
+            if replacements != 1:
+                raise AssertionError("cannot prepare empty resolver migration fixture")
             config.write_text(upgraded_text)
             # Re-enter through the legacy migration boundary deliberately: the
             # downgrade fixture validates schema upgrades, while ordinary save
@@ -858,6 +877,10 @@ script_profiles = {
                 r"(?m)^\s*schema\s*=\s*(\d+)\s*;?\s*$", saved_config)
             if schema is None or int(schema.group(1)) <= 1000:
                 raise AssertionError("schema migration did not persist its result")
+            migrated_resolvers = re.search(
+                r"nameservers\s*=\s*\[([^]]*)\]", saved_config)
+            if migrated_resolvers is None or migrated_resolvers.group(1).strip():
+                raise AssertionError("migration promoted implicit DNS fallback to configured trust")
             migrated_options = re.search(
                 r"options\s*=\s*\{(?P<body>[^}]*\bprotocol_events[^}]*)\}", saved_config)
             if migrated_options is None:

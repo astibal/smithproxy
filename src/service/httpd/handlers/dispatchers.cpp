@@ -1,3 +1,4 @@
+#include <status_build_info.hpp>
 
 #include <service/httpd/handlers/dispatchers.hpp>
 #include <service/httpd/handlers/handlers.hpp>
@@ -87,7 +88,7 @@ namespace sx::webserver::dispatchers {
     #endif
                             []([[maybe_unused]] MHD_Connection *c, [[maybe_unused]] std::string const &meth, [[maybe_unused]] std::string const &req) -> json {
                                 time_t uptime = time(nullptr) - SmithProxy::instance().ts_sys_started;
-                                return {{"version", SMITH_VERSION},
+                                return {{"version", sx::status_build::smithproxy_version},
                                         {"status",     "ok"},
                                         {"libraries", sx::dependencies::status()},
                                         {"uptime",     uptime},

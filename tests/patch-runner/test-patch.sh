@@ -1046,8 +1046,7 @@ else
     [[ -x $CLI_BINARY ]] || { echo "Missing executable: $CLI_BINARY" >&2; exit 1; }
     CONFIG_SCHEMA=$(sed -nE 's/.*\bSCHEMA_VERSION[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*;.*/\1/p' \
         "$ROOT/src/service/cfgapi/cfgapi.hpp")
-    CONFIG_VERSION=$(sed -nE 's/^#define[[:space:]]+SMITH_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
-        "$ROOT/src/main.hpp")
+    CONFIG_VERSION=test-fixture
     [[ $CONFIG_SCHEMA =~ ^[0-9]+$ && $CONFIG_VERSION =~ ^[0-9A-Za-z.+_-]+$ ]] || {
         echo "Cannot determine current configuration schema" >&2
         exit 1

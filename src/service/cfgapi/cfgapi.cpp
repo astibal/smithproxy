@@ -54,6 +54,7 @@
 
 #include <socle.hpp>
 #include <main.hpp>
+#include <status_build_info.hpp>
 
 
 #include <service/cfgapi/cfgapi.hpp>
@@ -437,7 +438,8 @@ sx::admin::ChangeResult CfgFactory::remove_administrator(
 }
 
 bool CfgFactory::ct_requested() const {
-    return std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
+    return !configured_ctlog_file.empty() &&
+        std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
         [](const auto& entry) {
             const auto profile =
                 std::dynamic_pointer_cast<ProfileTls>(entry.second);
@@ -1317,6 +1319,9 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1057) {
         return upgrade_to_1057();
     }
+    else if(upgrade_to_num == 1058) {
+        return upgrade_to_1058();
+    }
 
 
     return false;
@@ -1396,32 +1401,45 @@ bool CfgFactory::upgrade_to_1057() {
     return true;
 }
 
-bool CfgFactory::upgrade_by_version(std::string const& from) {
+bool CfgFactory::upgrade_to_1058() {
+    // Master and the admin-access branch both used schema 1055 before they
+    // merged. Reissue master's CT-log migration at 1058 so archives produced
+    // by either history cannot skip it.
+    auto& root = cfgapi.getRoot();
+    if(!root.exists("settings")) root.add("settings", Setting::TypeGroup);
+    auto& settings = root["settings"];
 
-    std::cout << "upgrade check: " << from << " -> " << SMITH_VERSION  << std::endl;
+    constexpr std::string_view original_default = "ct_log_list.cnf";
+    constexpr std::string_view previous_default =
+        "/etc/smithproxy/ct_log_list.cnf";
+    std::string configured_file = std::string(DEFAULT_CTLOG_FILE);
+    const bool has_file = load_if_exists_or_keep(
+        settings, "certs_ctlog", configured_file);
+    const bool uses_historical_default =
+        configured_file == std::string(original_default) ||
+        configured_file == std::string(DEFAULT_CTLOG_FILE) ||
+        configured_file == std::string(previous_default);
+    const bool uses_default = !has_file || uses_historical_default;
 
-    if(version_compare(SMITH_VERSION, "0.9.23").value_or(-1) > 0) {
-        return upgrade_to_0_9_23();
+    if(!has_file) {
+        settings.add("certs_ctlog", Setting::TypeString) =
+            std::string(DEFAULT_CTLOG_FILE);
+    }
+    else if(uses_default && configured_file != std::string(DEFAULT_CTLOG_FILE)) {
+        settings["certs_ctlog"] = std::string(DEFAULT_CTLOG_FILE);
     }
 
-    // Don't use version-based upgrade, unless it's unrelated to configuration file
-    // and needs specific care.
-
-    // Version-based upgrade is deprecated - use schema numbering
-    // which is decoupled from versions.
-
-    return false;
-}
-
-bool CfgFactory::upgrade_to_0_9_23 () {
-
-    std::cout << "upgrade script to 0.9.23" << std::endl;
-
-    if(long long tmp = 0;
-       load_if_exists(CfgFactory::cfg_root()["settings"],
-                      "write_pcap_single_quota", tmp, 0LL)) {
-        traflog::PcapLog::single_instance().stat_bytes_quota = tmp / (1024 * 1024);
+    if(!settings.exists("certs_ctlog_url")) {
+        auto& ctlog_url = settings.add(
+            "certs_ctlog_url", Setting::TypeString);
+        if(uses_default) {
+            ctlog_url = std::string(DEFAULT_CTLOG_URL);
+        }
+        else {
+            ctlog_url = std::string{};
+        }
     }
+    log.event(INF, "added optional automatic CT log-list source");
     return true;
 }
 
@@ -1459,8 +1477,24 @@ bool CfgFactory::save_upgrade() const {
 
 bool CfgFactory::upgrade_and_save() {
 
-    bool do_save = false;
+    auto& root = cfgapi.getRoot();
+    int cfg_schema = 1000;
+    std::string previous_version = "unknown";
 
+    if(root.exists("*_internal_*")) {
+        auto& internal = root["*_internal_*"];
+        load_if_exists_or_keep(internal, "schema", cfg_schema);
+        load_if_exists_or_keep(internal, "version", previous_version);
+    }
+    // Product identity is informational. Only the schema drives migrations.
+    const bool schema_upgrade = cfg_schema < SCHEMA_VERSION;
+    const bool backup_required = schema_upgrade && !config_file_check_only;
+
+    if(backup_required && !backup_before_upgrade(previous_version)) {
+        throw sx::cfg::CfgTarError("cannot back up configuration before schema upgrade");
+    }
+
+    bool do_save = false;
 
 #if ( not defined USE_EXPERIMENT and defined BUILD_RELEASE )
 
@@ -1481,7 +1515,6 @@ bool CfgFactory::upgrade_and_save() {
 
 #endif
 
-
     if(not cfgapi.getRoot().exists("*_internal_*")) {
 
         // versioning first initialization
@@ -1490,17 +1523,14 @@ bool CfgFactory::upgrade_and_save() {
 
         auto& internal = cfgapi.getRoot()["*_internal_*"];
         auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+        v = sx::status_build::smithproxy_version;
 
         internal.add("schema", Setting::TypeInt) = 1000;
-
     }
 
     auto& internal = cfgapi.getRoot()["*_internal_*"];
 
-
-    int our_schema = SCHEMA_VERSION;
-    int cfg_schema = 1000;
+    const int our_schema = SCHEMA_VERSION;
 
     if(not load_if_exists_or_keep(internal, "schema", cfg_schema)) {
         std::cerr << "schema versioning info not found, assuming 1000\n";
@@ -1520,32 +1550,18 @@ bool CfgFactory::upgrade_and_save() {
             internal["schema"] = SCHEMA_VERSION;
             CfgFactory::get()->schema_version = SCHEMA_VERSION;
 
-
             if(num_touches) {
                 log.event(NOT, "New configuration schema %d", our_schema);
-                do_save = true;
             }
+            // Persist schema-only advances too, even if no setting was added.
+            do_save = true;
         }
     }
 
-
-    if(std::string v1; load_if_exists_or_keep(internal, "version", v1)) {
-
-        if (v1 != SMITH_VERSION) {
-            if(!config_file_check_only && !backup_before_upgrade(v1)) {
-                throw sx::cfg::CfgTarError("cannot back up configuration before upgrade");
-            }
-            upgrade_by_version(v1);
-
-            internal["version"] = SMITH_VERSION;
-            do_save = true;
-        }
-    } else {
-
-        // internal section is there, but version is not... hmm.
-
-        auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+    // Keep existing provenance until a real save; a different build alone must
+    // not rewrite configuration or create another migration backup.
+    if(!internal.exists("version")) {
+        internal.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     }
 
     if(do_save) {
@@ -1554,7 +1570,6 @@ bool CfgFactory::upgrade_and_save() {
 
     return false;
 }
-
 
 bool CfgFactory::load_internal() {
 
@@ -1688,15 +1703,11 @@ bool CfgFactory::load_settings () {
     sx::tp::ThreadPool::collect_tasks_info = collect_val;
 
 
+    // Keep only explicit configuration here. choose_dns_server() provides a
+    // connection-local fallback, which must not become trusted after a save.
+    db_nameservers.clear();
+    ReceiverRedirectMap::instance().map_clear();
     if(cfgapi.getRoot()["settings"].exists("nameservers")) {
-
-        if(!db_nameservers.empty()) {
-            _deb("load_settings: clearing existing entries in: nameservers");
-            db_nameservers.clear();
-        }
-
-        // receiver proxy will use nameservers for redirected ports
-        ReceiverRedirectMap::instance().map_clear();
 
         const int num = cfgapi.getRoot()["settings"]["nameservers"].getLength();
         for(int i = 0; i < num; i++) {
@@ -1741,18 +1752,13 @@ bool CfgFactory::load_settings () {
                     ReceiverRedirectMap::redir_target_t(ns, 53));
             }
         }
-        if(db_nameservers.empty()) {
-            _cri("NO NAMESERVERS set - using defaults (Cloudflare)");
-            AddressInfo ai;
-            ai.family = AF_INET;
-            ai.str_host = "1.1.1.1";
-            ai.port = 53;
-            if(ai.pack()) {
-                db_nameservers.push_back(ai);
-            }
-            Log::get()->events().insert(NOT, "CONFIG: settings.nameservers: empty, using 1.1.1.1");
-        }
     }
+
+    std::set<std::string> resolver_endpoints;
+    for(auto const& nameserver : db_nameservers) {
+        resolver_endpoints.insert(SockOps::ss_str(nameserver.as_ss()));
+    }
+    DNS::get().set_resolvers(std::move(resolver_endpoints));
 
     // Start every load from the historical standalone defaults. A legacy
     // configuration may legitimately omit these optional settings, and a
@@ -1775,14 +1781,17 @@ bool CfgFactory::load_settings () {
         "certs_ca_key_password",
         SSLFactory::factory().certs_password());
 
-    const bool ct_log_loaded = load_if_exists_or_keep(
+    configured_ctlog_file = std::string(DEFAULT_CTLOG_FILE);
+    load_if_exists_or_keep(
         cfgapi.getRoot()["settings"],
         "certs_ctlog",
-        SSLFactory::factory().ctlogfile());
-
-    if(!ct_log_loaded) {
-        SSLFactory::factory().ctlogfile() = "/var/smithproxy/data/ct_log_list.cnf";
-    }
+        configured_ctlog_file);
+    configured_ctlog_url.clear();
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "certs_ctlog_url",
+        configured_ctlog_url);
+    SSLFactory::factory().configure_ctlog_file(configured_ctlog_file);
 
 
     load_if_exists_or_keep(
@@ -5156,7 +5165,7 @@ bool CfgFactory::policy_apply_tls (const std::shared_ptr<ProfileTls> &pt, baseCo
         sslcom->opt.ocsp.stapling_mode = pt->ocsp_stapling_mode;
 
         // certificate transparency
-        sslcom->opt.ct_enable = pt->opt_ct_enable;
+        sslcom->opt.ct_enable = pt->opt_ct_enable && !configured_ctlog_file.empty();
 
         // alpn alpn
         sslcom->opt.alpn_block = pt->opt_alpn_block;
@@ -5195,28 +5204,12 @@ void CfgFactory::cleanup()
 }
 
 
-void CfgFactory::log_version (bool warn_delay)
-{
-    _cri("Starting Smithproxy %s (socle %s)", SMITH_VERSION, SOCLE_VERSION);
-    
-    if(SOCLE_DEVEL || SMITH_DEVEL) {
-        _war("");
-        if(SOCLE_DEVEL) {
-            _war("Socle library version %s (dev)", SOCLE_VERSION);
-        }
+void CfgFactory::log_version() {
+
+    _cri("Starting Smithproxy %s", sx::status_build::smithproxy_version);
 #ifdef SOCLE_MEM_PROFILE
-        _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
+    _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
 #endif
-        if(SMITH_DEVEL) {
-            _war("Smithproxy version %s (dev)", SMITH_VERSION);
-        }        
-        _war("");
-        
-        if(warn_delay) {
-            _war("  ... start will continue in 3 sec.");
-            sleep(3);
-        }
-    }
 }
 
 int CfgFactoryBase::apply_tenant_index(std::string& what, unsigned int const& idx) const {
@@ -7026,7 +7019,7 @@ int save_internal(Config& ex) {
         ex.getRoot().add("*_internal_*", Setting::TypeGroup);
 
     Setting& objects = ex.getRoot()["*_internal_*"];
-    objects.add("version", Setting::TypeString) = SMITH_VERSION;
+    objects.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     objects.add("schema", Setting::TypeInt) = CfgFactory::get()->schema_version;
 
     return 1;
@@ -7072,7 +7065,10 @@ int save_settings(Config& ex) {
         SSLFactory::factory().custom_cert_fallback_dir();
 
     objects.add("certs_ca_key_password", Setting::TypeString) = SSLFactory::factory().certs_password();
-    objects.add("certs_ctlog", Setting::TypeString) = SSLFactory::factory().ctlogfile();
+    objects.add("certs_ctlog", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_file;
+    objects.add("certs_ctlog_url", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_url;
     // Preserve external operating-system trust locations. Product-managed
     // trust below /etc/smithproxy is stored in CFtar and has no path setting.
     const auto& ca_path = CfgFactory::get()->configured_ca_bundle_path;

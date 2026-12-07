@@ -49,59 +49,6 @@
 
 #include <service/core/smithproxy.hpp>
 
-// returns sleep time for the next cleanup
-unsigned int dns_cache_cleanup() {
-
-    logan_lite log = logan_lite("com.dns.cleaner");
-
-    auto& cache = DNS::get_dns_cache();
-    auto lc_ = std::scoped_lock(DNS::get_dns_lock());
-
-    int min_ttl = 300;
-    int processed = 0;
-    int removed = 0;
-
-    for(auto it = cache.cache().begin(); it != cache.cache().end(); ) {
-        processed++;
-
-        _deb("dns_cache_cleanup: %s", it->first.c_str());
-
-        auto ttl = it->second->ptr()->current_ttl().value_or(-1);
-        if(ttl < 0) {
-            _deb("dns_cache_cleanup:     ttl %d -- removing", ttl);
-            it = cache.erase(it);
-            removed++;
-        } else {
-            _deb("dns_cache_cleanup:     ttl %d -- keeping", ttl);
-
-            // find time to sleep for a next call
-            if( ttl < min_ttl) {
-                min_ttl = ttl;
-                _deb("dns_cache_cleanup:     ttl %d -- setting up new minttl", ttl);
-            }
-
-            ++it;
-        }
-
-
-    }
-
-    // cap max waiting time to ~5 minutes
-    if(min_ttl > 300) {
-        min_ttl = 300;
-    }
-
-    auto ret = 10 + min_ttl;
-
-
-    _dia("dns_cache_cleanup: processed %d entries, removed %d, next scan in %ds", processed, removed, ret);
-
-    // wait at least 10 seconds to next laundry
-    return ret;
-}
-
-
-
 struct DNS_Resolver : DNS_Setup {
 
     static inline logan_lite log = logan_lite("com.dns.resolver");
@@ -134,7 +81,7 @@ struct DNS_Resolver : DNS_Setup {
         auto ll_ = std::scoped_lock(DNS::get_dns_lock());
 
         for (auto const& candidate: request_candidates) {
-            auto dns_response = DNS::get_dns_cache().get(candidate);
+            auto dns_response = DNS::get_routing_cache().get(candidate);
             if (dns_response) {
                 const long ttl = (dns_response->loaded_at + dns_response->answers().at(0).ttl_) - ::time(nullptr);
 
@@ -223,7 +170,7 @@ void dns_updater_thread_fn() {
             dns_cache_laundry_delta = 0;
 
             _dia("dns cache laundry executed");
-            dns_cache_laundry_ttl = dns_cache_cleanup();
+            dns_cache_laundry_ttl = DNS::get().cleanup();
             _dia("next dns cache laundry in %ds", dns_cache_laundry_ttl);
         }
 

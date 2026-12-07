@@ -251,7 +251,8 @@ bool flush_capture_writer(socle::traflog::PcapLog& capture) {
 
 std::pair<int, std::string> tshark_quic_stream_data(std::string const& path) {
     std::string const command = "HOME=/tmp tshark -r '" + path
-        + "' -Y 'quic.stream_data' -T fields -e quic.stream_data 2>/dev/null";
+        + "' -d udp.port==0-65535,quic"
+          " -Y 'quic.stream_data' -T fields -e quic.stream_data 2>/dev/null";
     auto* pipe = ::popen(command.c_str(), "r");
     if (!pipe) return {-1, {}};
 

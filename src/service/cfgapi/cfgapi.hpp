@@ -198,7 +198,12 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1057;
+    constexpr static inline const int SCHEMA_VERSION  = 1058;
+
+    static constexpr std::string_view DEFAULT_CTLOG_FILE =
+        "/var/smithproxy/data/ct_log_list.cnf";
+    static constexpr std::string_view DEFAULT_CTLOG_URL =
+        "https://ctlog.smithproxy.org/ct_log_list.cnf";
 
     static inline std::atomic_bool LOAD_ERRORS = false;
     static constexpr std::string_view CT_UNAVAILABLE_WARNING =
@@ -375,6 +380,8 @@ public:
     std::string configured_certs_path;
     std::string configured_ca_bundle_path;
     std::string configured_ca_bundle_file;
+    std::string configured_ctlog_file;
+    std::string configured_ctlog_url;
     std::string dir_msg_templates;
 
     bool config_file_check_only = false;
@@ -657,9 +664,8 @@ public:
     bool upgrade_to_1055();
     bool upgrade_to_1056();
     bool upgrade_to_1057();
+    bool upgrade_to_1058();
 
-    bool upgrade_by_version(std::string const& from);
-    bool upgrade_to_0_9_23();
 
     bool load_internal();
     bool load_settings();
@@ -806,7 +812,7 @@ public:
 
     bool should_redirect (const std::shared_ptr<ProfileTls> &pt, SSLCom *com);
 
-    void log_version (bool warn_delay = true);
+    void log_version();
 
     std::shared_ptr<ProfileContent> policy_prof_content (int index);
     std::shared_ptr<ProfileDetection> policy_prof_detection (int index);

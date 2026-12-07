@@ -1840,7 +1840,7 @@ TEST_F(TLSIntegration, InvalidStapledOcspSignatureFallsBackWhenStaplingIsOptiona
     ASSERT_NE(basic, nullptr);
     const ASN1_OCTET_STRING* signature = OCSP_resp_get0_signature(basic);
     ASSERT_NE(signature, nullptr);
-    ASSERT_GT(ASN1_STRING_length(signature), 0);
+    ASSERT_GT(socle::ossl::asn1_string_length(signature), 0);
     auto* signature_data = const_cast<unsigned char*>(ASN1_STRING_get0_data(signature));
     signature_data[0] ^= 0x01;
     ocsp_response_ptr invalid_response(
@@ -2396,7 +2396,7 @@ TEST_F(TLSIntegration, OCSPRejectsResponseWithWrongSignature) {
     ASSERT_NE(basic, nullptr);
     const ASN1_OCTET_STRING* signature = OCSP_resp_get0_signature(basic);
     ASSERT_NE(signature, nullptr);
-    ASSERT_GT(ASN1_STRING_length(signature), 0);
+    ASSERT_GT(socle::ossl::asn1_string_length(signature), 0);
     auto* signature_data = const_cast<unsigned char*>(ASN1_STRING_get0_data(signature));
     signature_data[0] ^= 0x01;
     ocsp_response_ptr response(

@@ -78,6 +78,7 @@
 #include <display.hpp>
 
 #include <main.hpp>
+#include <status_build_info.hpp>
 
 #include <libconfig.h++>
 
@@ -481,7 +482,7 @@ void prepare_queue_logger(loglevel const& lev) {
     }
 
     Log::get()->level(lev);
-    CfgFactory::get()->log_version(false);  // don't delay, but display warning
+    CfgFactory::get()->log_version();
 }
 
 
@@ -763,7 +764,7 @@ bool raise_limits() {
 void print_help() {
 
     std::cerr << std::endl;
-    std::cerr << "Smithproxy " << SMITH_VERSION << " - copyleft astib@mag0.net" << std::endl;
+    std::cerr << "Smithproxy " << sx::status_build::smithproxy_version << " - copyleft astib@mag0.net" << std::endl;
     std::cerr << std::endl;
     std::cerr << "  Tenant settings (optional):" << std::endl;
     std::cerr << std::endl;
@@ -949,7 +950,7 @@ int main(int argc, char *argv[]) {
                 return EXIT_SUCCESS;
                 
             case 'v':
-                std::cout << SMITH_VERSION << "+" << SOCLE_VERSION << std::endl;
+                std::cout << sx::status_build::smithproxy_version << " (socle " << sx::status_build::socle_commit << ")" << std::endl;
                 return EXIT_SUCCESS;
 
             case option_run_as:
@@ -1529,7 +1530,7 @@ int main(int argc, char *argv[]) {
     // create utility threads
     SmithProxy::instance().create_log_writer_thread();
 
-    Log::get()->events().insert(INF, "Smithproxy %s%s starting", SMITH_VERSION, SMITH_DEVEL > 0 ? "-dev" : "");
+    Log::get()->events().insert(INF, "Smithproxy %s starting", sx::status_build::smithproxy_version);
 
     auto& network_context = sx::net::NetworkCtx::instance();
     network_context.set_event_sink([](bool warning, const std::string& message) {
@@ -1566,7 +1567,7 @@ int main(int argc, char *argv[]) {
         SSLFactory::factory().init();
         start_api();
 
-        _dia("Smithproxy %s (socle %s) starting...", SMITH_VERSION, SOCLE_VERSION);
+        _dia("Smithproxy %s (socle %s) starting...", sx::status_build::smithproxy_version, sx::status_build::socle_commit);
         SmithProxy::instance().run();
         print_stats();
     } else {

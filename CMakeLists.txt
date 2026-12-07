@@ -226,47 +226,8 @@ if(UNIX)
 endif()
 
 
-if(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-    execute_process(
-            COMMAND git rev-parse --abbrev-ref HEAD
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_BRANCH
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-    execute_process(
-            COMMAND git log -1 --format=%h
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_COMMIT_HASH
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-    execute_process(
-            COMMAND git describe --tags --dirty
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_VERSION
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-else(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-    set(SX_GIT_BRANCH "")
-    set(SX_GIT_COMMIT_HASH "")
-    set(SX_GIT_VERSION "")
-
-endif(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-
-message(STATUS "Git current smithproxy branch: ${SX_GIT_BRANCH}")
-message(STATUS "Git commit smithproxy hash: ${SX_GIT_COMMIT_HASH}")
-message(STATUS "Git commit smithproxy version: ${SX_GIT_VERSION}")
-
 include(${PROJECT_SOURCE_DIR}/cmake/DependencyInfo.cmake)
 
-message(STATUS "Generating smithproxy_version.h")
-
-configure_file(
-        ${PROJECT_SOURCE_DIR}/src/smithproxy_version.h.in
-        ${PROJECT_SOURCE_DIR}/src/smithproxy_version.h
-)
 message(STATUS "compiler flags: ${CMAKE_CXX_FLAGS}")
 message(STATUS "compiler debug flags: ${CMAKE_CXX_FLAGS_DEBUG}")
 
@@ -460,6 +421,8 @@ add_executable(smithproxy
         src/service/dnsupd/smithdnsupd.cpp
         src/service/core/smithproxy.hpp
         src/service/core/smithproxy.cpp
+        src/service/ctlog.cpp
+        src/service/file_download.cpp
         src/service/core/smithproxy_objapi.hpp
         src/service/core/smithproxy_objapi.cpp
         src/service/core/sessionlist.hpp
@@ -532,11 +495,15 @@ add_executable(smithproxy
         src/proxy/filters/access_filter.cpp
 )
 
+# Also generate during configuration for consumers other than the main target.
+set(SOURCE_DIR "${PROJECT_SOURCE_DIR}")
+set(OUTPUT_FILE "${PROJECT_BINARY_DIR}/generated/status_build_info.hpp")
+include("${PROJECT_SOURCE_DIR}/cmake/StatusVersion.cmake")
+
 add_custom_target(smithproxy-status-version
         COMMAND ${CMAKE_COMMAND}
             "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
             "-DOUTPUT_FILE=${PROJECT_BINARY_DIR}/generated/status_build_info.hpp"
-            "-DBUILD_CONFIG=$<CONFIG>"
             -P "${PROJECT_SOURCE_DIR}/cmake/StatusVersion.cmake"
         BYPRODUCTS "${PROJECT_BINARY_DIR}/generated/status_build_info.hpp"
         VERBATIM)
@@ -687,6 +654,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/netservice.cpp
                 src/service/network_context.cpp
                 src/service/core/authpam.cpp
+                src/service/ctlog.cpp
 
                 tests/unit/utils/str_test.cpp
                 tests/unit/utils/fs_test.cpp
@@ -776,6 +744,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/cfgapi/cfgvalue.cpp
                 tests/unit/service/cfgapi/cfgvalue_tests.cpp
                 tests/unit/service/cfgapi/capture_quota_tests.cpp
+                tests/unit/service/ctlog_tests.cpp
                 tests/unit/service/cfgapi/cfg_serialization_tests.cpp
                 tests/unit/service/cfgapi/tls_ca_config_tests.cpp
                 src/service/cfgapi/cfg_lease.cpp
@@ -871,6 +840,18 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 sxcftar::sxcftar gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
                 nlohmann_json::nlohmann_json pthread curl crypto ssl)
         add_test(NAME unit.webhook_lifetime COMMAND sx_gtests_webhook_lifetime)
+
+        add_executable(sx_gtests_file_download
+                tests/unit/service/file_download_tests.cpp
+                src/service/file_download.cpp
+                src/service/http/request.cpp)
+        target_compile_options(sx_gtests_file_download PRIVATE
+                -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
+        target_link_libraries(sx_gtests_file_download PRIVATE
+                gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
+                pthread curl crypto ssl)
+        add_test(NAME unit.file_download COMMAND sx_gtests_file_download)
+        set_tests_properties(unit.file_download PROPERTIES LABELS "native;unit" TIMEOUT 15)
 
         add_executable(sx_gtests_http1
                 tests/unit/proxy/connection_start_test.cpp
@@ -985,7 +966,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_atomic_json PRIVATE
                 gtest gtest_main nlohmann_json::nlohmann_json pthread)
         target_link_options(sx_gtests_atomic_json PRIVATE
-                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename)
+                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename
+                -Wl,--wrap=lstat -Wl,--wrap=fstat -Wl,--wrap=fchown)
 
         add_executable(custom_cert_fallback_tests tests/tls/custom_cert_fallback_tests.cpp)
         target_link_libraries(custom_cert_fallback_tests gtest gtest_main socle_lib pthread crypto ssl)
@@ -1139,7 +1121,23 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
         if(BUILD_TESTING)
             add_test(NAME unit.core COMMAND sx_gtests
-                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*)
+                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*:ResolverSetTest.*:DnsCacheTrust.*:OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            # Keep certificate parsing and identity regressions visible in native/full.
+            add_test(NAME unit.crypto COMMAND sx_gtests
+                    --gtest_filter=OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            set_tests_properties(unit.crypto PROPERTIES
+                    LABELS "native;unit;crypto"
+                    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120)
+            # Separate processes give Full P8 independent scheduling slots;
+            # these loopback-only cases bind ephemeral ports and share no fixtures.
+            add_test(NAME unit.dns_resolvers COMMAND sx_gtests
+                    --gtest_filter=ResolverSetTest.*)
+            add_test(NAME integration.dns_cache COMMAND sx_gtests
+                    --gtest_filter=DnsCacheTrust.*)
+            set_tests_properties(unit.dns_resolvers PROPERTIES
+                    LABELS "native;unit;dns;security" TIMEOUT 30)
+            set_tests_properties(integration.dns_cache PROPERTIES
+                    LABELS "native;integration;dns;security" TIMEOUT 60)
             add_test(NAME unit.listener_lifecycle COMMAND sx_gtests
                     --gtest_filter=Libcli2.*Confirmation*:ConfigCli2Test.*Confirmation*:CfgValue.CopyAssignment*:CfgValue.LiveListenerMetadata*:CfgValue.LiveWorkerMetadata*:LiveListenerLifecycle.*:ThreadedWorkerLifecycle.*:QuicListenerService.*Drain*)
             # Mandatory regression for CLI log-target churn. Keep this named
@@ -1482,7 +1480,11 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         integration.public_unix_cli integration.main_process integration.redirect integration.wireshark_spq1
                         PROPERTIES LABELS "native;integration")
                 set_tests_properties(unit.logging_concurrency PROPERTIES LABELS "native;unit" TIMEOUT 30)
-                set_tests_properties(stress.httpconnect PROPERTIES LABELS "native;integration;stress")
+                # This test already creates its own concurrent load and starts
+                # a full proxy instance. Keep unrelated process tests from
+                # perturbing its startup and shutdown timing.
+                set_tests_properties(stress.httpconnect PROPERTIES
+                        LABELS "native;integration;stress" RUN_SERIAL TRUE)
                 set_tests_properties(
                         integration.httpconnect stress.httpconnect integration.starttls_socks integration.socks5_udp integration.core-api integration.http_api_no_gui integration.http_api_no_api
                         integration.main_process integration.redirect PROPERTIES TIMEOUT 120)
