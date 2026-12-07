@@ -82,8 +82,10 @@ ResourceWriteResult CfgResourceWriter::transform(
     }
 
     try {
+        // The active generation is already loaded into memory. read_archive()
+        // requires source metadata, so identify it as a non-filesystem path.
         const auto archive = CfgArchive::read_archive(
-            smithproxy_schema(), "active.cftar", current);
+            smithproxy_schema(), "<active file path>", current);
         std::optional<std::string> current_content;
         if(archive.archive().contains(path)) current_content = archive.archive().at(path).data;
 
