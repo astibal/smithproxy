@@ -40,7 +40,7 @@ struct LoginResult {
 
 // Authenticates one management login from the supplied transport source.
 // Managed administrators take precedence; PAM is considered only when the
-// managed store is not configured. The result also carries throttle timing
+// requested name has no managed record. The result also carries throttle timing
 // and the identity metadata needed to create a management session.
 LoginResult authenticate(
     std::string_view source,

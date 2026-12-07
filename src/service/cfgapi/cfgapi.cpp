@@ -358,11 +358,9 @@ bool CfgFactory::ensure_admin_config() {
 sx::admin::AuthenticationStatus CfgFactory::authenticate_administrator(
     std::string_view name, std::string_view password) {
     auto factory = get();
-    // Legacy non-CFtar deployments have no managed administrator store. Keep
-    // their existing PAM path available after an upgrade; a native archive
-    // that exists but cannot be parsed still fails closed inside ConfigStore.
-    if(!factory->using_native_archive())
-        return sx::admin::AuthenticationStatus::pam_managed;
+    // Administrator authentication is available only after startup has
+    // activated the native archive and prepared admin.cfg. ConfigStore fails
+    // closed if that invariant is ever violated at runtime.
     sx::admin::ConfigStore store({
         *board(), *write_gate(), lock(), factory->archive_storage_,
     });
