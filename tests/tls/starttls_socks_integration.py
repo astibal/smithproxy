@@ -373,7 +373,9 @@ def run(args):
             config.write_text(text)
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--debug"],
+            [str(executable), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=worktree,
             env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},
             stdout=subprocess.PIPE,

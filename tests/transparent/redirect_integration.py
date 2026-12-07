@@ -333,7 +333,6 @@ def _run_case(binary: Path, source: Path, runtime: Path, tls: bool,
                         early_origin_data=early_origin_data)
     origin.start()
     redirect_port = free_port()
-    cli_port = free_port()
     base_port = redirect_port - 1000
     if base_port <= 1024:
         raise AssertionError(f"unsuitable generated redirect port: {redirect_port}")
@@ -394,10 +393,6 @@ def _run_case(binary: Path, source: Path, runtime: Path, tls: bool,
         ("failed_certcheck_override", "TRUE;" if override_scope else "FALSE;"),
     ):
         text = replace_setting(text, name, value)
-    text, cli_count = re.subn(
-        r"(?m)^(\s*port\s*=\s*)50000;", rf"\g<1>{cli_port};", text, count=1)
-    if cli_count != 1:
-        raise AssertionError("CLI port setting not found")
     text = text.replace('dir = "/var/smithproxy/data"', f'dir = "{capture_dir}"', 1)
     text = text.replace("write_payload = FALSE;", "write_payload = TRUE;", 1)
     text, content_count = re.subn(
@@ -446,7 +441,9 @@ def _run_case(binary: Path, source: Path, runtime: Path, tls: bool,
 
     env = {**os.environ, "SMITHPROXY_PID_FILE": str(runtime / f"redirect-{case_name}.pid")}
     process = subprocess.Popen(
-        [str(binary), "--dump", "--config-file", str(config)], env=env,
+        [str(binary), "--dump", "--config-file", str(config),
+         "--admin-auth-socket", str(runtime / f"admin-auth-{case_name}.sock"),
+         "--cli-socket", str(runtime / f"cli-{case_name}.sock")], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         deadline = time.monotonic() + 20

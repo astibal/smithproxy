@@ -79,6 +79,7 @@ def run(args: argparse.Namespace) -> None:
         runtime = Path(temp)
         config = runtime / "smithproxy.cfg"
         cli_socket = runtime / "cli.sock"
+        auth_socket = runtime / "admin-auth.sock"
         make_config(
             source / "etc/smithproxy.cfg",
             config,
@@ -89,6 +90,7 @@ def run(args: argparse.Namespace) -> None:
 
         process = subprocess.Popen(
             [str(executable), "--config-file", str(config),
+             "--admin-auth-socket", str(auth_socket),
              "--cli-socket", str(cli_socket)],
             cwd=source,
             env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},

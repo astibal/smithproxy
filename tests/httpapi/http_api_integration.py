@@ -234,7 +234,9 @@ def run(args):
         origin_port = origin.getsockname()[1]
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--diagnose"],
+            [str(executable), "--config-file", str(config), "--diagnose",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=source,
             env={**os.environ,
                  "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid"),

@@ -310,7 +310,9 @@ def run(args):
                     listener_port)
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--debug"],
+            [str(executable), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=worktree,
             env=process_env(runtime),
             stdout=subprocess.PIPE,
@@ -413,7 +415,9 @@ def run(args):
             "extended_local_destination_protection = FALSE;",
             "extended_local_destination_protection = TRUE;", 1))
         protected_process = subprocess.Popen(
-            [str(executable), "--config-file", str(protected_config), "--debug"],
+            [str(executable), "--config-file", str(protected_config), "--debug",
+             "--admin-auth-socket", str(runtime / "protected-admin-auth.sock"),
+             "--cli-socket", str(runtime / "protected-cli.sock")],
             cwd=worktree,
             env=process_env(runtime, "smithproxy-protected.pid"),
             stdout=subprocess.PIPE,
@@ -447,7 +451,9 @@ def run(args):
         make_config(worktree / "etc/smithproxy.cfg", reject_config, worktree, runtime,
                     reject_listener_port, reject_tcp=True)
         reject_process = subprocess.Popen(
-            [str(executable), "--config-file", str(reject_config), "--debug"],
+            [str(executable), "--config-file", str(reject_config), "--debug",
+             "--admin-auth-socket", str(runtime / "reject-admin-auth.sock"),
+             "--cli-socket", str(runtime / "reject-cli.sock")],
             cwd=worktree,
             env=process_env(runtime, "smithproxy-reject.pid"),
             stdout=subprocess.PIPE,

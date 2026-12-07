@@ -60,6 +60,7 @@ def run(args):
         runtime_key = runtime / "gui-api.key"
         process = subprocess.Popen(
             [str(executable), "--config-file", str(config), "--no-api",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
              "--cli-socket", str(cli_socket)],
             cwd=source,
             env={

@@ -21,6 +21,9 @@ import threading
 import time
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'cli'))
+from authenticated_cli import AuthenticatedCli
+
 
 # The H3 metadata case uses a responding origin; revalidation uses held streams.
 selected = os.environ.get('REVALIDATION_CASES', '').split(',')
@@ -164,6 +167,10 @@ threading.Thread(target=hooks.serve_forever, daemon=True).start()
 origin = subprocess.Popen(['unshare', '-n', sys.executable, __file__, 'origin', str(root)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 proxy = None
+socket_prefix = pathlib.Path('/tmp') / f'sx-rv-{os.getpid()}'
+auth_socket = socket_prefix.with_name(socket_prefix.name + '-auth.sock')
+cli_socket = socket_prefix.with_name(socket_prefix.name + '-cli.sock')
+cli_session = None
 try:
     pid = int(origin.stdout.readline())
     for name, peer, address in [('rv-a', 'rv-ap', '192.0.2.1/30'), ('rv-b', 'rv-bp', '198.51.100.1/30')]:
@@ -195,21 +202,11 @@ try:
     def sessions(**params):
         return api('diag/proxy/session/list', params)
     def cli(command):
-        with socket.create_connection(('127.0.0.1', 50000), timeout=5) as connection:
-            def prompt():
-                data = b''
-                while True:
-                    data += connection.recv(65536)
-                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
-                    if re.search(rb"smithpr[^\r\n]*[>#] $", plain):
-                        return plain.decode(errors='replace')
-            prompt()
-            connection.sendall(b'enable\r\n'); prompt()
-            result = ''
-            for line in command.splitlines():
-                connection.sendall(line.encode() + b'\r\n')
-                result += prompt()
-            return result
+        global cli_session
+        if cli_session is None:
+            cli_session = AuthenticatedCli(
+                binary.with_name('smithproxy-cli'), auth_socket, cli_socket)
+        return ''.join(cli_session.command(line) for line in command.splitlines())
     def route(family, dev, unknown=False):
         target, gateway = ('203.0.113.10/32', '192.0.2.2' if dev == 'rv-a' else '198.51.100.2') if family == 4 else (
             '2001:db8:ff::10/128', '2001:db8:1::2' if dev == 'rv-a' else '2001:db8:2::2')
@@ -311,8 +308,10 @@ try:
                 str(binary),
                 '--no-pidfile',
                 '--diagnose',
+                '--admin-auth-socket',
+                str(auth_socket),
                 '--cli-socket',
-                str(pathlib.Path('/tmp') / f'smithproxy-cli-{root.name}-{os.getpid()}.sock'),
+                str(cli_socket),
                 '-c',
                 str(cfg),
             ], stdout=log, stderr=subprocess.STDOUT)
@@ -329,6 +328,9 @@ try:
                 else:
                     from quic_revalidation_peer import run_case
                 run_case(root, proxy, Hooks, cfg, eventually, run, sessions, cli)
+                if cli_session is not None:
+                    cli_session.close()
+                    cli_session = None
                 proxy.terminate(); proxy.wait(timeout=15); proxy = None
                 results.append({'case': label, 'result': 'PASS'})
                 (root / 'results.json').write_text(json.dumps(results, indent=2))
@@ -360,7 +362,9 @@ try:
             started_ids = {e['id'] for e in starts}
             assert not [e for e in Hooks.snapshot() if e.get('action') == 'connection-stop']
             if label == 'settings-fail-open-drop':
-                response = cli('configure terminal\nedit settings\nset policy_fail_open false\nend')
+                response = cli(
+                    'configure terminal\nedit settings\n'
+                    'set policy_fail_open false\nend\nend')
                 (root / 'settings-apply.txt').write_text(response)
             elif label in ('role-reload-drop', 'policy-reload-drop', 'tls-policy-reload-drop'):
                 changed = (text.replace('role = "Outside";', 'role = "Blocked";', 1)
@@ -458,11 +462,19 @@ try:
                 assert all(int(item[1]) == 0 for item in summaries), summaries
             connection.close()
             if udp: udp.close()
+            if cli_session is not None:
+                cli_session.close()
+                cli_session = None
             proxy.terminate(); proxy.wait(timeout=15); proxy = None
         results.append({'case': label, 'result': 'PASS'})
         print(label, 'PASS', flush=True)
         (root / 'results.json').write_text(json.dumps(results, indent=2))
 finally:
+    if cli_session is not None:
+        cli_session.close()
+        cli_session = None
+    auth_socket.unlink(missing_ok=True)
+    cli_socket.unlink(missing_ok=True)
     if proxy:
         (root / f'{label}-failure-webhooks.json').write_text(json.dumps(Hooks.snapshot(), indent=2))
         proxy.terminate()

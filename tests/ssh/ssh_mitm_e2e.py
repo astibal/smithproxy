@@ -18,11 +18,15 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 import paramiko
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
+from authenticated_cli import AuthenticatedCli
 
 
 USER = "smithproxy-e2e"
@@ -360,55 +364,24 @@ def wait_for_port(process: subprocess.Popen[str], port: int) -> None:
     raise AssertionError("Smithproxy SOCKS port did not open")
 
 
-def enable_ssh_debug(port: int) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as cli:
-        cli.settimeout(0.2)
-        time.sleep(0.1)
-        try:
-            cli.recv(65536)
-        except TimeoutError:
-            pass
-        for command in ("enable", "debug proxy 8",
-                        "debug set com.ssh 8",
-                        "debug set com.ssh.shell 8", "debug set com.ssh.exec 8",
-                        "show config ssh_profiles", "diag proxy policy list"):
-            cli.sendall(command.encode() + b"\r\n")
-            time.sleep(0.1)
-            try:
-                response = cli.recv(65536)
-            except TimeoutError:
-                response = b""
-            if command.startswith("debug set") and b"debug level:" not in response:
-                raise AssertionError(f"CLI failed to enable {command!r}: {response!r}")
-            if command.startswith("show ") or command.startswith("diag "):
-                print(f"--- {command} ---\n{response.decode('utf-8', 'replace')}", flush=True)
+def enable_ssh_debug(cli: AuthenticatedCli) -> None:
+    for command in ("debug proxy 8", "debug set com.ssh 8",
+                    "debug set com.ssh.shell 8", "debug set com.ssh.exec 8",
+                    "show config ssh_profiles", "diag proxy policy list"):
+        response = cli.command(command)
+        if command.startswith("debug set") and "debug level:" not in response:
+            raise AssertionError(f"CLI failed to enable {command!r}: {response!r}")
+        if command.startswith("show ") or command.startswith("diag "):
+            print(f"--- {command} ---\n{response}", flush=True)
 
 
-def print_session_list(port: int) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as cli:
-        cli.settimeout(0.3)
-        time.sleep(0.1)
-        try:
-            cli.recv(65536)
-        except TimeoutError:
-            pass
-        cli.sendall(b"enable\r\n")
-        time.sleep(0.1)
-        try:
-            cli.recv(65536)
-        except TimeoutError:
-            pass
-        cli.sendall(b"diag proxy session ssh-info 8\r\n")
-        time.sleep(0.3)
-        try:
-            response = cli.recv(65536)
-        except TimeoutError:
-            response = b""
-        print(f"--- session list ---\n{response.decode('utf-8', 'replace')}", flush=True)
-        for marker in (b"ssh:channels", b"stream: profile=e2e",
-                       b"client_banner=", b"server_banner=", b"channels="):
-            if marker not in response:
-                raise AssertionError(f"SSH session diagnostics missing {marker!r}")
+def print_session_list(cli: AuthenticatedCli) -> None:
+    response = cli.command("diag proxy session ssh-info 8")
+    print(f"--- session list ---\n{response}", flush=True)
+    for marker in ("ssh:channels", "stream: profile=e2e",
+                   "client_banner=", "server_banner=", "channels="):
+        if marker not in response:
+            raise AssertionError(f"SSH session diagnostics missing {marker!r}")
 
 
 def assert_capture_annotations(capture_dir: Path, expected: tuple[bytes, ...]) -> None:
@@ -463,7 +436,8 @@ def main() -> None:
         echo_listener.listen(1)
         echo_port = int(echo_listener.getsockname()[1])
         socks_port = free_port()
-        cli_port = free_port()
+        auth_socket = tmp / "admin-auth.sock"
+        cli_socket = tmp / "cli.sock"
 
         config = tmp / "smithproxy.cfg"
         shutil.copyfile(source / "etc/smithproxy.cfg", config)
@@ -492,7 +466,6 @@ def main() -> None:
         text = text.replace(
             "settings = {",
             f'settings = {{\n    accept_api = FALSE;\n    socks_port = "{socks_port}";', 1)
-        text = re.sub(r"(?m)^(\s*port\s*=\s*)50000;", rf"\g<1>{cli_port};", text, count=1)
         text = re.sub(
             r"ssh_profiles\s*=\s*\{\s*\}",
             f'ssh_profiles = {{ e2e = {{ host_key = "{mitm_key}"; '
@@ -563,11 +536,19 @@ def main() -> None:
         env["SMITHPROXY_PID_FILE"] = str(tmp / "smithproxy.pid")
         process_output = (tmp / "smithproxy.out").open("w+")
         process = subprocess.Popen(
-            [str(args.binary.resolve()), "--config-file", str(config), "--debug"],
+            [str(args.binary.resolve()), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(auth_socket),
+             "--cli-socket", str(cli_socket)],
             env=env, stdout=process_output, stderr=subprocess.STDOUT, text=True)
+        cli = None
         try:
-            wait_for_port(process, cli_port)
-            enable_ssh_debug(cli_port)
+            wait_for_port(process, socks_port)
+            cli = AuthenticatedCli(
+                args.binary.resolve().with_name("smithproxy-cli"),
+                auth_socket,
+                cli_socket,
+            )
+            enable_ssh_debug(cli)
             client_socket = socks_connect(socks_port, server_port)
             client = paramiko.Transport(client_socket)
             client.start_client(timeout=15)
@@ -735,7 +716,7 @@ def main() -> None:
             x11_feature_channel.close()
             agent_feature_channel.close()
             time.sleep(1)
-            print_session_list(cli_port)
+            print_session_list(cli)
             client.close()
             client_socket.close()
             server_thread.join(15)
@@ -796,6 +777,8 @@ def main() -> None:
             print(process_output.read())
             raise
         finally:
+            if cli is not None:
+                cli.close()
             listener.close()
             echo_listener.close()
             if process.poll() is None:

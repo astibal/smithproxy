@@ -86,7 +86,9 @@ def run(args: argparse.Namespace) -> None:
         with log_path.open("w+") as log:
             process = subprocess.Popen(
                 [str(binary), "--no-pidfile", "--no-gui", "--no-api",
-                 "-c", str(archive)],
+                 "-c", str(archive),
+                 "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+                 "--cli-socket", str(runtime / "cli.sock")],
                 cwd=runtime,
                 env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "proxy.pid")},
                 stdout=log,

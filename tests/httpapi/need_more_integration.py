@@ -157,7 +157,7 @@ def main():
         thread.start()
         port = free_port()
         config = runtime / 'smithproxy.cfg'
-        make_config(source / 'etc/smithproxy.cfg', config, source, runtime, port, free_port())
+        make_config(source / 'etc/smithproxy.cfg', config, source, runtime, port)
         text = config.read_text().replace('settings = {',
             'settings = {\n webhook = { enabled = true; tls_verify = false; '
             f'url = "http://127.0.0.1:{server.server_port}/"; '
@@ -180,7 +180,13 @@ def main():
         allow_api_header = TRUE; port = {api_port}; pam_login = FALSE; }};''', 1)
         config.write_text(text)
         log = open(runtime / 'stdout.log', 'w+')
-        process = subprocess.Popen([str(args.smithproxy.resolve()), '--config-file', str(config), '--diagnose'],
+        process = subprocess.Popen([
+            str(args.smithproxy.resolve()),
+            '--config-file', str(config),
+            '--admin-auth-socket', str(runtime / 'admin-auth.sock'),
+            '--cli-socket', str(runtime / 'cli.sock'),
+            '--diagnose',
+        ],
             cwd=source, stdout=log, stderr=subprocess.STDOUT,
             env={**os.environ, 'SMITHPROXY_PID_FILE': str(runtime / 'proxy.pid')})
 

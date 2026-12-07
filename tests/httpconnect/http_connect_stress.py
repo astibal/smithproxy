@@ -122,9 +122,11 @@ def run(args):
         listener_port = integration.free_port()
         integration.make_config(
             worktree / "etc/smithproxy.cfg", config, worktree, runtime,
-            listener_port, integration.free_port())
+            listener_port)
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--debug"],
+            [str(executable), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=worktree, env=integration.process_env(runtime),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:

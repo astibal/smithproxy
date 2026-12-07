@@ -66,7 +66,11 @@ def inside(build, root):
 
     def boot(label, tenant_name='blue'):
         with (root / f'{label}.log').open('w+') as log:
-            process = subprocess.Popen([binary, '--no-pidfile', '--tenant-name', tenant_name],
+            process = subprocess.Popen([
+                binary, '--no-pidfile', '--tenant-name', tenant_name,
+                '--admin-auth-socket', str(root / f'{tenant_name}-admin-auth.sock'),
+                '--cli-socket', str(root / f'{tenant_name}-cli.sock'),
+            ],
                 cwd=root, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                 env={**os.environ, 'SMITHPROXY_PID_FILE': str(root / 'proxy.pid')})
             try:
