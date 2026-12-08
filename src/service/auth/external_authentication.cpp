@@ -113,6 +113,15 @@ void publish_management_api_credentials(
     sx::webserver::HttpSessions::replace_gui_runtime_keys(std::move(accepted));
 }
 
+void publish_gateway_credentials(const RuntimeCredentialSnapshot& snapshot) {
+
+    sx::webserver::HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = snapshot.current;
+    generation.previous = snapshot.previous;
+    generation.previous_valid_until = snapshot.previous_valid_until;
+    sx::webserver::HttpSessions::replace_gateway_credentials(std::move(generation));
+}
+
 void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
     const char* override_path = std::getenv("SMITHPROXY_GUI_RUNTIME_KEY_FILE");
     if(!override_path) override_path = std::getenv("SMITHPROXY_ADMIN_API_KEY_FILE");
@@ -168,7 +177,7 @@ public:
             report_runtime_credential),
         gateway_credential_(
             policy_.runtime_credentials.gateway,
-            [](const RuntimeCredentialSnapshot&) {},
+            publish_gateway_credentials,
             report_runtime_credential),
         admin_auth_socket_(
             policy_.admin_socket_path,

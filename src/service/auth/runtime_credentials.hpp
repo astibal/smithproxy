@@ -30,6 +30,10 @@ struct RuntimeCredentialSpec {
 struct RuntimeCredentialSnapshot {
     std::optional<std::string> current;
     std::optional<std::string> previous;
+    // The previous generation is accepted only until this absolute deadline.
+    // Consumers that authorize requests must enforce it at request time rather
+    // than relying solely on periodic credential reconciliation.
+    std::optional<std::chrono::system_clock::time_point> previous_valid_until;
 };
 
 struct GuiRuntimeCredentialPolicy {
@@ -93,6 +97,8 @@ private:
     bool boot_reconciled_ {false};
     std::optional<std::string> active_current_;
     std::optional<std::chrono::system_clock::time_point> active_modified_;
+    std::optional<std::string> active_previous_;
+    std::optional<std::chrono::system_clock::time_point> previous_valid_until_;
 };
 
 } // namespace sx::auth

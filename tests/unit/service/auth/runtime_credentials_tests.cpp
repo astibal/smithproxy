@@ -119,9 +119,34 @@ TEST_F(RuntimeCredentialsTest, RemovesPreviousAfterOverlap) {
     sx::auth::RuntimeCredentialPair pair(
         policy, [&published](const auto& snapshot) { published = snapshot; });
 
-    ASSERT_TRUE(pair.reconcile(std::chrono::system_clock::now() + std::chrono::hours(2)));
+    const auto initial = std::chrono::system_clock::now();
+    ASSERT_TRUE(pair.reconcile(initial));
+    ASSERT_TRUE(published.previous);
+    ASSERT_TRUE(pair.reconcile(initial + std::chrono::hours(2)));
     EXPECT_FALSE(published.previous);
     EXPECT_FALSE(std::filesystem::exists(policy.previous_path));
+}
+
+TEST_F(RuntimeCredentialsTest, ReconciliationDoesNotRefreshPreviousDeadline) {
+    const auto policy = spec();
+    const auto generation_time = std::chrono::system_clock::now();
+    write(policy.current_path, std::string(64U, 'f'));
+    write(policy.previous_path, std::string(64U, 'g'));
+    set_modified_time(policy.previous_path, generation_time);
+
+    sx::auth::RuntimeCredentialSnapshot published;
+    sx::auth::RuntimeCredentialPair pair(
+        policy, [&published](const auto& snapshot) { published = snapshot; });
+
+    ASSERT_TRUE(pair.reconcile(generation_time + std::chrono::minutes(10)));
+    ASSERT_TRUE(published.previous_valid_until);
+    const auto original_deadline = *published.previous_valid_until;
+
+    // Changing only filesystem metadata must not create a fresh overlap.
+    set_modified_time(policy.previous_path, generation_time + std::chrono::minutes(19));
+    ASSERT_TRUE(pair.reconcile(generation_time + std::chrono::minutes(20)));
+    ASSERT_TRUE(published.previous_valid_until);
+    EXPECT_EQ(*published.previous_valid_until, original_deadline);
 }
 
 TEST_F(RuntimeCredentialsTest, ChangesCurrentCredentialOnSchedule) {
@@ -216,7 +241,7 @@ TEST_F(RuntimeCredentialsTest, RejectsUnsafeParentWithoutChangingItsMode) {
     policy.current_path = shared / "current.key";
     policy.previous_path = shared / "previous.key";
     sx::auth::RuntimeCredentialSnapshot published{
-        std::string(64U, 'o'), std::string(64U, 'p')};
+        std::string(64U, 'o'), std::string(64U, 'p'), std::nullopt};
     sx::auth::RuntimeCredentialPair pair(
         policy, [&published](const auto& snapshot) { published = snapshot; });
 
@@ -256,7 +281,7 @@ TEST_F(RuntimeCredentialsTest, DisabledCredentialRemovesPublishedGenerations) {
     write(policy.previous_path, std::string(64U, 'i'));
     policy.enabled = false;
     sx::auth::RuntimeCredentialSnapshot published{
-        std::string(64U, 'h'), std::string(64U, 'i')};
+        std::string(64U, 'h'), std::string(64U, 'i'), std::nullopt};
     sx::auth::RuntimeCredentialPair pair(
         policy, [&published](const auto& snapshot) { published = snapshot; });
 

@@ -31,6 +31,229 @@ namespace sx::webserver {
 
             return "<unknown>";
         }
+
+        namespace {
+
+            using SessionCredentials = std::pair<std::string, std::string>;
+
+            std::optional<std::string> connection_value(
+                MHD_Connection* connection,
+                MHD_ValueKind kind,
+                const char* name) {
+
+                const auto* value = MHD_lookup_connection_value(connection, kind, name);
+                if(!value) return std::nullopt;
+                return std::string(value);
+            }
+
+            std::optional<std::string> nonempty_connection_value(
+                MHD_Connection* connection,
+                MHD_ValueKind kind,
+                const char* name) {
+
+                auto value = connection_value(connection, kind, name);
+                if(!value || value->empty()) return std::nullopt;
+                return value;
+            }
+
+            // Validates a browser session without letting failed CSRF checks
+            // refresh any privileged capability lifetime.
+            bool session_has_access(
+                Access access,
+                const std::string& key,
+                const std::string& token) {
+
+                switch(access) {
+                    case Access::authenticated:
+                        return HttpSessions::validate_tokens(key, token);
+                    case Access::standard:
+                        return HttpSessions::validate_standard_tokens(key, token);
+                    case Access::administrator:
+                        return HttpSessions::validate_admin_tokens(key, token);
+                    case Access::archive:
+                        return HttpSessions::validate_archive_tokens(key, token);
+                }
+                return false;
+            }
+
+            // Header API keys carry capabilities directly and establish a
+            // credential-class identity rather than a browser principal.
+            bool api_key_has_access(Access access, const std::string& key) {
+
+                switch(access) {
+                    case Access::authenticated:
+                        return HttpSessions::has_any_key(key);
+                    case Access::standard:
+                        return HttpSessions::has_standard_key(key);
+                    case Access::administrator:
+                        return HttpSessions::has_gui_runtime_key(key);
+                    case Access::archive:
+                        return HttpSessions::has_archive_key(key);
+                }
+                return false;
+            }
+
+            // Extracts the browser session and its matching CSRF proof. Unsafe
+            // methods require an explicit header even when a CSRF cookie exists.
+            std::optional<SessionCredentials> browser_session_credentials(
+                MHD_Connection* connection,
+                std::string_view method) {
+
+                const auto auth_cookie = nonempty_connection_value(
+                    connection,
+                    MHD_COOKIE_KIND,
+                    HttpSessions::COOKIE_AUTH_TOKEN);
+                if(!auth_cookie) return std::nullopt;
+
+                std::string token_cookie_name("__Host-");
+                token_cookie_name += HttpSessions::HEADER_CSRF_TOKEN;
+                auto token_cookie = nonempty_connection_value(
+                    connection,
+                    MHD_COOKIE_KIND,
+                    token_cookie_name.c_str());
+                const auto token_header = nonempty_connection_value(
+                    connection,
+                    MHD_HEADER_KIND,
+                    HttpSessions::HEADER_CSRF_TOKEN);
+
+                const bool csrf_required = request_requires_csrf_header(method);
+                if(csrf_required && !token_header) return std::nullopt;
+
+                if(token_header) {
+                    const bool mismatched_csrf = token_cookie &&
+                        *token_cookie != *token_header;
+                    if(mismatched_csrf) return std::nullopt;
+                    token_cookie = token_header;
+                }
+                if(!token_cookie) return std::nullopt;
+
+                return SessionCredentials{*auth_cookie, *token_cookie};
+            }
+
+            std::optional<Actor> authenticate_session(
+                MHD_Connection* connection,
+                Access required_access,
+                const SessionCredentials& credentials) {
+
+                const auto& [key, token] = credentials;
+                if(session_has_access(required_access, key, token)) {
+                    return session_actor(key);
+                }
+
+                Log::get()->events().insert(
+                    ERR,
+                    "unauthorized API access attempt using tokens from %s",
+                    client_address(connection).c_str());
+                return std::nullopt;
+            }
+
+            std::optional<Actor> authenticate_api_key(
+                MHD_Connection* connection,
+                Access required_access,
+                const std::string& key) {
+
+                if(api_key_has_access(required_access, key)) {
+                    return api_key_actor();
+                }
+
+                Log::get()->events().insert(
+                    ERR,
+                    "unauthorized API access attempt using API key header from %s",
+                    client_address(connection).c_str());
+                return std::nullopt;
+            }
+
+            std::optional<Actor> authenticate_request_body(
+                MHD_Connection* connection,
+                std::string_view request,
+                Access required_access) {
+
+                try {
+                    const auto document = json::parse(
+                        request.begin(), request.end());
+                    const auto key = document[HttpSessions::ATT_AUTH_TOKEN]
+                        .get<std::string>();
+                    const auto token = document[HttpSessions::ATT_CSRF_TOKEN]
+                        .get<std::string>();
+                    return authenticate_session(
+                        connection, required_access, {key, token});
+                }
+                catch(const json::exception&) {
+                    Log::get()->events().insert(
+                        ERR,
+                        "malformed API request from %s",
+                        client_address(connection).c_str());
+                    return std::nullopt;
+                }
+            }
+
+            // Authenticates direct browser and API clients. Credential forms
+            // retain their established precedence: cookie, GET API key, body.
+            std::optional<Actor> authenticate_direct_request(
+                MHD_Connection* connection,
+                std::string_view method,
+                std::string_view request,
+                Access required_access) {
+
+                const bool empty_post = request.empty() && method == "POST";
+                if(empty_post) return std::nullopt;
+
+                const auto browser_credentials = browser_session_credentials(
+                    connection, method);
+                if(browser_credentials) {
+                    return authenticate_session(
+                        connection, required_access, *browser_credentials);
+                }
+
+                const auto api_key = nonempty_connection_value(
+                    connection, MHD_HEADER_KIND, "X-API-Key");
+                const bool api_key_allowed = api_key &&
+                    HttpSessions::api_header_allowed() && method == "GET";
+                if(api_key_allowed) {
+                    return authenticate_api_key(
+                        connection, required_access, *api_key);
+                }
+
+                return authenticate_request_body(
+                    connection, request, required_access);
+            }
+
+        }
+
+        std::optional<Actor> detail::authenticate_actor(
+            MHD_Connection* connection,
+            std::string_view method,
+            std::string_view request,
+            Access required_access) {
+
+            ServiceCredentialHeaders credentials;
+            credentials.runtime = connection_value(
+                connection, MHD_HEADER_KIND, "X-API-Key");
+            credentials.authorization = connection_value(
+                connection, MHD_HEADER_KIND, MHD_HTTP_HEADER_AUTHORIZATION);
+            credentials.gateway = connection_value(
+                connection, MHD_HEADER_KIND, "X-Smithproxy-GUI-Gateway");
+
+            const auto decision = authorize_service_credentials(
+                credentials, required_access);
+            switch(decision) {
+                case ServiceAuthDecision::direct:
+                    return authenticate_direct_request(
+                        connection, method, request, required_access);
+                case ServiceAuthDecision::bearer:
+                    return session_actor(
+                        *parse_bearer_token(credentials.authorization));
+                case ServiceAuthDecision::gateway:
+                    return gateway_actor();
+                case ServiceAuthDecision::denied:
+                    Log::get()->events().insert(
+                        ERR,
+                        "GUI service request with invalid credentials from %s",
+                        client_address(connection).c_str());
+                    return std::nullopt;
+            }
+            return std::nullopt;
+        }
     }
 
     std::string create_auth_cookie_val(std::string const& token, uint32_t ttl) {

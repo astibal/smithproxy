@@ -19,6 +19,41 @@ using sx::webserver::HttpSessions;
 using sx::webserver::LoginThrottle;
 using sx::webserver::TimedOptional;
 using sx::webserver::WebhookOverrideLease;
+using ServiceAuthDecision =
+    sx::webserver::authorized::detail::ServiceAuthDecision;
+using ServiceCredentialHeaders =
+    sx::webserver::authorized::detail::ServiceCredentialHeaders;
+
+ServiceCredentialHeaders service_headers(
+    std::optional<std::string> runtime = std::nullopt,
+    std::optional<std::string> authorization = std::nullopt,
+    std::optional<std::string> gateway = std::nullopt) {
+
+    return {
+        std::move(runtime),
+        std::move(authorization),
+        std::move(gateway),
+    };
+}
+
+void add_gui_bearer(
+    const std::string& token,
+    const bool service_bound,
+    const bool standard,
+    const bool administrator,
+    const bool archive) {
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    auto& session = HttpSessions::access_keys[token];
+    session[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+        TimedOptional<std::string>(service_bound ? "1" : "0", 60);
+    session[HttpSessions::ATT_STANDARD_ACCESS] =
+        TimedOptional<std::string>(standard ? "1" : "0", 60);
+    session[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+        TimedOptional<std::string>(administrator ? "1" : "0", 60);
+    session[HttpSessions::ATT_ARCHIVE_ACCESS] =
+        TimedOptional<std::string>(archive ? "1" : "0", 60);
+}
 
 std::set<int> listening_sockets() {
     std::set<int> result;
@@ -92,6 +127,7 @@ protected:
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
         HttpSessions::gui_runtime_keys.clear();
+        HttpSessions::gateway_credentials = {};
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = false;
     }
@@ -101,6 +137,7 @@ protected:
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
         HttpSessions::gui_runtime_keys.clear();
+        HttpSessions::gateway_credentials = {};
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = true;
     }
@@ -205,6 +242,182 @@ TEST_F(HttpSessionsTest, ApiKeyCapabilitiesRemainIndependent) {
     EXPECT_TRUE(HttpSessions::has_any_key("backup"));
     EXPECT_EQ(HttpSessions::archive_keys_snapshot(),
               (std::set<std::string>{"backup"}));
+}
+
+TEST_F(HttpSessionsTest, GatewayCredentialsRemainIndependentFromRuntimeKeys) {
+    HttpSessions::replace_gui_runtime_keys({"runtime-credential"});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "gateway-credential";
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+
+    EXPECT_TRUE(HttpSessions::has_gui_runtime_key("runtime-credential"));
+    EXPECT_FALSE(HttpSessions::has_gateway_key("runtime-credential"));
+    EXPECT_TRUE(HttpSessions::has_gateway_key("gateway-credential"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("gateway-credential"));
+    EXPECT_FALSE(HttpSessions::has_gateway_key("gateway-credential-extra"));
+}
+
+TEST_F(HttpSessionsTest, PreviousGatewayCredentialExpiresAtRequestTime) {
+    const auto deadline = std::chrono::system_clock::now();
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "current-gateway-credential";
+    generation.previous = "previous-gateway-credential";
+    generation.previous_valid_until = deadline;
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+
+    EXPECT_TRUE(HttpSessions::has_gateway_key(
+        "previous-gateway-credential", deadline));
+    EXPECT_FALSE(HttpSessions::has_gateway_key(
+        "previous-gateway-credential", deadline + std::chrono::seconds(1)));
+    EXPECT_TRUE(HttpSessions::has_gateway_key(
+        "current-gateway-credential", deadline + std::chrono::hours(24)));
+}
+
+TEST_F(HttpSessionsTest, ServiceCredentialPlacementMatrixIsFailClosed) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    constexpr std::string_view runtime{"runtime-credential"};
+    constexpr std::string_view bearer{"administrator-bearer"};
+    constexpr std::string_view gateway{"gateway-credential"};
+    HttpSessions::replace_gui_runtime_keys({std::string(runtime)});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = gateway;
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+    add_gui_bearer(std::string(bearer), true, true, true, false);
+
+    struct TestCase {
+        const char* name;
+        ServiceCredentialHeaders headers;
+        ServiceAuthDecision expected;
+    };
+    const std::array cases{
+        TestCase{"no service credentials", service_headers(),
+                 ServiceAuthDecision::direct},
+        TestCase{"ordinary API key remains direct",
+                 service_headers("ordinary-api-key"), ServiceAuthDecision::direct},
+        TestCase{"runtime alone has no authority", service_headers(std::string(runtime)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer without runtime", service_headers({}, "Bearer " + std::string(bearer)),
+                 ServiceAuthDecision::denied},
+        TestCase{"gateway without runtime", service_headers({}, {}, std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"valid bearer", service_headers(
+                     std::string(runtime), "Bearer " + std::string(bearer)),
+                 ServiceAuthDecision::bearer},
+        TestCase{"valid gateway", service_headers(
+                     std::string(runtime), {}, std::string(gateway)),
+                 ServiceAuthDecision::gateway},
+        TestCase{"bad bearer cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Bearer wrong", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"valid bearer ignores invalid gateway", service_headers(
+                     std::string(runtime), "Bearer " + std::string(bearer), "wrong"),
+                 ServiceAuthDecision::bearer},
+        TestCase{"empty authorization cannot fall back to gateway", service_headers(
+                     std::string(runtime), "", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer without token cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Bearer ", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer scheme is strict", service_headers(
+                     std::string(runtime), "bearer " + std::string(bearer),
+                     std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"wrong authorization scheme cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Basic anything", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"gateway token in bearer slot", service_headers(
+                     std::string(runtime), "Bearer " + std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer token in gateway slot", service_headers(
+                     std::string(runtime), {}, std::string(bearer)),
+                 ServiceAuthDecision::denied},
+        TestCase{"runtime and gateway slots exchanged", service_headers(
+                     std::string(gateway), {}, std::string(runtime)),
+                 ServiceAuthDecision::denied},
+        TestCase{"empty gateway is explicitly invalid", service_headers(
+                     std::string(runtime), {}, ""),
+                 ServiceAuthDecision::denied},
+    };
+
+    for(const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        EXPECT_EQ(
+            authorize_service_credentials(test.headers, Access::administrator),
+            test.expected);
+    }
+}
+
+TEST_F(HttpSessionsTest, BearerCapabilityMatrixMatchesEndpointAccess) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    HttpSessions::replace_gui_runtime_keys({"runtime"});
+    add_gui_bearer("admin", true, true, true, false);
+    add_gui_bearer("standard", true, true, false, false);
+    add_gui_bearer("unbound-admin", false, true, true, true);
+
+    struct TestCase {
+        const char* name;
+        const char* bearer;
+        Access access;
+        ServiceAuthDecision expected;
+    };
+    const std::array cases{
+        TestCase{"admin authenticated endpoint", "admin", Access::authenticated,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin standard endpoint", "admin", Access::standard,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin administrator endpoint", "admin", Access::administrator,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin lacks archive capability", "admin", Access::archive,
+                 ServiceAuthDecision::denied},
+        TestCase{"standard authenticated endpoint", "standard", Access::authenticated,
+                 ServiceAuthDecision::bearer},
+        TestCase{"standard standard endpoint", "standard", Access::standard,
+                 ServiceAuthDecision::bearer},
+        TestCase{"standard lacks administrator capability", "standard", Access::administrator,
+                 ServiceAuthDecision::denied},
+        TestCase{"standard lacks archive capability", "standard", Access::archive,
+                 ServiceAuthDecision::denied},
+        TestCase{"unbound bearer is rejected", "unbound-admin", Access::authenticated,
+                 ServiceAuthDecision::denied},
+        TestCase{"unknown bearer is rejected", "unknown", Access::authenticated,
+                 ServiceAuthDecision::denied},
+    };
+
+    for(const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto headers = service_headers(
+            "runtime", "Bearer " + std::string(test.bearer));
+        EXPECT_EQ(
+            authorize_service_credentials(headers, test.access),
+            test.expected);
+    }
+}
+
+TEST_F(HttpSessionsTest, GatewayCapabilityMatrixExcludesArchiveAccess) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    HttpSessions::replace_gui_runtime_keys({"runtime"});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "gateway";
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+    const auto headers = service_headers("runtime", {}, "gateway");
+
+    EXPECT_EQ(authorize_service_credentials(headers, Access::authenticated),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::standard),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::administrator),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::archive),
+              ServiceAuthDecision::denied);
 }
 
 TEST_F(HttpSessionsTest, StandardSessionCapabilityIsExplicit) {

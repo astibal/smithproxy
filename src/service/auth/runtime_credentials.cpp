@@ -293,7 +293,7 @@ bool RuntimeCredentialPair::reconcile(const std::chrono::system_clock::time_poin
     if(runtime_file_replaced) {
         if(!publish_file(spec_.current_path, *active_current_)) {
             report(true, "Core-owned runtime credential could not be restored");
-            publish_({*active_current_, std::nullopt});
+            publish_({*active_current_, std::nullopt, std::nullopt});
             return false;
         }
         current = load(spec_.current_path, now, true);
@@ -323,7 +323,8 @@ bool RuntimeCredentialPair::reconcile(const std::chrono::system_clock::time_poin
         current_age > spec_.bootstrap_freshness;
     const bool scheduled_rotation = boot_reconciled_ &&
         current_age >= spec_.rotation_interval;
-    if(stale_boot_seed || scheduled_rotation) {
+    const bool rotated = stale_boot_seed || scheduled_rotation;
+    if(rotated) {
         auto generated = sx::crypto::random_hex(32U);
         // A moderately old value may belong to a GUI that survived a Core
         // restart. Preserve it for one bounded overlap. Material older than a
@@ -336,7 +337,7 @@ bool RuntimeCredentialPair::reconcile(const std::chrono::system_clock::time_poin
         const bool current_written = generated && publish_file(spec_.current_path, *generated);
         if(!previous_written || !current_written) {
             report(true, "runtime credential rotation could not be published");
-            publish_({current->value, std::nullopt});
+            publish_({current->value, std::nullopt, std::nullopt});
             return false;
         }
         current = load(spec_.current_path, now, true);
@@ -345,19 +346,51 @@ bool RuntimeCredentialPair::reconcile(const std::chrono::system_clock::time_poin
     }
 
     // Previous remains accepted only for the configured overlap and can never
-    // duplicate current.
+    // duplicate current. Its deadline is established once per generation:
+    // from trusted file metadata during startup recovery, or from the time of
+    // a rotation performed by this process. Later metadata changes never
+    // refresh an already active generation.
     auto previous = load(spec_.previous_path, now, false);
-    if(previous && now - previous->modified > spec_.overlap) {
+    if(previous) {
+        if(rotated) {
+            active_previous_ = previous->value;
+            previous_valid_until_ = now + spec_.overlap;
+        }
+        else if(!boot_reconciled_) {
+            active_previous_ = previous->value;
+            previous_valid_until_ = previous->modified + spec_.overlap;
+        }
+        else if(!active_previous_ || previous->value != *active_previous_) {
+            report(true, "external previous runtime credential replacement was ignored");
+            remove_file(spec_.previous_path);
+            previous.reset();
+            active_previous_.reset();
+            previous_valid_until_.reset();
+        }
+    }
+    else {
+        active_previous_.reset();
+        previous_valid_until_.reset();
+    }
+
+    const bool previous_expired = previous && previous_valid_until_ &&
+        now > *previous_valid_until_;
+    if(previous_expired) {
         if(!remove_file(spec_.previous_path))
             report(true, "expired previous runtime credential could not be removed");
         previous.reset();
+        active_previous_.reset();
+        previous_valid_until_.reset();
     }
     if(previous && current && previous->value == current->value) {
         remove_file(spec_.previous_path);
         previous.reset();
+        active_previous_.reset();
+        previous_valid_until_.reset();
     }
     publish_({current ? std::optional<std::string>{current->value} : std::nullopt,
-              previous ? std::optional<std::string>{previous->value} : std::nullopt});
+              previous ? std::optional<std::string>{previous->value} : std::nullopt,
+              previous ? previous_valid_until_ : std::nullopt});
     if(current) {
         active_current_ = current->value;
         if(!active_modified_ || !runtime_file_replaced || stale_boot_seed || scheduled_rotation)

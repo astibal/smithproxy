@@ -442,6 +442,7 @@ add_executable(smithproxy
         src/service/core/service.cpp
         src/service/core/service.hpp
         src/service/httpd/httpd.cpp
+        src/service/httpd/handlers/service_authorization.cpp
         src/service/httpd/handlers/handlers.cpp
         src/service/httpd/handlers/dispatchers.cpp
         src/service/http/jsonize.cpp
@@ -785,6 +786,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/admin/cli_session_registry_tests.cpp
                 src/service/auth/runtime_credentials.cpp
                 tests/unit/service/auth/runtime_credentials_tests.cpp
+                src/service/httpd/handlers/service_authorization.cpp
                 src/service/httpd/administrator_request.cpp
                 tests/unit/service/httpd/administrator_api_tests.cpp
                 src/service/httpd/login_request.cpp

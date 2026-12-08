@@ -2,6 +2,7 @@
 #define HANDLERS_HPP_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -64,6 +65,40 @@ namespace sx::webserver {
             archive,
         };
 
+        namespace detail {
+            // Header positions are part of the authorization contract. A
+            // credential is never reinterpreted when supplied in another slot.
+            struct ServiceCredentialHeaders {
+                std::optional<std::string> runtime;
+                std::optional<std::string> authorization;
+                std::optional<std::string> gateway;
+            };
+
+            enum class ServiceAuthDecision {
+                direct,
+                bearer,
+                gateway,
+                denied,
+            };
+
+            // Applies the complete GUI-service credential policy without
+            // invoking a protected endpoint. Kept separate for matrix tests.
+            std::optional<std::string> parse_bearer_token(
+                const std::optional<std::string>& authorization);
+
+            ServiceAuthDecision authorize_service_credentials(
+                const ServiceCredentialHeaders& credentials,
+                Access required_access);
+
+            // Resolves and authorizes exactly one request identity. Service
+            // credentials and direct API credentials remain separate paths.
+            std::optional<Actor> authenticate_actor(
+                MHD_Connection* connection,
+                std::string_view method,
+                std::string_view request,
+                Access required_access);
+        }
+
         std::string client_address(MHD_Connection* mc);
         // Resolves audit identity from an already validated browser session.
         // Missing legacy metadata receives explicit non-secret fallback labels.
@@ -82,6 +117,11 @@ namespace sx::webserver {
         // administrator. Future key metadata can refine this identity here.
         inline Actor api_key_actor() {
             return {"api-key", "api_key"};
+        }
+
+        inline Actor gateway_actor() {
+
+            return {"gateway", "gateway_token"};
         }
 
         inline std::optional<std::string> gui_runtime_key(MHD_Connection* connection) {
@@ -156,183 +196,25 @@ namespace sx::webserver::authorized {
     template<typename T>
     Http_JsonResponseParams token_protected<T>::operator()(MHD_Connection *conn, std::string const& meth, std::string const &req) const {
 
-        Http_JsonResponseParams ret;
-        ret.response = {{"error", "access denied"}};
-        ret.response_code = MHD_HTTP_UNAUTHORIZED;
+        Http_JsonResponseParams denied;
+        denied.response = {{"error", "access denied"}};
+        denied.response_code = MHD_HTTP_UNAUTHORIZED;
 
-        // GUI runtime credentials identify only the local GUI service. Every
-        // protected operation additionally needs a delegated administrator
-        // bearer issued by Core after user authentication.
-        const auto runtime_key = gui_runtime_key(conn);
-        const auto bearer = bearer_token(conn);
-        if(runtime_key) {
-            HttpSessions::AccessCapabilities required;
-            required.standard = required_access_ == Access::standard ||
-                                required_access_ == Access::administrator;
-            required.administrator = required_access_ == Access::administrator;
-            required.archive = required_access_ == Access::archive;
-            const bool allowed = bearer &&
-                HttpSessions::validate_gui_bearer(*bearer, required);
-            if(!allowed) {
-                Log::get()->events().insert(
-                    ERR,
-                    "GUI service request without a valid administrator bearer from %s",
-                    client_address(conn).c_str());
-                return ret;
-            }
+        auto authenticated_actor = detail::authenticate_actor(
+            conn, meth, req, required_access_);
 
-            const ActorScope actor_scope(session_actor(*bearer));
-            if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
-                return Func(conn, meth, req);
-            }
-            else {
-                ret.response = Func(conn, meth, req);
-                ret.response_code = MHD_HTTP_OK;
-                return ret;
-            }
+        if(!authenticated_actor) return denied;
+
+        const ActorScope actor_scope(std::move(*authenticated_actor));
+        if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
+            return Func(conn, meth, req);
         }
-
-        // Browser sessions require both the requested capability and a valid
-        // CSRF pair before the business handler receives control.
-        auto validate_and_call = [&](auto const& key, auto const& token) {
-            // Validate CSRF first. An invalid request must not extend the
-            // lifetime of a privileged archive capability as a side effect.
-            bool allowed = false;
-            switch(required_access_) {
-                case Access::authenticated:
-                    allowed = HttpSessions::validate_tokens(key, token);
-                    break;
-                case Access::standard:
-                    allowed = HttpSessions::validate_standard_tokens(key, token);
-                    break;
-                case Access::administrator:
-                    allowed = HttpSessions::validate_admin_tokens(key, token);
-                    break;
-                case Access::archive:
-                    allowed = HttpSessions::validate_archive_tokens(key, token);
-                    break;
-            }
-            if (allowed) {
-                const ActorScope actor_scope(session_actor(key));
-                if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
-                    ret = Func(conn, meth, req);
-                } else {
-                    ret.response = Func(conn, meth, req);
-                    ret.response_code = MHD_HTTP_OK;
-                }
-            } else {
-                Log::get()->events().insert(ERR, "unauthorized API access attempt using tokens from %s",
-                                            client_address(conn).c_str());
-
-
-                ret.response = {{"error", "access denied"},};
-                ret.response_code = MHD_HTTP_UNAUTHORIZED;
-            }
-        };
-
-        // Header API keys carry capabilities directly and therefore establish
-        // a generic API-key audit identity instead of a browser principal.
-        auto validate_api_key_and_call = [&](auto const& key) {
-            bool allowed = false;
-            switch(required_access_) {
-                case Access::authenticated:
-                    allowed = HttpSessions::has_any_key(key);
-                    break;
-                case Access::standard:
-                    allowed = HttpSessions::has_standard_key(key);
-                    break;
-                case Access::administrator:
-                    allowed = HttpSessions::has_gui_runtime_key(key);
-                    break;
-                case Access::archive:
-                    allowed = HttpSessions::has_archive_key(key);
-                    break;
-            }
-            if (allowed) {
-                const ActorScope actor_scope(api_key_actor());
-                if constexpr (std::is_same_v<T, Http_JsonResponseParams>) {
-                    ret = Func(conn, meth, req);
-                } else {
-                    ret.response = Func(conn, meth, req);
-                    ret.response_code = MHD_HTTP_OK;
-                }
-            } else {
-                Log::get()->events().insert(ERR, "unauthorized API access attempt using API key header from %s",
-                                            client_address(conn).c_str());
-            }
-        };
-
-        auto char_to_str = [](const char* cstr) -> std::string {
-            if(not cstr) return {};
-
-            return std::string(cstr);
-        };
-
-        auto extract_cookies_headers = [&]() -> std::optional<std::pair<std::string, std::string>> {
-            std::string auth_cookie = char_to_str(MHD_lookup_connection_value(conn, MHD_COOKIE_KIND, HttpSessions::COOKIE_AUTH_TOKEN));
-
-            std::string token_cookie_name("__Host-");
-            token_cookie_name += HttpSessions::HEADER_CSRF_TOKEN;
-
-            // token cookie is optional, however if set, it must be the same as header
-            std::string token_cookie = char_to_str(MHD_lookup_connection_value(conn, MHD_COOKIE_KIND, token_cookie_name.c_str()));
-
-            if(not auth_cookie.empty()) {
-                std::string token_header = char_to_str(MHD_lookup_connection_value(conn, MHD_HEADER_KIND, HttpSessions::HEADER_CSRF_TOKEN));
-
-                const bool csrf_required = request_requires_csrf_header(meth);
-                if(csrf_required and token_header.empty()) {
-                    return std::nullopt;
-                }
-                else if(not token_header.empty()) {
-
-                    // csrf token and header must match
-                    if(not token_cookie.empty() and token_cookie != token_header) return std::nullopt;
-
-                    // prepare for return value
-                    token_cookie = token_header;
-                }
-            }
-
-            if(auth_cookie.empty() or token_cookie.empty())
-                return std::nullopt;
-
-            return std::make_optional<std::pair<std::string, std::string>>(auth_cookie, token_cookie);
-        };
-
-        auto extract_api_key = [&]() -> std::optional<std::string> {
-            auto key = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-API-Key");
-            if(key) {
-                return std::string(key);
-            }
-            return std::nullopt;
-        };
-
-        if (not req.empty() or meth != "POST") {
-            // authenticate using cookies & headers if both set
-
-            if(auto cookies_headers = extract_cookies_headers(); cookies_headers) {
-
-                validate_and_call(cookies_headers.value().first, cookies_headers.value().second);
-            }
-            else if (auto key = extract_api_key(); key.has_value() and HttpSessions::api_header_allowed() and meth == "GET") {
-                // API key is fine only for GET requests
-                validate_api_key_and_call(key.value());
-            }
-            else {
-                try {
-                    json jreq = json::parse(req);
-                    auto key = jreq[HttpSessions::ATT_AUTH_TOKEN].get<std::string>();
-                    auto token = jreq[HttpSessions::ATT_CSRF_TOKEN].get<std::string>();
-
-                    validate_and_call(key, token);
-                }
-                catch (json::exception const &) {
-                    Log::get()->events().insert(ERR, "malformed API request from %s", client_address(conn).c_str());
-                }
-            }
+        else {
+            Http_JsonResponseParams response;
+            response.response = Func(conn, meth, req);
+            response.response_code = MHD_HTTP_OK;
+            return response;
         }
-        return ret;
     }
 
 

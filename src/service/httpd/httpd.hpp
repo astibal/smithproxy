@@ -117,12 +117,24 @@ struct HttpSessions {
         bool managed {false};
     };
 
+    // Keeps generation roles and the previous generation's overlap deadline.
+    // Gateway authorization checks the deadline for every request, independently
+    // of the runtime credential worker's reconciliation interval.
+    struct GatewayCredentialGeneration {
+        std::optional<std::string> current;
+        std::optional<std::string> previous;
+        std::optional<std::chrono::system_clock::time_point> previous_valid_until;
+    };
+
     static inline std::mutex lock;
     static inline std::set<std::string> api_keys;
     // Boot-scoped GUI service identities are never serialized into the
     // persistent API-key configuration. They identify the local GUI transport,
     // not an administrator.
     static inline std::set<std::string> gui_runtime_keys;
+    // Browser gateway credentials are an independent proof of an already
+    // authenticated gateway request. They never replace the GUI service key.
+    static inline GatewayCredentialGeneration gateway_credentials;
     // Archive keys are deliberately separate from ordinary configuration
     // keys: a complete backup contains private keys and startup shell input.
     static inline std::set<std::string> archive_keys;
@@ -391,6 +403,30 @@ public:
         return gui_runtime_keys.find(key) != gui_runtime_keys.end();
     }
 
+    static bool has_gateway_key(
+        const std::string_view supplied,
+        const std::chrono::system_clock::time_point now =
+            std::chrono::system_clock::now()) {
+
+        auto guard = std::scoped_lock(lock);
+        const auto matches = [supplied](const std::optional<std::string>& key) {
+
+            if(!key) return false;
+            const bool same_size = key->size() == supplied.size();
+            const bool same_value = same_size &&
+                CRYPTO_memcmp(key->data(), supplied.data(), key->size()) == 0;
+            return same_value;
+        };
+
+        const bool current_matches = matches(gateway_credentials.current);
+        const bool previous_is_valid = gateway_credentials.previous &&
+            gateway_credentials.previous_valid_until &&
+            now <= *gateway_credentials.previous_valid_until;
+        const bool previous_matches = previous_is_valid &&
+            matches(gateway_credentials.previous);
+        return current_matches || previous_matches;
+    }
+
     static bool has_gui_runtime_proof(const std::string_view proof) {
         if(proof.size() != 64U) return false;
         auto guard = std::scoped_lock(lock);
@@ -475,6 +511,12 @@ public:
     static void replace_gui_runtime_keys(std::set<std::string> keys) {
         auto lc_ = std::scoped_lock(lock);
         gui_runtime_keys = std::move(keys);
+    }
+
+    static void replace_gateway_credentials(GatewayCredentialGeneration credentials) {
+
+        auto lc_ = std::scoped_lock(lock);
+        gateway_credentials = std::move(credentials);
     }
 
     // Load the high-impact backup capability outside the archive it protects.
