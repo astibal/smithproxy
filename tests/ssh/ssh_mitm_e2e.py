@@ -364,6 +364,20 @@ def wait_for_port(process: subprocess.Popen[str], port: int) -> None:
     raise AssertionError("Smithproxy SOCKS port did not open")
 
 
+def wait_for_unix_sockets(
+        process: subprocess.Popen[str], paths: tuple[Path, ...]) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            output, _ = process.communicate()
+            raise AssertionError(f"Smithproxy exited early ({process.returncode}):\n{output}")
+        if all(path.is_socket() for path in paths):
+            return
+        time.sleep(0.1)
+    missing = ", ".join(str(path) for path in paths if not path.is_socket())
+    raise AssertionError(f"Smithproxy administration sockets did not open: {missing}")
+
+
 def enable_ssh_debug(cli: AuthenticatedCli) -> None:
     for command in ("debug proxy 8", "debug set com.ssh 8",
                     "debug set com.ssh.shell 8", "debug set com.ssh.exec 8",
@@ -543,6 +557,7 @@ def main() -> None:
         cli = None
         try:
             wait_for_port(process, socks_port)
+            wait_for_unix_sockets(process, (auth_socket, cli_socket))
             cli = AuthenticatedCli(
                 args.binary.resolve().with_name("smithproxy-cli"),
                 auth_socket,
