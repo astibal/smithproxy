@@ -274,6 +274,48 @@ def run(args):
             else:
                 assert ngtcp2["linkage"] == "disabled"
 
+            gui_login_headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-API-Key": administrator_api_key,
+                "X-Smithproxy-GUI-Client-Address": "192.0.2.10",
+            }
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body="username=throttle-probe&password=invalid",
+                headers=gui_login_headers)
+            assert status == 401, (status, payload)
+
+            for _ in range(5):
+                status, _, payload = api_request(
+                    api_port, "POST", "/api/login",
+                    body="username=throttle-probe&password=invalid",
+                    headers=gui_login_headers)
+                assert status == 401, (status, payload)
+            status, _, _ = api_request(
+                api_port, "POST", "/api/login",
+                body="username=throttle-probe&password=invalid",
+                headers=gui_login_headers)
+            assert status == 429
+
+            isolated_login_headers = {
+                **gui_login_headers,
+                "X-Smithproxy-GUI-Client-Address": "192.0.2.11",
+            }
+            invalid_source_headers = {
+                **gui_login_headers,
+                "X-Smithproxy-GUI-Client-Address": "not-an-address",
+            }
+            status, _, _ = api_request(
+                api_port, "POST", "/api/login",
+                body="username=throttle-probe&password=invalid",
+                headers=isolated_login_headers)
+            assert status == 401
+            status, _, _ = api_request(
+                api_port, "POST", "/api/login",
+                body="username=throttle-probe&password=invalid",
+                headers=invalid_source_headers)
+            assert status == 401
+
             login_headers = {
                 "Content-Type": "application/x-www-form-urlencoded",
             }
