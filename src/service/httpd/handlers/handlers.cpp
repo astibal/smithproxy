@@ -13,11 +13,28 @@
 
 #include <service/core/authpam.hpp>
 
+#include <arpa/inet.h>
+
 namespace sx::webserver {
 
     constexpr std::size_t administrator_request_limit = 16U * 1024U;
 
     namespace authorized {
+
+        // The GUI forwards only a numeric peer address. Core accepts it solely
+        // together with the private GUI runtime credential checked at login.
+        constexpr std::string_view gui_client_address_header{
+            "X-Smithproxy-GUI-Client-Address"};
+
+        bool valid_numeric_address(const std::string_view value) {
+
+            if(value.empty() || value.size() > INET6_ADDRSTRLEN - 1U) return false;
+            const auto text = std::string(value);
+            in_addr ipv4 {};
+            in6_addr ipv6 {};
+            return ::inet_pton(AF_INET, text.c_str(), &ipv4) == 1 ||
+                   ::inet_pton(AF_INET6, text.c_str(), &ipv6) == 1;
+        }
 
         std::string client_address(MHD_Connection* mc) {
             if(mc) {
@@ -354,7 +371,15 @@ namespace sx::webserver {
 
         const auto& username = login.request->username;
         const auto& password = login.request->password;
-        const auto source = authorized::client_address(connection);
+        auto source = authorized::client_address(connection);
+        const auto* gui_client_address = MHD_lookup_connection_value(
+            connection,
+            MHD_HEADER_KIND,
+            authorized::gui_client_address_header.data());
+        if(gui_runtime_key && gui_client_address) {
+            if(!authorized::valid_numeric_address(gui_client_address)) return response;
+            source = "gui:" + std::string(gui_client_address);
+        }
         auto authentication = sx::admin::authenticate(source, username, password);
         if(authentication.status == sx::admin::LoginStatus::password_change_required) {
             response.response = {{"error", "password_change_required"}};
