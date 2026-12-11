@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstring>
 #include <chrono>
+#include <grp.h>
 #include <mutex>
 #include <memory>
 #include <poll.h>
@@ -328,11 +329,14 @@ int make_public_unix_listener(const sx::comm::stream::BrokerConfig& config) {
     if(listener < 0) return -1;
 
     const mode_t socket_mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP;
-    const bool owner_changed = ::chown(
-        config.unix_socket_path.c_str(),
-        config.unix_socket_owner,
-        config.unix_socket_group) == 0;
-    const bool mode_changed = owner_changed &&
+    const bool unprivileged_owner_matches = ::geteuid() != 0 &&
+        ::geteuid() == config.unix_socket_owner &&
+        ::getegid() == config.unix_socket_group;
+    const bool ownership_ready = unprivileged_owner_matches ||
+        ::chown(config.unix_socket_path.c_str(),
+                config.unix_socket_owner,
+                config.unix_socket_group) == 0;
+    const bool mode_changed = ownership_ready &&
         ::chmod(config.unix_socket_path.c_str(), socket_mode) == 0;
     if(!mode_changed) {
         const int saved = errno;
@@ -360,6 +364,43 @@ bool unix_socket_peer_allowed(
 }
 
 void request_stop(int) { broker_stop.store(true, std::memory_order_relaxed); }
+
+// The public socket and the process accepting it form one local trust
+// boundary.  A protected client verifies both identities before sending its
+// ticket, so an internal broker must adopt the configured socket owner before
+// it publishes the listener.
+bool adopt_public_socket_identity(const sx::comm::stream::BrokerConfig& config) {
+
+    const uid_t unset = static_cast<uid_t>(-1);
+    const bool owner_configured = config.unix_socket_owner != unset;
+    const bool group_configured = config.unix_socket_group != static_cast<gid_t>(-1);
+    if(!owner_configured && !group_configured) return true;
+    if(!owner_configured || !group_configured) {
+        errno = EINVAL;
+        return false;
+    }
+
+    const bool identity_matches =
+        ::geteuid() == config.unix_socket_owner &&
+        ::getegid() == config.unix_socket_group;
+    if(identity_matches) return true;
+    if(::geteuid() != 0) {
+        errno = EPERM;
+        return false;
+    }
+
+    const bool identity_changed =
+        ::setgroups(0, nullptr) == 0 &&
+        ::setgid(config.unix_socket_group) == 0 &&
+        ::setuid(config.unix_socket_owner) == 0;
+    if(!identity_changed) return false;
+
+    const bool adopted =
+        ::geteuid() == config.unix_socket_owner &&
+        ::getegid() == config.unix_socket_group;
+    if(!adopted) errno = EPERM;
+    return adopted;
+}
 
 } // namespace
 
@@ -1021,6 +1062,9 @@ int start_internal_broker(BrokerConfig config, SshConfig *ssh) {
     if(child == 0) {
         ::close(controls[0]);
         ::close(core_listener);
+        if(!adopt_public_socket_identity(config)) {
+            ::_exit(EXIT_FAILURE);
+        }
         config.comm_path = path;
         const int result = run_brokers(config, ssh, controls[1], shared_stats);
         ::_exit(result == 0 ? EXIT_SUCCESS : EXIT_FAILURE);

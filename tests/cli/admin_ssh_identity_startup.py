@@ -5,6 +5,7 @@ import argparse
 import io
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import subprocess
@@ -111,11 +112,16 @@ def tcp_ready(port):
     return ready
 
 
-def launch(binary, archive, runtime, auth_socket, cli_socket):
+def launch(binary, archive, runtime, auth_socket, cli_socket, run_as=None):
+    command = [
+        str(binary), "--config-file", str(archive), "--no-api",
+        "--admin-auth-socket", str(auth_socket),
+        "--cli-socket", str(cli_socket), "--debug",
+    ]
+    if run_as is not None:
+        command.extend(("--run-as", run_as))
     return subprocess.Popen(
-        [str(binary), "--config-file", str(archive), "--no-api",
-         "--admin-auth-socket", str(auth_socket),
-         "--cli-socket", str(cli_socket), "--debug"],
+        command,
         env={**os.environ, "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -137,7 +143,8 @@ def run(args):
     cftar = binary.with_name("smithproxy-cftar")
     default_archive = args.native_archive.resolve()
 
-    with tempfile.TemporaryDirectory(prefix="smithproxy-admin-ssh-identity-") as temporary:
+    with tempfile.TemporaryDirectory(
+            prefix="smithproxy-admin-ssh-identity-", dir="/var/tmp") as temporary:
         root = Path(temporary)
 
         writable = root / "writable"
@@ -212,6 +219,48 @@ def run(args):
                 cli.close()
             output = stop(process)
         assert "invalid CfgTar resource path: gui.cfg" not in output
+
+        # Exercise the complete protected handoff with Core and its internal
+        # broker running as the configured workspace account.  The client
+        # verifies the broker process identity against the public socket owner
+        # before it releases the authenticated ticket.
+        if os.geteuid() == 0:
+            service = pwd.getpwnam("nobody")
+            root.chmod(0o755)
+            run_as_runtime = root / "run-as"
+            run_as_runtime.mkdir()
+            run_as_archive = run_as_runtime / "smithproxy.cftar"
+            run_as_port = free_port()
+            configure_archive(
+                cftar, default_archive, run_as_archive, run_as_port)
+            os.chown(run_as_runtime, service.pw_uid, service.pw_gid)
+            os.chown(run_as_archive, service.pw_uid, service.pw_gid)
+            run_as_auth = run_as_runtime / "admin-auth.sock"
+            run_as_cli = run_as_runtime / "cli.sock"
+            process = launch(
+                binary, run_as_archive, run_as_runtime,
+                run_as_auth, run_as_cli, service.pw_name)
+            cli = None
+            try:
+                wait_until(
+                    process,
+                    unix_ready(str(run_as_auth), socket.SOCK_SEQPACKET),
+                    "run-as administrator authentication")
+                wait_until(
+                    process, unix_ready(str(run_as_cli)), "run-as local CLI")
+                cli = AuthenticatedCli(
+                    binary.with_name("smithproxy-cli"),
+                    run_as_auth,
+                    run_as_cli,
+                )
+                status = cli.command_ok("diag sys admin-auth status")
+                assert "Administrator authentication listener:" in status
+                assert "provider running: yes" in status
+            finally:
+                if cli is not None:
+                    cli.close()
+                output = stop(process)
+            assert "cannot initialize CLI broker" not in output
 
         # A privileged test process can bypass ordinary read-only directory
         # modes. Keep the degradation assertion for normal developer runs;

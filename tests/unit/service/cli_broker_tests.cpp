@@ -267,6 +267,44 @@ TEST(CliBrokerTest, InternalBrokerNeverPublishesPlaintextTcp) {
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
 }
 
+TEST(CliBrokerTest, InternalBrokerAdoptsPublicSocketOwner) {
+    if(::geteuid() != 0) GTEST_SKIP() << "requires root to change broker identity";
+
+    passwd* service = ::getpwnam("nobody");
+    if(service == nullptr || service->pw_uid == 0) {
+        GTEST_SKIP() << "requires a non-root nobody account";
+    }
+
+    char directory_template[] = "./smithproxy-cli-owner-test-XXXXXX";
+    char* directory = ::mkdtemp(directory_template);
+    ASSERT_NE(directory, nullptr);
+    ASSERT_EQ(::chown(directory, service->pw_uid, service->pw_gid), 0);
+    const std::string socket_path = std::string(directory) + "/cli.sock";
+
+    ASSERT_EQ(start_local_broker(
+        socket_path, 50000, service->pw_uid, service->pw_gid), 0);
+    const int client = connect_unix_socket(socket_path);
+    ASSERT_GE(client, 0);
+
+    ucred broker {};
+    socklen_t size = sizeof(broker);
+    ASSERT_EQ(::getsockopt(client, SOL_SOCKET, SO_PEERCRED, &broker, &size), 0);
+    EXPECT_EQ(size, sizeof(broker));
+    EXPECT_EQ(broker.pid, sx::comm::cli::internal_broker_pid());
+    EXPECT_EQ(broker.uid, service->pw_uid);
+    EXPECT_EQ(broker.gid, service->pw_gid);
+
+    struct stat socket_metadata {};
+    ASSERT_EQ(::stat(socket_path.c_str(), &socket_metadata), 0);
+    EXPECT_EQ(socket_metadata.st_uid, service->pw_uid);
+    EXPECT_EQ(socket_metadata.st_gid, service->pw_gid);
+
+    ::close(client);
+    EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
+    EXPECT_FALSE(std::filesystem::exists(socket_path));
+    EXPECT_EQ(::rmdir(directory), 0);
+}
+
 TEST(CliBrokerPeerTest, RootWithValidPidIsAllowed) {
     EXPECT_TRUE(sx::comm::stream::unix_peer_allowed(42, 0, {0, 1000}));
 }
