@@ -135,6 +135,8 @@ public:
 
 private:
     logan_lite log {"proxy"};
+    // Dedicated topic for complete signature hits, shared across connections.
+    static inline logan_lite signature_log {"signature"};
 
 };
 

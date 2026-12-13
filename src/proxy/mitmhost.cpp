@@ -245,19 +245,16 @@ void MitmHostCX::on_detect(std::shared_ptr<duplexFlowMatch> x_sig, flowMatchStat
 
     if(! sig_sig) {
         _war("signature of unknown attributes matched: %s", x_sig->name().c_str());
+        return;
     }
 
-    bool reported = false;
+    sig_sig->record_match();
 
-    // log to wildcard logger
-    auto xlog = logan::get();
-    if( xlog->level("inspect") >= static_cast<unsigned int>(sig_sig->sig_severity)) {
-        log.log(loglevel(sig_sig->sig_severity), log.topic(), "matching signature: cat='%s', name='%s'",
-                sig_sig->sig_category.c_str(),
-                sig_sig->name().c_str());
-
-        reported = true;
-    }
+    // on_detect receives complete signature hits. Use this same logger for
+    // severity filtering and output, independently of proxy/inspect logging.
+    signature_log.log(loglevel(sig_sig->sig_severity), signature_log.topic(),
+                      "signature matched: cat='%s', name='%s'",
+                      sig_sig->sig_category.c_str(), sig_sig->name().c_str());
 
     auto sigstring = string_format("%s/%s",
                                    sig_sig->sig_category.c_str(),
@@ -270,14 +267,6 @@ void MitmHostCX::on_detect(std::shared_ptr<duplexFlowMatch> x_sig, flowMatchStat
         }
         return true;
     });
-
-    if(! reported) {
-        // diagnose on "inspect" topic
-        _dia("matching signature: cat='%s', name='%s' at %s",
-             sig_sig->sig_category.c_str(),
-             sig_sig->name().c_str(),
-             vrangetos(r).c_str());
-    }
 
     auto prep_ctx = [&]() {
         auto& ctx = engine();

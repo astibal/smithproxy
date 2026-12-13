@@ -41,6 +41,10 @@
 #define SMITHPROXY_SXSIGNATURE_HPP
 
 #include <signature.hpp>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <mutex>
 
 class MyDuplexFlowMatch : public duplexFlowMatch {
 
@@ -52,7 +56,56 @@ public:
     std::string sig_enables;
     std::string sig_engine; // start specific engine (ie. http1)
 
+    // A coherent snapshot of completed detections in this loaded instance.
+    struct MatchStats {
+        std::uint64_t matches = 0;
+        std::time_t loaded_at = 0;
+        std::time_t last_match = 0;
+        std::int64_t age_seconds = 0;
+        std::int64_t last_match_seconds_ago = -1;
+    };
+
+    // Count only completed detections; logging settings never affect statistics.
+    void record_match() {
+
+        std::lock_guard<std::mutex> guard(stats_mutex_);
+        ++matches_;
+        last_match_ = std::time(nullptr);
+        last_match_tick_ = std::chrono::steady_clock::now();
+    }
+
+    // Read count and timestamps together; elapsed times ignore wall-clock jumps.
+    MatchStats match_stats() const {
+
+        std::lock_guard<std::mutex> guard(stats_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        MatchStats result;
+        result.matches = matches_;
+        result.loaded_at = loaded_at_;
+        result.last_match = last_match_;
+        result.age_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            now - loaded_tick_).count();
+
+        if(matches_ > 0) {
+            result.last_match_seconds_ago =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    now - last_match_tick_).count();
+        }
+
+        return result;
+    }
+
     ~MyDuplexFlowMatch() override = default;
+
+private:
+    // Reload creates a new instance. Existing flows retain their old counters.
+    const std::time_t loaded_at_ = std::time(nullptr);
+    const std::chrono::steady_clock::time_point loaded_tick_ =
+        std::chrono::steady_clock::now();
+    mutable std::mutex stats_mutex_;
+    std::uint64_t matches_ = 0;
+    std::time_t last_match_ = 0;
+    std::chrono::steady_clock::time_point last_match_tick_ {};
 };
 
 #endif //SMITHPROXY_SXSIGNATURE_HPP
