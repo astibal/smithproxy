@@ -43,6 +43,12 @@ FlowCtx::Tx FlowCtx::begin(Dir dir, buffer const& data,
     const char side = dir == Dir::I2R ? 'r' : 'w';
     const auto previous_matches = i_->matched_signatures().size();
     const bool ingested = i_->ingest(side, data);
+
+    if(i_->signature_terminated()) {
+        tx.active = false;
+        return tx;
+    }
+
     const auto& matches = i_->matched_signatures();
     for (auto index = previous_matches; index < matches.size(); ++index) {
         if (!tx.capture_detection.empty()) tx.capture_detection += "\n";

@@ -169,6 +169,95 @@ void MitmHostCX::engine_run(std::string const& name, sx::engine::EngineCtx &e) c
 
 
 
+// End both legs, but leave object ownership and transaction cleanup to the proxy.
+void MitmHostCX::terminate_signature_session(sx::inspect::Pcre2RuntimeError const& error) {
+
+    signature_terminated_ = true;
+    auto* owner = dynamic_cast<MitmProxy*>(parent_proxy());
+
+    if(owner) owner->state().dead(true);
+    if(peer()) peer()->shutdown();
+
+    shutdown();
+
+    try {
+        signature_log.err("signature error: name='%s', reason=%s, code=%d, action=terminate",
+                          error.signature_name,
+                          sx::inspect::Pcre2Match::error_name(error.error_code()),
+                          error.error_code());
+    }
+    catch(std::bad_alloc const&) {
+        // Both legs are already shut down and the matcher counted the error.
+        // A diagnostic allocation must not escape to the session worker.
+    }
+}
+
+// Unified FlowCtx ingestion must not let a failure escape to the worker thread.
+bool MitmHostCX::ingest(char side, buffer const& data) {
+
+    if(signature_terminated_) return false;
+
+    try {
+        return AppHostCX::ingest(side, data);
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+        return false;
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::pre_read() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::pre_read();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::post_read() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::post_read();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::pre_write() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::pre_write();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::post_write() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::post_write();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
 void MitmHostCX::inspect(char side) {
 
     auto const cur_pos = cflow().pos_size();
@@ -245,19 +334,16 @@ void MitmHostCX::on_detect(std::shared_ptr<duplexFlowMatch> x_sig, flowMatchStat
 
     if(! sig_sig) {
         _war("signature of unknown attributes matched: %s", x_sig->name().c_str());
+        return;
     }
 
-    bool reported = false;
+    sig_sig->record_match();
 
-    // log to wildcard logger
-    auto xlog = logan::get();
-    if( xlog->level("inspect") >= static_cast<unsigned int>(sig_sig->sig_severity)) {
-        log.log(loglevel(sig_sig->sig_severity), log.topic(), "matching signature: cat='%s', name='%s'",
-                sig_sig->sig_category.c_str(),
-                sig_sig->name().c_str());
-
-        reported = true;
-    }
+    // on_detect receives complete signature hits. Use this same logger for
+    // severity filtering and output, independently of proxy/inspect logging.
+    signature_log.log(loglevel(sig_sig->sig_severity), signature_log.topic(),
+                      "signature matched: cat='%s', name='%s'",
+                      sig_sig->sig_category.c_str(), sig_sig->name().c_str());
 
     auto sigstring = string_format("%s/%s",
                                    sig_sig->sig_category.c_str(),
@@ -270,14 +356,6 @@ void MitmHostCX::on_detect(std::shared_ptr<duplexFlowMatch> x_sig, flowMatchStat
         }
         return true;
     });
-
-    if(! reported) {
-        // diagnose on "inspect" topic
-        _dia("matching signature: cat='%s', name='%s' at %s",
-             sig_sig->sig_category.c_str(),
-             sig_sig->name().c_str(),
-             vrangetos(r).c_str());
-    }
 
     auto prep_ctx = [&]() {
         auto& ctx = engine();

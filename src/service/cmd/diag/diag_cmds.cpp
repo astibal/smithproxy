@@ -3209,50 +3209,132 @@ int cli_diag_proxy_policy_list(DiagCli *cli, const char *command, char *argv[], 
 }
 
 
-int cli_diag_sig_list(DiagCli *cli, const char *command, char *argv[], int argc) {
+// Format timestamps without relying on process-global localtime storage.
+static std::string signature_timestamp(std::time_t value) {
 
-    debug_cli_params(cli, command, argv, argc);
+    if(value == 0) return "never";
+    std::tm utc {};
+    if(!gmtime_r(&value, &utc)) return "unavailable";
+    std::ostringstream text;
+    text << std::put_time(&utc, "%Y-%m-%d %H:%M:%S UTC");
+    return text.str();
+}
 
-    std::stringstream ss;
+// Snapshot the current generation under the configuration lock, then format
+// outside it. Old connections may still own signatures from earlier loads.
+static int signature_report(DiagCli* cli, bool brief) {
 
+    std::vector<std::shared_ptr<duplexFlowMatch>> signatures;
+    {
+        std::scoped_lock guard(CfgFactory::lock());
 
-    ss << "\nSignatures:\n\n";
+        for(auto const& sensor : SigFactory::get().signature_tree().sensors_) {
+            if(!sensor) continue;
 
-    // explicitly make shared_ptr from the list
-
-    std::vector< std::shared_ptr<SignatureTree::sensorType> > lists;
-    for(auto next: SigFactory::get().signature_tree().sensors_) {
-        if(next) lists.push_back(next);
+            for(auto const& entry : *sensor) {
+                if(entry.second) signatures.push_back(entry.second);
+            }
+        }
     }
 
-    for(auto const& list: lists)
-        for(auto const& [ _, sig]: *list) {
-            if (!sig) {
-                ss << "<empty signature entry>\n\n";
-                continue;
-            }
+    std::size_t name_width = 9;
 
-            // print refcnt one less, due to this shared_ptr serving only printing purposes
-            ss << "Name: '" << sig->name() << "' refcnt: " << sig.use_count() - 1 << "\n";
-            ss << "  chain size: " << sig->sig_chain().size() << "\n";
+    for(auto const& signature : signatures) {
+        name_width = std::max(name_width, signature->name().size());
+    }
 
-            auto sx_ptr = std::dynamic_pointer_cast<MyDuplexFlowMatch>(sig);
-            if(sx_ptr) {
-                ss << "  category: " << sx_ptr->sig_category << "\n";
-                ss << "  severity: " << sx_ptr->sig_severity << "\n";
-                ss << "  side: " << sx_ptr->sig_side << "\n";
-                ss << "  group: " << sx_ptr->sig_group << "\n";
-                ss << "  enables: " << sx_ptr->sig_enables << "\n";
-                ss << "  engine: " << sx_ptr->sig_engine << "\n";
-            }
+    std::ostringstream out;
+    out << "Signatures: " << signatures.size() << "\n"
+        << "Completed detections for current loaded instances; reload resets counters.\n"
+        << "Counts are detections, not requests. Older flows may retain older instances.\n"
+        << "Errors count failed regex calls; Limits and No memory are subsets.\n\n";
 
-            ss << "\n";
+    if(brief) {
+        out << std::left << std::setw(name_width + 2) << "Signature"
+            << std::right << std::setw(12) << "Matches"
+            << std::setw(10) << "Errors"
+            << std::setw(10) << "Limits"
+            << std::setw(10) << "No memory"
+            << std::setw(16) << "Last hit ago"
+            << std::setw(16) << "Loaded ago" << "\n";
+    }
+
+    for(auto const& signature : signatures) {
+        const auto sx = std::dynamic_pointer_cast<MyDuplexFlowMatch>(signature);
+
+        if(!sx) {
+            out << signature->name() << "  statistics unavailable\n";
+            continue;
         }
 
+        const auto stats = sx->match_stats();
+        const auto errors = sx->regex_error_stats();
+        std::string last_ago = "never";
 
-    cli_print(cli, "%s", ss.str().c_str());
+        if(stats.matches > 0) {
+            last_ago = std::to_string(stats.last_match_seconds_ago) + "s";
+        }
 
+        if(brief) {
+            out << std::left << std::setw(name_width + 2) << sx->name()
+                << std::right << std::setw(12) << stats.matches
+                << std::setw(10) << errors.errors
+                << std::setw(10) << errors.limit_hits
+                << std::setw(10) << errors.allocation_failures
+                << std::setw(16) << last_ago
+                << std::setw(16) << (std::to_string(stats.age_seconds) + "s") << "\n";
+            continue;
+        }
+
+        out << "Name: " << sx->name() << "\n"
+            << "  category:   " << sx->sig_category << "\n"
+            << "  severity:   " << sx->sig_severity << "\n"
+            << "  side:       " << sx->sig_side << "\n"
+            << "  group:      " << sx->sig_group << "\n"
+            << "  enables:    " << sx->sig_enables << "\n"
+            << "  engine:     " << sx->sig_engine << "\n"
+            << "  components: " << sx->sig_chain().size() << "\n"
+            << "  matches:    " << stats.matches << "\n"
+            << "  on error:   " << sx->match_error_action_name() << "\n"
+            << "  errors:     " << errors.errors << "\n"
+            << "  limit hits: " << errors.limit_hits << "\n"
+            << "  no memory:  " << errors.allocation_failures << "\n"
+            << "  last error: " << sx::inspect::Pcre2Match::error_name(errors.last_code)
+            << " (code " << errors.last_code << ", "
+            << signature_timestamp(errors.last_at) << ")\n"
+            << "  last match: " << signature_timestamp(stats.last_match)
+            << " (" << last_ago << ")\n"
+            << "  loaded:     " << signature_timestamp(stats.loaded_at)
+            << " (" << stats.age_seconds << "s ago)\n\n";
+    }
+
+    cli_print(cli, "%s", out.str().c_str());
     return CLI_OK;
+}
+
+// Preserve the detailed list and offer the same compact view as stats.
+int cli_diag_sig_list(DiagCli* cli, const char*, char* argv[], int argc) {
+
+    const bool brief = argc == 1 && std::string(argv[0]) == "brief";
+    const bool invalid_arguments = argc > 0 && !brief;
+
+    if(invalid_arguments) {
+        cli_print(cli, "Usage: diag signature list [brief]");
+        return CLI_ERROR;
+    }
+
+    return signature_report(cli, brief);
+}
+
+// Show counters without repeating the signature configuration fields.
+static int cli_diag_sig_stats(DiagCli* cli, const char*, char*[], int argc) {
+
+    if(argc != 0) {
+        cli_print(cli, "Usage: diag signature stats");
+        return CLI_ERROR;
+    }
+
+    return signature_report(cli, true);
 }
 
 
@@ -3812,8 +3894,13 @@ void register_diags(libcli2::Cli& native) {
     auto diag_ssl_ca     = diag_register_command(cli, diag_ssl, "ca", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "diagnose SSL signing CA");
     diag_register_command(cli, diag_ssl_ca, "reload", cli_diag_ssl_ca_reload, PRIVILEGE_PRIVILEGED, MODE_EXEC, "reload signing CA key and certificate");
 
-    auto diag_sig = diag_register_command(cli, diag, "sig", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "signature engine diagnostics");
-    diag_register_command(cli, diag_sig, "list", cli_diag_sig_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list engine signatures");
+    // Keep the existing short spelling alongside the explicit command name.
+    for(auto const* name : {"sig", "signature"}) {
+        auto diag_sig = diag_register_command(cli, diag, name, nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "signature engine diagnostics");
+        auto diag_sig_list = diag_register_command(cli, diag_sig, "list", cli_diag_sig_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list signatures and statistics");
+        diag_register_command(cli, diag_sig_list, "brief", cli_diag_sig_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "tabulate completed signature detections");
+        diag_register_command(cli, diag_sig, "stats", cli_diag_sig_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "tabulate completed signature detections");
+    }
 
     auto diag_workers = diag_register_command(cli, diag, "workers", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "worker and threads diagnostics");
         auto diag_workers_proxy = diag_register_command(cli, diag_workers, "proxy", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "proxy worker and threads diagnostics");

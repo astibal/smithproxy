@@ -138,7 +138,10 @@ def make_config(source, destination, worktree, runtime, listener_port,
     config = source.read_text()
     # Legacy startup migrates these fixture resources into CFtar. The stock
     # native configuration no longer carries filesystem resource paths.
+    # These tunnel fixtures do not use the management API. Disable it explicitly
+    # so parallel processes cannot contend for its default port after migration.
     config = config.replace('settings = {', 'settings = {\n'
+        '    accept_api = FALSE;\n'
         f'    certs_path = "{worktree / "etc/certs/default"}/";\n'
         f'    messages_dir = "{template_directory(worktree)}/";\n', 1)
     replacements = {

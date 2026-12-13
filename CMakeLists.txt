@@ -24,6 +24,9 @@ include(CTest)
 include(${PROJECT_SOURCE_DIR}/cmake/QuicBackend.cmake)
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}")
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+
 option(SMITHPROXY_COVERAGE "Instrument Smithproxy tests for GCC line coverage" OFF)
 if(SMITHPROXY_COVERAGE)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -347,6 +350,7 @@ add_executable(smithproxy
         src/inspect/engine/http3_adapter.cpp
         src/inspect/http_diagnostics.cpp
         src/inspect/protocol_views.cpp
+        src/inspect/pcre2_match.cpp
         src/proxy/mitmproxy.cpp
         src/proxy/capture_enrichment.cpp
         src/proxy/capture_protocol_tracer.cpp
@@ -637,6 +641,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/inspect/protocol_fork.cpp
                 src/inspect/protocol_adapter.cpp
                 src/inspect/protocol_views.cpp
+                src/inspect/pcre2_match.cpp
                 src/inspect/engine/http2_adapter.cpp
                 src/inspect/engine/http3_adapter.cpp
                 src/inspect/http_diagnostics.cpp
@@ -667,6 +672,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/inspect/dns_tests.cpp
                 tests/unit/inspect/node_tests.cpp
                 tests/unit/inspect/ja4_tests.cpp
+                tests/unit/inspect/pcre2_match_tests.cpp
                 src/ext/libcidr/cidr.cpp
 
                 src/policy/policy.cpp
@@ -886,6 +892,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/policy/addrobj.cpp
         )
         add_executable(sx_gtests_startstoptls
+                src/inspect/pcre2_match.cpp
                 tests/unit/proxy/startstoptls_test.cpp
                 tests/unit/proxy/flowmatch_test.cpp
         )
@@ -984,7 +991,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_compile_definitions(tls_testbed PRIVATE
                 SMITHPROXY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
-        target_link_libraries(sx_gtests sxcftar::sxcftar gtest gtest_main sxcli2::sxcli2 smithproxy_qpack socle_lib pthread crypto ssl crypt
+        target_link_libraries(sx_gtests sxcftar::sxcftar gtest gtest_main sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread crypto ssl crypt
                 LibArchive::LibArchive nlohmann_json::nlohmann_json ${UNWIND_LIB})
         add_executable(sx_gtests_cfg_tar
                 src/ext/nltemplate/nltemplate.cpp
@@ -1046,7 +1053,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_startstoptls
                 gtest gtest_main
                 "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
-                pthread crypto ssl)
+                PkgConfig::PCRE2 pthread crypto ssl)
         target_link_libraries(sx_gtests_httpconnect gtest gtest_main)
         target_link_libraries(sx_gtests_reloadable gtest gtest_main pthread)
         target_link_libraries(sx_gtests_network_context gtest gtest_main pthread
@@ -1685,7 +1692,7 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib pthread ssl crypto rt
+target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")
@@ -1763,4 +1770,32 @@ if(SMITHPROXY_ENABLE_NGTCP2)
             LABELS "native;integration;quic;ngtcp2" TIMEOUT 300
             RESOURCE_LOCK quic_runtime)
     endif()
+endif()
+
+# Opt-in integration test links the production configuration loader and writer.
+# Full service sources avoid replacing configuration behavior with test stubs.
+option(SMITHPROXY_SIGNATURE_ROUNDTRIP_TESTS "Build production signature persistence tests" OFF)
+if(SMITHPROXY_SIGNATURE_ROUNDTRIP_TESTS)
+    find_package(GTest REQUIRED)
+    get_target_property(signature_test_sources smithproxy SOURCES)
+    list(REMOVE_ITEM signature_test_sources src/main.cpp)
+    add_executable(sx_gtests_signature_roundtrip ${signature_test_sources}
+            tests/unit/service/cfgapi/signature_roundtrip_tests.cpp
+            tests/unit/inspect/pcre2_match_tests.cpp
+            tests/unit/inspect/signature_error_policy_tests.cpp)
+    add_dependencies(sx_gtests_signature_roundtrip smithproxy-status-version)
+    target_compile_definitions(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,COMPILE_DEFINITIONS>)
+    target_include_directories(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,INCLUDE_DIRECTORIES>)
+    target_link_libraries(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,LINK_LIBRARIES> GTest::gtest_main)
+    # Fault injection is confined to this test executable; production calls PCRE2 directly.
+    target_link_options(sx_gtests_signature_roundtrip PRIVATE
+            "-Wl,--wrap=pcre2_match_8"
+            "-Wl,--wrap=pcre2_match_data_create_from_pattern_8"
+            "-Wl,--wrap=pcre2_match_context_create_8")
+    add_test(NAME integration.signature_roundtrip COMMAND sx_gtests_signature_roundtrip)
+    set_tests_properties(integration.signature_roundtrip PROPERTIES
+            LABELS "native;integration;signatures" TIMEOUT 60)
 endif()

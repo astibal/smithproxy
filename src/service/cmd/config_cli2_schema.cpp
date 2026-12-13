@@ -77,6 +77,7 @@ bool add_ordered_entry(libconfig::Setting& list, std::string_view path,
         if (named_signature) {
             item.add("name", libconfig::Setting::TypeString) = arguments.front();
             item.add("cat", libconfig::Setting::TypeString) = "custom";
+            item.add("on_match_error", libconfig::Setting::TypeString) = "continue";
             item.add("side", libconfig::Setting::TypeString) = "client";
             if (path == "detection_signatures") item.add("group", libconfig::Setting::TypeString) = "base";
             item.add("flow", libconfig::Setting::TypeList);
