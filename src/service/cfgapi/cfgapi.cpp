@@ -71,6 +71,7 @@
 #include <policy/policy.hpp>
 #include <inspect/sigfactory.hpp>
 #include <inspect/sxsignature.hpp>
+#include <inspect/pcre2_match.hpp>
 
 #include <proxy/httpconnect/httpconnect.hpp>
 #include <proxy/mitmproxy.hpp>
@@ -1267,6 +1268,74 @@ bool CfgFactory::load_internal() {
 }
 
 
+// Reads PCRE2 limits from a complete configuration snapshot. Invalid values
+// retain the supplied defaults and mark the snapshot as erroneous.
+sx::inspect::Pcre2Limits load_pcre2_limits(
+        libconfig::Config const& config,
+        sx::inspect::Pcre2Limits defaults) {
+
+    auto limits = defaults;
+    auto const& root = config.getRoot();
+    const bool tuning_available = root.exists("settings")
+        && root["settings"].exists("tuning");
+
+    if(!tuning_available) {
+        return limits;
+    }
+
+    auto const& tuning = root["settings"]["tuning"];
+    auto load_positive = [&](char const* name, std::uint32_t& destination) {
+        int candidate = static_cast<int>(destination);
+
+        if(!load_if_exists_or_keep(tuning, name, candidate)) {
+            return;
+        }
+
+        const bool valid = candidate > 0;
+
+        if(valid) {
+            destination = static_cast<std::uint32_t>(candidate);
+            return;
+        }
+
+        CfgFactory::LOAD_ERRORS = true;
+        CfgFactory::log::config().err(
+            "invalid settings.tuning.%s: expected a positive integer", name);
+    };
+
+    load_positive("pcre2_match_limit", limits.match_limit);
+    load_positive("pcre2_depth_limit", limits.depth_limit);
+    load_positive("pcre2_heap_limit_kib", limits.heap_limit_kib);
+    return limits;
+}
+
+// Selects the signature matcher for a complete configuration snapshot. The
+// legacy engine is the default so PCRE2 can be enabled as a controlled rollout.
+std::string load_signature_regex_engine(libconfig::Config const& config) {
+
+    std::string engine = "builtin";
+    auto const& root = config.getRoot();
+    const bool tuning_available = root.exists("settings")
+        && root["settings"].exists("tuning");
+
+    if(!tuning_available) {
+        return engine;
+    }
+
+    load_if_exists_or_keep(root["settings"]["tuning"],
+                           "signature_regex_engine", engine);
+    const bool supported = engine == "builtin" || engine == "pcre2";
+
+    if(!supported) {
+        CfgFactory::LOAD_ERRORS = true;
+        CfgFactory::log::config().err(
+            "invalid settings.tuning.signature_regex_engine: expected builtin or pcre2");
+        return "builtin";
+    }
+
+    return engine;
+}
+
 bool CfgFactory::load_settings () {
 
     std::scoped_lock<std::recursive_mutex> l(lock_);
@@ -1567,6 +1636,9 @@ bool CfgFactory::load_settings () {
     if(cfgapi.getRoot()["settings"].exists("admin")) {
         load_if_exists_or_keep(cfgapi.getRoot()["settings"]["admin"], "group", admin_group);
     }
+
+    pcre2_limits = load_pcre2_limits(cfgapi, {});
+    signature_regex_engine = load_signature_regex_engine(cfgapi);
 
     if(cfgapi.getRoot()["settings"].exists("tuning")) {
         auto const& tuning = cfgapi.getRoot()["settings"]["tuning"];
@@ -4481,6 +4553,9 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
 
     const Setting& root = cfg.getRoot();
     const Setting& cfg_signatures = root[name];
+    auto const pcre2_limits = load_pcre2_limits(cfg, {});
+    auto const regex_engine = load_signature_regex_engine(cfg);
+    const bool use_pcre2 = regex_engine == "pcre2";
     int sigs_len = cfg_signatures.getLength();
 
     _dia("Loading %s: %d", name, sigs_len);
@@ -4528,7 +4603,26 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
             if( type == "regex") {
                 _deb(" [%d]: new regex flow match",j);
                 try {
-                    newsig->add(side[0], new regexMatch(sigtext, bytes_start, bytes_max));
+                    baseMatch* matcher = nullptr;
+
+                    if(use_pcre2) {
+                        matcher = new sx::inspect::Pcre2Match(
+                            sigtext, bytes_start, bytes_max, pcre2_limits);
+                    } else {
+                        matcher = new regexMatch(
+                            sigtext, bytes_start, bytes_max);
+                    }
+
+                    newsig->add(side[0], matcher);
+                } catch(sx::inspect::Pcre2CompileError const& e) {
+
+                    _err("Starttls signature %s regex failed to load: index %d, load aborted: %s", newsig->name().c_str() , i, e.what());
+                    Log::get()->events().insert(WAR,"CONFIG: signature[%s/%s/%d]: regex error: '%s'", name, newsig->name().c_str(), j, e.what());
+                    CfgFactory::LOAD_ERRORS = true;
+
+
+                    newsig = nullptr;
+                    break;
                 } catch(std::regex_error const& e) {
 
                     _err("Starttls signature %s regex failed to load: index %d, load aborted: %s", newsig->name().c_str() , i, e.what());
@@ -6626,6 +6720,12 @@ int save_signatures(Config& ex, const std::string& sigset) {
                         sig_type = "regex";
                         sig_expr = rm->expr();
                         sig_correct = true;
+                    } else if(auto pm = dynamic_cast<sx::inspect::Pcre2Match *>(bm.get())) {
+                        // PCRE2 also inherits simpleMatch; preserve its regex
+                        // type before considering the literal matcher fallback.
+                        sig_type = "regex";
+                        sig_expr = pm->expr();
+                        sig_correct = true;
                     } else {
                         auto sm = dynamic_cast<simpleMatch *>(bm.get());
                         if (sm) {
@@ -6820,6 +6920,14 @@ int save_settings(Config& ex) {
     tuning_objects.add("quic_listener_rcvbuf", Setting::TypeInt) = CfgFactory::get()->quic_listener_rcvbuf;
     tuning_objects.add("quic_inbox_packets", Setting::TypeInt) = CfgFactory::get()->quic_inbox_packets;
     tuning_objects.add("quic_inbox_bytes", Setting::TypeInt) = CfgFactory::get()->quic_inbox_bytes;
+    tuning_objects.add("pcre2_match_limit", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.match_limit);
+    tuning_objects.add("pcre2_depth_limit", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.depth_limit);
+    tuning_objects.add("pcre2_heap_limit_kib", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.heap_limit_kib);
+    tuning_objects.add("signature_regex_engine", Setting::TypeString) =
+        CfgFactory::get()->signature_regex_engine;
     tuning_objects.add("host_open_timeout", Setting::TypeInt) = (unsigned short) baseHostCX::params.open_timeout;
     tuning_objects.add("host_idle_timeout", Setting::TypeInt) = (unsigned short) baseHostCX::params.idle_delay;
     tuning_objects.add("nbr_cache_size", Setting::TypeInt) = (int) NbrHood::instance().cache().capacity();

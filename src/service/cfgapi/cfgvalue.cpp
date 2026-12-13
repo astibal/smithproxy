@@ -430,6 +430,29 @@ void CfgValueHelp::init() {
             .may_be_empty(false)
             .value_filter(VALUE_UINT_RANGE<1024,1048576>);
 
+    add("settings.tuning.pcre2_match_limit", "maximum PCRE2 match operations per search")
+            .help_quick("<number>: positive PCRE2 operation limit; default 100000")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1,INT_MAX>);
+    add("settings.tuning.pcre2_depth_limit", "maximum PCRE2 backtracking depth per search")
+            .help_quick("<number>: positive interpreter depth limit; default 1000")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1,INT_MAX>);
+    add("settings.tuning.pcre2_heap_limit_kib", "maximum temporary PCRE2 heap per search")
+            .help_quick("<KiB>: positive interpreter heap limit; default 1024")
+            .may_be_empty(false)
+            .value_filter(VALUE_UINT_RANGE<1,INT_MAX>);
+    add("settings.tuning.signature_regex_engine", "signature regular-expression engine")
+            .help_quick("<builtin|pcre2>: select legacy std::regex or bounded PCRE2; default builtin")
+            .may_be_empty(false)
+            .value_filter(is_in_vector(
+                []() { return std::vector<std::string>{"builtin", "pcre2"}; },
+                "builtin or pcre2"))
+            .suggestion_generator(
+                [](std::string const&, std::string const&) {
+                    return std::vector<std::string>{"builtin", "pcre2"};
+                });
+
 
 
     add("settings.cli", "** configure CLI specific settings");

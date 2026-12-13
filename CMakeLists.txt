@@ -24,6 +24,9 @@ include(CTest)
 include(${PROJECT_SOURCE_DIR}/cmake/QuicBackend.cmake)
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}")
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+
 option(SMITHPROXY_COVERAGE "Instrument Smithproxy tests for GCC line coverage" OFF)
 if(SMITHPROXY_COVERAGE)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -333,6 +336,7 @@ add_executable(smithproxy
         src/inspect/engine/http3_adapter.cpp
         src/inspect/http_diagnostics.cpp
         src/inspect/protocol_views.cpp
+        src/inspect/pcre2_match.cpp
         src/proxy/mitmproxy.cpp
         src/proxy/capture_enrichment.cpp
         src/proxy/capture_protocol_tracer.cpp
@@ -1567,7 +1571,7 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib pthread ssl crypto rt
+target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")

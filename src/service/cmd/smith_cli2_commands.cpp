@@ -180,6 +180,8 @@ std::string status_text(const libcli2::Decorator& decor) {
             first_path = false;
         }
     }
+    output << decor.key("libpcre2-8:") << ' '
+           << libraries.at("pcre2").at("version").get<std::string>() << '\n';
     const auto& ngtcp2 = libraries.at("ngtcp2");
 
     if(ngtcp2.at("enabled").get<bool>()) {
@@ -451,6 +453,12 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
     cli.command("show status")
         .reset_definition()
         .help("Show Smithproxy status")
+        .available_if(exec_mode)
+        .handler(show_status);
+
+    cli.command("show version")
+        .reset_definition()
+        .help("Show Smithproxy and linked library versions")
         .available_if(exec_mode)
         .handler(show_status);
 
