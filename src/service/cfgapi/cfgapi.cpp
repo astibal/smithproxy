@@ -4563,7 +4563,14 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
         auto newsig = std::make_shared<MyDuplexFlowMatch>();
 
 
-        const Setting& signature = cfg_signatures[i];
+        Setting& signature = cfg.getRoot()[name][i];
+
+        // Materialize the compatible default so existing entries expose the
+        // property to the generic CLI editor before their first save.
+        if(!signature.exists("on_match_error")) {
+            signature.add("on_match_error", Setting::TypeString) = "continue";
+        }
+
         load_if_exists_or_keep(signature, "name", newsig->name());
         load_if_exists_or_keep(signature, "side", newsig->sig_side);
         load_if_exists_or_keep(signature, "cat", newsig->sig_category);
@@ -4571,6 +4578,19 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
         load_if_exists_or_keep(signature, "group", newsig->sig_group);
         load_if_exists_or_keep(signature, "enables", newsig->sig_enables);
         load_if_exists_or_keep(signature, "engine", newsig->sig_engine);
+
+        const std::string match_error_action =
+            static_cast<char const*>(signature["on_match_error"]);
+        const bool terminate_on_error = match_error_action == "terminate";
+        const bool continue_on_error = match_error_action == "continue";
+
+        if(!terminate_on_error && !continue_on_error) {
+            throw std::invalid_argument("signature on_match_error must be continue or terminate");
+        }
+
+        if(terminate_on_error) {
+            newsig->on_match_error = MyDuplexFlowMatch::MatchErrorAction::Terminate;
+        }
 
         const Setting& signature_flow = cfg_signatures[i]["flow"];
         int flow_count = signature_flow.getLength();
@@ -6695,6 +6715,7 @@ int save_signatures(Config& ex, const std::string& sigset) {
                 item.add("cat", Setting::TypeString) = my_sig->sig_category;
                 item.add("side", Setting::TypeString) = my_sig->sig_side;
                 item.add("severity", Setting::TypeInt) = my_sig->sig_severity;
+                item.add("on_match_error", Setting::TypeString) = my_sig->match_error_action_name();
                 item.add("group", Setting::TypeString) = my_sig->sig_group;
                 item.add("enables", Setting::TypeString) = my_sig->sig_enables;
                 item.add("engine", Setting::TypeString) = my_sig->sig_engine;

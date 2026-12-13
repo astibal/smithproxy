@@ -169,6 +169,95 @@ void MitmHostCX::engine_run(std::string const& name, sx::engine::EngineCtx &e) c
 
 
 
+// End both legs, but leave object ownership and transaction cleanup to the proxy.
+void MitmHostCX::terminate_signature_session(sx::inspect::Pcre2RuntimeError const& error) {
+
+    signature_terminated_ = true;
+    auto* owner = dynamic_cast<MitmProxy*>(parent_proxy());
+
+    if(owner) owner->state().dead(true);
+    if(peer()) peer()->shutdown();
+
+    shutdown();
+
+    try {
+        signature_log.err("signature error: name='%s', reason=%s, code=%d, action=terminate",
+                          error.signature_name,
+                          sx::inspect::Pcre2Match::error_name(error.error_code()),
+                          error.error_code());
+    }
+    catch(std::bad_alloc const&) {
+        // Both legs are already shut down and the matcher counted the error.
+        // A diagnostic allocation must not escape to the session worker.
+    }
+}
+
+// Unified FlowCtx ingestion must not let a failure escape to the worker thread.
+bool MitmHostCX::ingest(char side, buffer const& data) {
+
+    if(signature_terminated_) return false;
+
+    try {
+        return AppHostCX::ingest(side, data);
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+        return false;
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::pre_read() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::pre_read();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::post_read() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::post_read();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::pre_write() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::pre_write();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
+// Legacy inspection also uses the same session-local termination policy.
+void MitmHostCX::post_write() {
+
+    if(signature_terminated_) return;
+
+    try {
+        AppHostCX::post_write();
+    }
+    catch(sx::inspect::Pcre2RuntimeError const& error) {
+        terminate_signature_session(error);
+    }
+}
+
 void MitmHostCX::inspect(char side) {
 
     auto const cur_pos = cflow().pos_size();

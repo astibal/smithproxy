@@ -455,6 +455,19 @@ void CfgValueHelp::init() {
 
 
 
+    for(auto const* section : {"detection_signatures", "starttls_signatures"}) {
+        add(std::string(section) + ".[x].on_match_error", "action on PCRE2 runtime failure")
+            .help_quick("<continue|terminate>: continue traffic or terminate the session; default continue")
+            .may_be_empty(false)
+            .value_filter(is_in_vector(
+                []() { return std::vector<std::string>{"continue", "terminate"}; },
+                "continue or terminate"))
+            .suggestion_generator(
+                [](std::string const&, std::string const&) {
+                    return std::vector<std::string>{"continue", "terminate"};
+                });
+    }
+
     add("settings.cli", "** configure CLI specific settings");
     add("settings.cli.port", "base port where CLI is listening for telnet connections")
         .may_be_empty(false)

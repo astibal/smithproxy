@@ -3,7 +3,8 @@
 #include <inspect/pcre2_limits.hpp>
 #include <signature.hpp>
 
-#include <atomic>
+#include <ctime>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -27,6 +28,19 @@ private:
     std::size_t error_offset_;
 };
 
+// Carries a failed invocation through signature evaluation without allocating.
+// The signature name is borrowed only during synchronous stack unwinding.
+class Pcre2RuntimeError : public std::exception {
+public:
+    explicit Pcre2RuntimeError(int code) noexcept : code_(code) {}
+    char const* what() const noexcept override { return "PCRE2 runtime failure"; }
+    int error_code() const noexcept { return code_; }
+    char const* signature_name = "unknown";
+
+private:
+    int code_;
+};
+
 // Adapts the resource-limited PCRE2 matcher to Socle's match interface.
 class Pcre2Match : public simpleMatch {
 public:
@@ -45,7 +59,18 @@ public:
                           std::string& subject) override;
 
     bool jit_enabled() const noexcept;
-    std::uint64_t match_errors() const noexcept;
+    // Runtime failures belong to this component, including repeated attempts.
+    struct ErrorStats {
+        std::uint64_t errors = 0;
+        std::uint64_t limit_hits = 0;
+        std::uint64_t allocation_failures = 0;
+        int last_code = 0;
+        std::time_t last_at = 0;
+    };
+
+    std::uint64_t match_errors() const;
+    ErrorStats error_stats() const;
+    static char const* error_name(int error_code) noexcept;
 
 private:
     // Compiles the byte-oriented expression and attempts JIT compilation.
@@ -60,7 +85,8 @@ private:
     pcre2_code* code_ = nullptr;
     Pcre2Limits limits_;
     bool jit_enabled_ = false;
-    std::atomic<std::uint64_t> match_errors_ {0};
+    mutable std::mutex error_mutex_;
+    ErrorStats error_stats_;
 };
 
 } // namespace sx::inspect

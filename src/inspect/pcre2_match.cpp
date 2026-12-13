@@ -109,9 +109,30 @@ bool Pcre2Match::jit_enabled() const noexcept {
     return jit_enabled_;
 }
 
-std::uint64_t Pcre2Match::match_errors() const noexcept {
+std::uint64_t Pcre2Match::match_errors() const {
 
-    return match_errors_.load(std::memory_order_relaxed);
+    return error_stats().errors;
+}
+
+// Snapshot only on diagnostic reads; successful matches never take this lock.
+Pcre2Match::ErrorStats Pcre2Match::error_stats() const {
+
+    std::lock_guard<std::mutex> guard(error_mutex_);
+    return error_stats_;
+}
+
+// Stable labels need no allocation, including the memory-exhaustion path.
+char const* Pcre2Match::error_name(int error_code) noexcept {
+
+    switch(error_code) {
+        case 0: return "none";
+        case PCRE2_ERROR_MATCHLIMIT: return "match_limit";
+        case PCRE2_ERROR_DEPTHLIMIT: return "depth_limit";
+        case PCRE2_ERROR_HEAPLIMIT: return "heap_limit";
+        case PCRE2_ERROR_JIT_STACKLIMIT: return "jit_stack_limit";
+        case PCRE2_ERROR_NOMEMORY: return "no_memory";
+        default: return "runtime_error";
+    }
 }
 
 // Compiles in byte mode with ECMAScript-compatible newline handling.
@@ -169,7 +190,7 @@ range Pcre2Match::run_match(std::string const& subject) {
 
     if(!match_data || !match_context) {
         report_match_error(PCRE2_ERROR_NOMEMORY);
-        return NULLRANGE;
+        throw Pcre2RuntimeError(PCRE2_ERROR_NOMEMORY);
     }
 
     // PCRE2 applies match_limit to interpreted and JIT execution. The depth
@@ -192,7 +213,7 @@ range Pcre2Match::run_match(std::string const& subject) {
 
     if(match_failed) {
         report_match_error(result);
-        return NULLRANGE;
+        throw Pcre2RuntimeError(result);
     }
 
     auto const* offsets = pcre2_get_ovector_pointer(match_data.get());
@@ -204,14 +225,32 @@ range Pcre2Match::run_match(std::string const& subject) {
 // Reports the first error and subsequent powers of two to prevent log floods.
 void Pcre2Match::report_match_error(int error_code) {
 
-    auto const count =
-        match_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool interpreter_limit = error_code == PCRE2_ERROR_MATCHLIMIT ||
+        error_code == PCRE2_ERROR_DEPTHLIMIT || error_code == PCRE2_ERROR_HEAPLIMIT;
+    const bool jit_limit = error_code == PCRE2_ERROR_JIT_STACKLIMIT;
+    const bool allocation_failed = error_code == PCRE2_ERROR_NOMEMORY;
+    std::uint64_t count = 0;
+    {
+        std::lock_guard<std::mutex> guard(error_mutex_);
+        count = ++error_stats_.errors;
+
+        if(interpreter_limit || jit_limit) ++error_stats_.limit_hits;
+        if(allocation_failed) ++error_stats_.allocation_failures;
+
+        error_stats_.last_code = error_code;
+        error_stats_.last_at = std::time(nullptr);
+    }
     const bool first_or_power_of_two = (count & (count - 1)) == 0;
 
     if(first_or_power_of_two) {
-        _err("Pcre2Match: match failed %llu times: %s",
-             static_cast<unsigned long long>(count),
-             error_message(error_code).c_str());
+        try {
+            _err("Pcre2Match: match failed %llu times: %s (code %d)",
+                 static_cast<unsigned long long>(count), error_name(error_code), error_code);
+        }
+        catch(std::bad_alloc const&) {
+            // The error is already counted. Diagnostic allocation failure must
+            // not replace the original error or bypass its signature policy.
+        }
     }
 }
 

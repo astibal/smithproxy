@@ -2991,11 +2991,15 @@ static int signature_report(DiagCli* cli, bool brief) {
     std::ostringstream out;
     out << "Signatures: " << signatures.size() << "\n"
         << "Completed detections for current loaded instances; reload resets counters.\n"
-        << "Counts are detections, not requests. Older flows may retain older instances.\n\n";
+        << "Counts are detections, not requests. Older flows may retain older instances.\n"
+        << "Errors count failed regex calls; Limits and No memory are subsets.\n\n";
 
     if(brief) {
         out << std::left << std::setw(name_width + 2) << "Signature"
             << std::right << std::setw(12) << "Matches"
+            << std::setw(10) << "Errors"
+            << std::setw(10) << "Limits"
+            << std::setw(10) << "No memory"
             << std::setw(16) << "Last hit ago"
             << std::setw(16) << "Loaded ago" << "\n";
     }
@@ -3009,6 +3013,7 @@ static int signature_report(DiagCli* cli, bool brief) {
         }
 
         const auto stats = sx->match_stats();
+        const auto errors = sx->regex_error_stats();
         std::string last_ago = "never";
 
         if(stats.matches > 0) {
@@ -3018,6 +3023,9 @@ static int signature_report(DiagCli* cli, bool brief) {
         if(brief) {
             out << std::left << std::setw(name_width + 2) << sx->name()
                 << std::right << std::setw(12) << stats.matches
+                << std::setw(10) << errors.errors
+                << std::setw(10) << errors.limit_hits
+                << std::setw(10) << errors.allocation_failures
                 << std::setw(16) << last_ago
                 << std::setw(16) << (std::to_string(stats.age_seconds) + "s") << "\n";
             continue;
@@ -3032,6 +3040,13 @@ static int signature_report(DiagCli* cli, bool brief) {
             << "  engine:     " << sx->sig_engine << "\n"
             << "  components: " << sx->sig_chain().size() << "\n"
             << "  matches:    " << stats.matches << "\n"
+            << "  on error:   " << sx->match_error_action_name() << "\n"
+            << "  errors:     " << errors.errors << "\n"
+            << "  limit hits: " << errors.limit_hits << "\n"
+            << "  no memory:  " << errors.allocation_failures << "\n"
+            << "  last error: " << sx::inspect::Pcre2Match::error_name(errors.last_code)
+            << " (code " << errors.last_code << ", "
+            << signature_timestamp(errors.last_at) << ")\n"
             << "  last match: " << signature_timestamp(stats.last_match)
             << " (" << last_ago << ")\n"
             << "  loaded:     " << signature_timestamp(stats.loaded_at)

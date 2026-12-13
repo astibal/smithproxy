@@ -44,6 +44,7 @@
 #include <apphostcx.hpp>
 #include <policy/inspectors.hpp>
 #include <proxy/flowctx.hpp>
+#include <inspect/pcre2_match.hpp>
 
 class MitmHostCX : public AppHostCX {
 public:
@@ -61,6 +62,17 @@ public:
 
     std::vector<std::unique_ptr<Inspector>> inspectors_;
     void inspect(char side) override;
+
+    // Contain signature failures for both unified and legacy inspection paths.
+    bool ingest(char side, buffer const& data);
+    void pre_read() override;
+    void post_read() override;
+    void pre_write() override;
+    void post_write() override;
+    bool signature_terminated() const noexcept { return signature_terminated_; }
+
+    // Close descriptors without destroying contexts during a proxy traversal.
+    void terminate_signature_session(sx::inspect::Pcre2RuntimeError const& error);
     void on_detect(std::shared_ptr<duplexFlowMatch> x_sig, flowMatchState& s, vector_range& r) override;
 
     void flow_context(std::shared_ptr<FlowCtx> ctx) { flow_ctx_ = std::move(ctx); }
@@ -135,7 +147,9 @@ public:
 
 private:
     logan_lite log {"proxy"};
-    // Dedicated topic for complete signature hits, shared across connections.
+    bool signature_terminated_ = false;
+
+    // Dedicated topic for signature outcomes, shared across connections.
     static inline logan_lite signature_log {"signature"};
 
 };
