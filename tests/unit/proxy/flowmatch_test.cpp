@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <inspect/pcre2_match.hpp>
 #include <signature.hpp>
 
 #include <algorithm>
@@ -17,25 +18,40 @@ struct SigStep {
     unsigned bytes;
 };
 
+enum class RegexEngine {
+    standard,
+    pcre2,
+};
+
+baseMatch* make_regex_match(std::string& pattern, unsigned offset,
+                            unsigned bytes, RegexEngine engine) {
+    if(engine == RegexEngine::pcre2) {
+        return new sx::inspect::Pcre2Match(pattern, offset, bytes);
+    }
+    return new regexMatch(pattern, offset, bytes);
+}
+
 std::shared_ptr<duplexFlowMatch> make_signature(
-    std::string name, std::vector<SigStep> const& steps) {
+    std::string name, std::vector<SigStep> const& steps,
+    RegexEngine engine = RegexEngine::pcre2) {
     auto signature = std::make_shared<duplexFlowMatch>();
     signature->name() = std::move(name);
     for(auto const& step : steps) {
         auto pattern = step.pattern;
         signature->add(step.side,
-            new regexMatch(pattern, step.offset, step.bytes));
+            make_regex_match(pattern, step.offset, step.bytes, engine));
     }
     return signature;
 }
 
 std::shared_ptr<duplexFlowMatch> starttls_signature(
     std::string name, std::string request, unsigned request_bytes,
-    std::string response, unsigned response_bytes) {
+    std::string response, unsigned response_bytes,
+    RegexEngine engine = RegexEngine::pcre2) {
     return make_signature(std::move(name), {
         {'r', std::move(request), 0, request_bytes},
         {'w', std::move(response), 0, response_bytes},
-    });
+    }, engine);
 }
 
 bool append_and_update(duplexFlow& flow, flowMatchState& state,
@@ -66,6 +82,7 @@ struct StartTlsCase {
     const char* request;
     const char* response;
     const char* rejected_response;
+    RegexEngine engine;
 };
 
 class StartTlsFlowMatch : public testing::TestWithParam<StartTlsCase> {};
@@ -74,7 +91,7 @@ TEST_P(StartTlsFlowMatch, MatchesCompleteDialog) {
     auto const& test = GetParam();
     auto signature = starttls_signature(
         test.name, test.request_pattern, test.request_bytes,
-        test.response_pattern, test.response_bytes);
+        test.response_pattern, test.response_bytes, test.engine);
     duplexFlow flow;
     flowMatchState state;
 
@@ -87,7 +104,7 @@ TEST_P(StartTlsFlowMatch, MatchesBytewiseFragmentedDialog) {
     auto const& test = GetParam();
     auto signature = starttls_signature(
         test.name, test.request_pattern, test.request_bytes,
-        test.response_pattern, test.response_bytes);
+        test.response_pattern, test.response_bytes, test.engine);
     duplexFlow flow;
     flowMatchState state;
 
@@ -99,7 +116,7 @@ TEST_P(StartTlsFlowMatch, RejectsNegativeResponse) {
     auto const& test = GetParam();
     auto signature = starttls_signature(
         test.name, test.request_pattern, test.request_bytes,
-        test.response_pattern, test.response_bytes);
+        test.response_pattern, test.response_bytes, test.engine);
     duplexFlow flow;
     flowMatchState state;
 
@@ -114,26 +131,51 @@ INSTANTIATE_TEST_SUITE_P(ConfiguredSignatures, StartTlsFlowMatch,
         StartTlsCase{
             "smtp", "^STARTTLS", 16, "^2[0-5]0 [^\\r\\n]*\\r\\n", 512,
             "STARTTLS\r\n", "220 Ready to start TLS\r\n",
-            "454 TLS temporarily unavailable\r\n"},
+            "454 TLS temporarily unavailable\r\n", RegexEngine::standard},
+        StartTlsCase{
+            "smtp", "^STARTTLS", 16, "^2[0-5]0 [^\\r\\n]*\\r\\n", 512,
+            "STARTTLS\r\n", "220 Ready to start TLS\r\n",
+            "454 TLS temporarily unavailable\r\n", RegexEngine::pcre2},
         StartTlsCase{
             "imap", ". STARTTLS\\r\\n", 16, ". OK[^\\r\\n]*\\r\\n", 512,
             "a STARTTLS\r\n", "a OK Begin TLS negotiation\r\n",
-            "a NO STARTTLS unavailable\r\n"},
+            "a NO STARTTLS unavailable\r\n", RegexEngine::standard},
+        StartTlsCase{
+            "imap", ". STARTTLS\\r\\n", 16, ". OK[^\\r\\n]*\\r\\n", 512,
+            "a STARTTLS\r\n", "a OK Begin TLS negotiation\r\n",
+            "a NO STARTTLS unavailable\r\n", RegexEngine::pcre2},
         StartTlsCase{
             "pop3", "^STLS\\r\\n", 10, "^[+]OK[^\\r\\n]*\\r\\n", 512,
             "STLS\r\n", "+OK Begin TLS negotiation\r\n",
-            "-ERR TLS unavailable\r\n"},
+            "-ERR TLS unavailable\r\n", RegexEngine::standard},
+        StartTlsCase{
+            "pop3", "^STLS\\r\\n", 10, "^[+]OK[^\\r\\n]*\\r\\n", 512,
+            "STLS\r\n", "+OK Begin TLS negotiation\r\n",
+            "-ERR TLS unavailable\r\n", RegexEngine::pcre2},
         StartTlsCase{
             "ftp", "^AUTH TLS\\r\\n", 10,
             "^[2][0-9][0-9] AUTH[^\\r\\n]*\\r\\n", 512,
             "AUTH TLS\r\n", "234 AUTH TLS successful\r\n",
-            "534 AUTH TLS unavailable\r\n"},
+            "534 AUTH TLS unavailable\r\n", RegexEngine::standard},
+        StartTlsCase{
+            "ftp", "^AUTH TLS\\r\\n", 10,
+            "^[2][0-9][0-9] AUTH[^\\r\\n]*\\r\\n", 512,
+            "AUTH TLS\r\n", "234 AUTH TLS successful\r\n",
+            "534 AUTH TLS unavailable\r\n", RegexEngine::pcre2},
         StartTlsCase{
             "xmpp", "^<starttls [^>/]+xmpp-tls[^>/]/>", 64,
             "^<proceed [^>/]+xmpp-tls[^>/]/>", 64,
             "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
             "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
-            "<failure xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"},
+            "<failure xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
+            RegexEngine::standard},
+        StartTlsCase{
+            "xmpp", "^<starttls [^>/]+xmpp-tls[^>/]/>", 64,
+            "^<proceed [^>/]+xmpp-tls[^>/]/>", 64,
+            "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
+            "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
+            "<failure xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>",
+            RegexEngine::pcre2},
         StartTlsCase{
             "http-connect", "^CONNECT [^ ]+:443[^\\r]*\\r\\n", 200,
             "^HTTP/1.[01] 2[0-9][0-9][^\\r\\n]*\\r\\n"
@@ -141,12 +183,24 @@ INSTANTIATE_TEST_SUITE_P(ConfiguredSignatures, StartTlsFlowMatch,
             "CONNECT origin.invalid:443 HTTP/1.1\r\n"
             "Host: origin.invalid:443\r\n\r\n",
             "HTTP/1.1 200 Connection established\r\n\r\n",
-            "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"}
+            "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            RegexEngine::standard},
+        StartTlsCase{
+            "http-connect", "^CONNECT [^ ]+:443[^\\r]*\\r\\n", 200,
+            "^HTTP/1.[01] 2[0-9][0-9][^\\r\\n]*\\r\\n"
+            "([^\\r\\n]*\\r\\n)*\\r\\n", 4096,
+            "CONNECT origin.invalid:443 HTTP/1.1\r\n"
+            "Host: origin.invalid:443\r\n\r\n",
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            RegexEngine::pcre2}
     ),
     [](testing::TestParamInfo<StartTlsCase> const& info) {
         auto name = std::string(info.param.name);
         std::replace(name.begin(), name.end(), '-', '_');
-        return name;
+        auto const suffix = info.param.engine == RegexEngine::pcre2
+            ? "_pcre2" : "_std";
+        return name + suffix;
     });
 
 TEST(FlowMatchState, IgnoresEarlierProtocolDialog) {

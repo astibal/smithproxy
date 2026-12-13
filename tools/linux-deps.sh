@@ -54,7 +54,7 @@ install_apt_dependencies() {
         ca-certificates wget curl \
         git g++ cmake make pkg-config build-essential \
         python3 python3-dev python3-cryptography python3-pyroute2 python3-pyparsing \
-        libconfig-dev libconfig++-dev \
+        libconfig-dev libconfig++-dev libpcre2-dev \
         libssl-dev libssh-4 libssh-dev libarchive-dev libunwind-dev libmicrohttpd-dev libcurl4-openssl-dev \
         libpam0g-dev \
         iptables iproute2 telnet \
@@ -66,7 +66,7 @@ install_apk_dependencies() {
         ca-certificates wget curl bash \
         git g++ cmake make pkgconf musl-dev linux-headers bsd-compat-headers \
         python3 python3-dev py3-cryptography py3-pyroute2 \
-        libconfig-dev openssl-dev libssh libssh-dev libarchive-dev libunwind-dev libmicrohttpd-dev curl-dev \
+        libconfig-dev pcre2-dev openssl-dev libssh libssh-dev libarchive-dev libunwind-dev libmicrohttpd-dev curl-dev \
         linux-pam-dev \
         iptables iproute2 busybox-extras \
         swig libffi-dev libxml2-dev libxslt-dev xmlsec-dev
@@ -79,7 +79,7 @@ install_dnf_dependencies() {
         ca-certificates wget curl-minimal \
         git gcc-c++ cmake make pkg-config \
         python3 python3-devel python3-cryptography python3-pyroute2 python3-pyparsing \
-        libconfig-devel openssl-devel libssh libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
+        libconfig-devel pcre2-devel openssl-devel libssh libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
         libcurl-devel pam-devel \
         iptables iproute telnet \
         swig libffi-devel libxml2-devel libxslt-devel xmlsec1-devel
@@ -98,7 +98,7 @@ install_zypper_dependencies() {
         ca-certificates wget curl \
         git gcc-c++ cmake make pkg-config \
         python3 python3-devel python3-cryptography python3-pyroute2 python3-pyparsing \
-        libconfig-devel libopenssl-devel libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
+        libconfig-devel pcre2-devel libopenssl-devel libssh-devel libarchive-devel libunwind-devel libmicrohttpd-devel \
         libcurl-devel pam-devel \
         iptables iproute2 telnet \
         swig libffi-devel libxml2-devel libxslt-devel xmlsec1-devel

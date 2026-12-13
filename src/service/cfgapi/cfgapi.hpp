@@ -54,6 +54,7 @@
 #include <ext/libcidr/cidr.hpp>
 #include <ranges.hpp>
 #include <policy/policy.hpp>
+#include <inspect/pcre2_limits.hpp>
 #include <sslcom.hpp>
 #include <traflog/pcaplog.hpp>
 
@@ -350,6 +351,10 @@ public:
     // Payload storage grows on demand; these values do not reserve memory.
     int quic_inbox_packets = 16384;
     int quic_inbox_bytes = 16 * 1024 * 1024;
+    // Applied to newly loaded signature matchers. A signature reload publishes
+    // a complete new matcher tree, so active readers retain a consistent copy.
+    sx::inspect::Pcre2Limits pcre2_limits;
+    std::string signature_regex_engine = "builtin";
     int num_workers_udp  = 0;
     int num_workers_socks = 0;
     int num_workers_http_connect = 0;

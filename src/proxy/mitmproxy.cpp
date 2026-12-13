@@ -2281,6 +2281,9 @@ void MitmProxy::on_left_bytes(baseHostCX* cx) {
     auto tx = flow_ctx_->begin(
         FlowCtx::Dir::I2R, cx->to_read(), cx->meter_read_bytes);
 
+    // A terminating signature failure closes both legs during begin().
+    if(state().dead()) return;
+
     bool redirected = handle_requirements(cx);
 
     if(tls_replacement_pending) {
@@ -2376,6 +2379,9 @@ void MitmProxy::on_right_bytes(baseHostCX* cx) {
 
     auto tx = flow_ctx_->begin(
         FlowCtx::Dir::R2I, cx->to_read(), cx->meter_read_bytes);
+
+    // A terminating signature failure closes both legs during begin().
+    if(state().dead()) return;
 
     bool redirected = handle_requirements(cx->peer());
 
