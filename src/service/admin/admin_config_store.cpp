@@ -7,6 +7,7 @@
 #include <utils/crypto.hpp>
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -21,6 +22,11 @@ std::string detail_for(sx::admin::ChangeStatus status) {
             return "administrator name is invalid";
         case Status::invalid_password:
             return "administrator password is invalid";
+        case Status::invalid_public_key:
+            return "administrator public key is invalid";
+        case Status::public_key_required:
+            return "administrator requires a public key before password "
+                "authentication can be disabled";
         case Status::already_exists:
             return "administrator already exists";
         case Status::not_found:
@@ -59,9 +65,16 @@ Admins ConfigStore::read() const {
     return Admins::parse(archive.archive().at(config_path).data);
 }
 
-AuthenticationStatus ConfigStore::authenticate(
+AuthenticationStatus ConfigStore::authenticate_password(
     std::string_view name, std::string_view password) const {
-    return read().authenticate(name, password);
+    return read().authenticate_password(name, password);
+}
+
+bool ConfigStore::authorize_public_key(
+    const std::string_view name,
+    const std::string_view public_key) const {
+
+    return read().authorize_public_key(name, public_key);
 }
 
 ChangeResult ConfigStore::create(
@@ -229,6 +242,63 @@ ChangeResult ConfigStore::set_enabled(
         });
 }
 
+ChangeResult ConfigStore::set_authorized_keys(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::vector<std::string> authorized_keys) {
+
+    if(!valid_name(name)) {
+        return {
+            ChangeStatus::invalid_name,
+            {},
+            detail_for(ChangeStatus::invalid_name),
+        };
+    }
+    const bool valid_keys = authorized_keys.size() <= maximum_authorized_keys &&
+        std::all_of(
+            authorized_keys.begin(), authorized_keys.end(), valid_authorized_key);
+    std::set<std::string> unique_keys;
+    for(const auto& key : authorized_keys) {
+        const auto identity = authorized_key_identity(key);
+        if(identity) unique_keys.emplace(*identity);
+    }
+    if(!valid_keys || unique_keys.size() != authorized_keys.size()) {
+        return {
+            ChangeStatus::invalid_public_key,
+            {},
+            "administrator authorized keys are invalid",
+        };
+    }
+
+    return apply_change(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        [name = std::string(name), keys = std::move(authorized_keys)](Admins& admins) mutable {
+            return replace_authorized_keys(admins, name, std::move(keys));
+        });
+}
+
+ChangeResult ConfigStore::set_password_authentication(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    const bool enabled) {
+
+    if(!valid_name(name)) {
+        return {
+            ChangeStatus::invalid_name,
+            {},
+            detail_for(ChangeStatus::invalid_name),
+        };
+    }
+
+    return apply_change(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        [name = std::string(name), enabled](Admins& admins) {
+            return update_password_authentication(admins, name, enabled);
+        });
+}
+
 ChangeResult ConfigStore::remove(
     std::string expected_revision,
     std::string expected_archive_hash,
@@ -334,7 +404,11 @@ ChangeStatus ConfigStore::replace_password(
     }
 
     const bool enabled = current->enabled;
-    admins.upsert({std::move(name), enabled, std::move(verifier)});
+    auto authorized_keys = current->authorized_keys;
+    admins.upsert({
+        std::move(name), enabled, std::move(verifier),
+        std::move(authorized_keys), current->password_authentication,
+    });
     return ChangeStatus::written;
 }
 
@@ -349,7 +423,11 @@ ChangeStatus ConfigStore::initialize_unset_password(
         return ChangeStatus::already_exists;
     }
 
-    admins.upsert({std::move(name), true, std::move(verifier)});
+    auto authorized_keys = current->authorized_keys;
+    admins.upsert({
+        std::move(name), true, std::move(verifier),
+        std::move(authorized_keys), current->password_authentication,
+    });
     return ChangeStatus::written;
 }
 
@@ -371,7 +449,49 @@ ChangeStatus ConfigStore::update_enabled(
         return ChangeStatus::written;
     }
 
-    admins.upsert({current->name, enabled, current->password_verifier});
+    admins.upsert({
+        current->name, enabled, current->password_verifier,
+        current->authorized_keys, current->password_authentication,
+    });
+    return ChangeStatus::written;
+}
+
+ChangeStatus ConfigStore::replace_authorized_keys(
+    Admins& admins,
+    const std::string_view name,
+    std::vector<std::string> authorized_keys) {
+
+    const auto* current = admins.find(name);
+    if(!current) return ChangeStatus::not_found;
+    if(authorized_keys.empty() && !current->password_authentication) {
+        return ChangeStatus::public_key_required;
+    }
+
+    admins.upsert({
+        current->name, current->enabled, current->password_verifier,
+        std::move(authorized_keys), current->password_authentication,
+    });
+    return ChangeStatus::written;
+}
+
+ChangeStatus ConfigStore::update_password_authentication(
+    Admins& admins,
+    const std::string_view name,
+    const bool enabled) {
+
+    const auto* current = admins.find(name);
+    if(!current) return ChangeStatus::not_found;
+    if(!enabled && current->authorized_keys.empty()) {
+        return ChangeStatus::public_key_required;
+    }
+    if(current->password_authentication == enabled) {
+        return ChangeStatus::written;
+    }
+
+    admins.upsert({
+        current->name, current->enabled, current->password_verifier,
+        current->authorized_keys, enabled,
+    });
     return ChangeStatus::written;
 }
 

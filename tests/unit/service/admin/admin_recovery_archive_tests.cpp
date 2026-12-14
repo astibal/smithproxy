@@ -75,17 +75,17 @@ TEST_F(AdminRecoveryArchiveTest, PreservesValidAccountsAndPublishesRecoveryCopy)
     EXPECT_TRUE(recovered.find("admin")->enabled);
     EXPECT_TRUE(recovered.find("alice")->enabled);
     EXPECT_EQ(
-        recovered.authenticate("admin", "new admin password"),
+        recovered.authenticate_password("admin", "new admin password"),
         sx::admin::AuthenticationStatus::authenticated);
     EXPECT_EQ(
-        recovered.authenticate("alice", "old alice password"),
+        recovered.authenticate_password("alice", "old alice password"),
         sx::admin::AuthenticationStatus::denied);
 
     const auto backup = sx::cfg::CfgTar::read_file(
         archive_path_ + ".previous.bak.cftar");
     const auto previous = sx::admin::Admins::parse(backup.at("admin.cfg").data);
     EXPECT_EQ(
-        previous.authenticate("alice", "old alice password"),
+        previous.authenticate_password("alice", "old alice password"),
         sx::admin::AuthenticationStatus::authenticated);
 }
 
@@ -99,7 +99,7 @@ TEST_F(AdminRecoveryArchiveTest, CreatesUnsetAdminWhenConfigIsMissing) {
     const auto recovered = saved_admins();
     ASSERT_NE(recovered.find("admin"), nullptr);
     EXPECT_EQ(
-        recovered.authenticate("admin", ""),
+        recovered.authenticate_password("admin", ""),
         sx::admin::AuthenticationStatus::password_change_required);
 }
 
@@ -114,6 +114,6 @@ TEST_F(AdminRecoveryArchiveTest, RebuildsInvalidConfigWithOnlyAdmin) {
     const auto recovered = saved_admins();
     ASSERT_EQ(recovered.administrators().size(), 1U);
     EXPECT_EQ(
-        recovered.authenticate("admin", "replacement password"),
+        recovered.authenticate_password("admin", "replacement password"),
         sx::admin::AuthenticationStatus::authenticated);
 }

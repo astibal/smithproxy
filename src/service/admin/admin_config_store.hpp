@@ -16,6 +16,8 @@ enum class ChangeStatus {
     written,
     invalid_name,
     invalid_password,
+    invalid_public_key,
+    public_key_required,
     already_exists,
     not_found,
     last_enabled_administrator,
@@ -48,9 +50,12 @@ public:
     // A missing resource represents an empty, not-yet-configured admin store.
     [[nodiscard]] Admins read() const;
 
-    // Authenticates against the current persisted admin.cfg snapshot.
-    [[nodiscard]] AuthenticationStatus authenticate(
+    // Authenticates a password against the current persisted admin.cfg snapshot.
+    [[nodiscard]] AuthenticationStatus authenticate_password(
         std::string_view name, std::string_view password) const;
+    // Authorizes a previously authenticated public key against that snapshot.
+    [[nodiscard]] bool authorize_public_key(
+        std::string_view name, std::string_view public_key) const;
 
     // The following changes require the caller's expected revision and archive
     // hash. They publish admin.cfg atomically through the shared Core writer.
@@ -72,6 +77,15 @@ public:
                              std::string expected_archive_hash,
                              std::string_view name,
                              bool enabled);
+    ChangeResult set_authorized_keys(std::string expected_revision,
+                                     std::string expected_archive_hash,
+                                     std::string_view name,
+                                     std::vector<std::string> authorized_keys);
+    ChangeResult set_password_authentication(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        bool enabled);
     ChangeResult remove(std::string expected_revision,
                         std::string expected_archive_hash,
                         std::string_view name);
@@ -98,6 +112,12 @@ private:
     static ChangeStatus initialize_unset_password(
         Admins& admins, std::string name, std::string verifier);
     static ChangeStatus update_enabled(
+        Admins& admins, std::string_view name, bool enabled);
+    static ChangeStatus replace_authorized_keys(
+        Admins& admins,
+        std::string_view name,
+        std::vector<std::string> authorized_keys);
+    static ChangeStatus update_password_authentication(
         Admins& admins, std::string_view name, bool enabled);
     static ChangeStatus erase_administrator(
         Admins& admins, std::string_view name);

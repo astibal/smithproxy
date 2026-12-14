@@ -6,6 +6,11 @@
 
 namespace {
 
+constexpr std::string_view test_public_key =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+constexpr std::string_view test_public_key_with_comment =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/ astib@razer";
+
 class TestAdminArchive final : public sx::cfg::CfgArchiveStorage {
 public:
     [[nodiscard]] bool available() const override { return source.has_value(); }
@@ -91,7 +96,7 @@ TEST_F(AdminConfigStoreTest, MissingAdminConfigWaitsForStartupBootstrap) {
     const auto config = store().read();
 
     EXPECT_TRUE(config.administrators().empty());
-    EXPECT_EQ(store().authenticate("legacy-admin", "password"),
+    EXPECT_EQ(store().authenticate_password("legacy-admin", "password"),
               sx::admin::AuthenticationStatus::pam_candidate);
     EXPECT_EQ(archive.writes, 0);
     EXPECT_FALSE(archive.restart_needed);
@@ -144,7 +149,7 @@ TEST_F(AdminConfigStoreTest, InitializesOnlyAnUnsetAdminPassword) {
     EXPECT_TRUE(first.changed);
     EXPECT_EQ(archive.writes, 1);
     EXPECT_EQ(
-        store().authenticate("admin", "first password"),
+        store().authenticate_password("admin", "first password"),
         sx::admin::AuthenticationStatus::authenticated);
 
     const auto second = store().initialize_password(
@@ -154,10 +159,10 @@ TEST_F(AdminConfigStoreTest, InitializesOnlyAnUnsetAdminPassword) {
     EXPECT_EQ(second.detail, "admin password is already initialized");
     EXPECT_EQ(archive.writes, 1);
     EXPECT_EQ(
-        store().authenticate("admin", "first password"),
+        store().authenticate_password("admin", "first password"),
         sx::admin::AuthenticationStatus::authenticated);
     EXPECT_EQ(
-        store().authenticate("admin", "attacker password"),
+        store().authenticate_password("admin", "attacker password"),
         sx::admin::AuthenticationStatus::denied);
 }
 
@@ -189,6 +194,78 @@ TEST_F(AdminConfigStoreTest, IdenticalStateChangeDoesNotPublishOrRequireRestart)
     EXPECT_FALSE(result.changed);
     EXPECT_EQ(archive.writes, 1);
     EXPECT_FALSE(archive.restart_needed);
+}
+
+TEST_F(AdminConfigStoreTest, ReplacesAuthorizedKeysWithoutChangingPassword) {
+    ASSERT_TRUE(store().create(
+        board.revision_current(), hash(), "alice", "alice password").ok());
+
+    const auto result = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice",
+        {std::string(test_public_key_with_comment)});
+
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.changed);
+    const auto config = store().read();
+    EXPECT_TRUE(config.authorize_public_key("alice", test_public_key));
+    EXPECT_EQ(
+        config.authenticate_password("alice", "alice password"),
+        sx::admin::AuthenticationStatus::authenticated);
+}
+
+TEST_F(AdminConfigStoreTest, RejectsInvalidOrDuplicateAuthorizedKeys) {
+    ASSERT_TRUE(store().create(
+        board.revision_current(), hash(), "alice", "alice password").ok());
+
+    const auto invalid = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice", {"not-a-key"});
+    const auto duplicate = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice",
+        {std::string(test_public_key), std::string(test_public_key_with_comment)});
+
+    EXPECT_EQ(invalid.status, sx::admin::ChangeStatus::invalid_public_key);
+    EXPECT_EQ(duplicate.status, sx::admin::ChangeStatus::invalid_public_key);
+}
+
+TEST_F(AdminConfigStoreTest, EnforcesKeyOnlyAdministratorInvariant) {
+    ASSERT_TRUE(store().create(
+        board.revision_current(), hash(), "alice", "alice password").ok());
+
+    const auto missing_key = store().set_password_authentication(
+        board.revision_current(), hash(), "alice", false);
+    EXPECT_EQ(missing_key.status, sx::admin::ChangeStatus::public_key_required);
+
+    ASSERT_TRUE(store().set_authorized_keys(
+        board.revision_current(), hash(), "alice",
+        {std::string(test_public_key)}).ok());
+    const auto disabled = store().set_password_authentication(
+        board.revision_current(), hash(), "alice", false);
+    ASSERT_TRUE(disabled.ok());
+    EXPECT_TRUE(disabled.changed);
+    EXPECT_EQ(
+        store().authenticate_password("alice", "alice password"),
+        sx::admin::AuthenticationStatus::denied);
+    EXPECT_TRUE(store().authorize_public_key("alice", test_public_key));
+
+    const auto remove_last_key = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice", {});
+    EXPECT_EQ(
+        remove_last_key.status,
+        sx::admin::ChangeStatus::public_key_required);
+
+    ASSERT_TRUE(store().change_password(
+        board.revision_current(), hash(), "alice", "replacement password").ok());
+    EXPECT_EQ(
+        store().authenticate_password("alice", "replacement password"),
+        sx::admin::AuthenticationStatus::denied);
+    ASSERT_NE(store().read().find("alice"), nullptr);
+    EXPECT_FALSE(store().read().find("alice")->password_authentication);
+
+    ASSERT_TRUE(store().set_password_authentication(
+        board.revision_current(), hash(), "alice", true).ok());
+    EXPECT_EQ(
+        store().authenticate_password("alice", "replacement password"),
+        sx::admin::AuthenticationStatus::authenticated);
 }
 
 TEST_F(AdminConfigStoreTest, PreservesAtLeastOneEnabledAdministrator) {

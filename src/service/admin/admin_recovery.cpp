@@ -66,23 +66,29 @@ Admins recover_admins(
     const std::string_view admin_password) {
     auto recovered = current;
 
-    // Every non-admin verifier becomes an unretained random credential. This
-    // preserves account inventory without leaving any previous login usable.
+    // Every non-admin verifier becomes an unretained random credential. Keys
+    // are cleared and password authentication is restored, leaving no previous
+    // login usable while keeping the recovered record internally valid.
     for(const auto& account : current.administrators()) {
         if(account.name == "admin") continue;
         recovered.upsert({
             account.name,
             account.enabled,
             random_password_verifier(),
+            {},
+            true,
         });
     }
 
-    // Recovery always restores the required enabled admin account. Upsert
-    // preserves its position when present and creates it when absent.
+    // Recovery always restores the required enabled admin account and clears
+    // its keys as well. Upsert preserves its position when present and creates
+    // it when absent.
     recovered.upsert({
         "admin",
         true,
         recovered_admin_verifier(admin_password),
+        {},
+        true,
     });
     return recovered;
 }

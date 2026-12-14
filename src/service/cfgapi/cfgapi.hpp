@@ -279,8 +279,10 @@ public:
     // Validates an existing admin.cfg or atomically creates the initial admin
     // account when the resource is missing. Returns true only when created.
     static bool ensure_admin_config();
-    static sx::admin::AuthenticationStatus authenticate_administrator(
+    static sx::admin::AuthenticationStatus authenticate_admin_password(
         std::string_view name, std::string_view password);
+    static bool authorize_admin_public_key(
+        std::string_view name, std::string_view public_key);
     static sx::admin::ChangeResult create_administrator(
         std::string expected_revision,
         std::string expected_archive_hash,
@@ -297,6 +299,16 @@ public:
         std::string_view name,
         std::string_view password);
     static sx::admin::ChangeResult set_administrator_enabled(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        bool enabled);
+    static sx::admin::ChangeResult set_admin_authorized_keys(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        std::vector<std::string> authorized_keys);
+    static sx::admin::ChangeResult set_admin_password_authentication(
         std::string expected_revision,
         std::string expected_archive_hash,
         std::string_view name,

@@ -98,6 +98,14 @@ Http_JsonResponseParams change_response(
             code = "invalid_administrator_password";
             status = MHD_HTTP_UNPROCESSABLE_CONTENT;
             break;
+        case Change::invalid_public_key:
+            code = "invalid_administrator_public_key";
+            status = MHD_HTTP_UNPROCESSABLE_CONTENT;
+            break;
+        case Change::public_key_required:
+            code = "administrator_public_key_required";
+            status = MHD_HTTP_UNPROCESSABLE_CONTENT;
+            break;
         case Change::already_exists: code = "administrator_exists"; break;
         case Change::not_found:
             code = "administrator_not_found";

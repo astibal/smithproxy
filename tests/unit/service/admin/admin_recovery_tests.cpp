@@ -9,6 +9,9 @@
 
 namespace {
 
+constexpr std::string_view test_public_key =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+
 std::string verifier(const std::string_view password) {
     auto result = sx::crypto::password_verifier(password);
     if(!result) throw std::runtime_error("cannot create test password verifier");
@@ -19,8 +22,14 @@ std::string verifier(const std::string_view password) {
 
 TEST(AdminRecovery, PreservesAccountsButInvalidatesEveryPreviousPassword) {
     sx::admin::Admins current;
-    current.upsert({"admin", false, verifier("old admin password")});
-    current.upsert({"alice", true, verifier("old alice password")});
+    current.upsert({
+        "admin", false, verifier("old admin password"),
+        {std::string(test_public_key)}, false,
+    });
+    current.upsert({
+        "alice", true, verifier("old alice password"),
+        {std::string(test_public_key)}, false,
+    });
     current.upsert({"disabled", false, verifier("old disabled password")});
 
     const auto recovered = sx::admin::recover_admins(
@@ -33,18 +42,22 @@ TEST(AdminRecovery, PreservesAccountsButInvalidatesEveryPreviousPassword) {
     EXPECT_TRUE(recovered.find("admin")->enabled);
     EXPECT_TRUE(recovered.find("alice")->enabled);
     EXPECT_FALSE(recovered.find("disabled")->enabled);
+    EXPECT_TRUE(recovered.find("admin")->password_authentication);
+    EXPECT_TRUE(recovered.find("alice")->password_authentication);
     EXPECT_EQ(
-        recovered.authenticate("admin", "new admin password"),
+        recovered.authenticate_password("admin", "new admin password"),
         sx::admin::AuthenticationStatus::authenticated);
     EXPECT_EQ(
-        recovered.authenticate("admin", "old admin password"),
+        recovered.authenticate_password("admin", "old admin password"),
         sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(
-        recovered.authenticate("alice", "old alice password"),
+        recovered.authenticate_password("alice", "old alice password"),
         sx::admin::AuthenticationStatus::denied);
     EXPECT_EQ(
-        recovered.authenticate("disabled", "old disabled password"),
+        recovered.authenticate_password("disabled", "old disabled password"),
         sx::admin::AuthenticationStatus::denied);
+    EXPECT_FALSE(recovered.authorize_public_key("admin", test_public_key));
+    EXPECT_FALSE(recovered.authorize_public_key("alice", test_public_key));
 }
 
 TEST(AdminRecovery, EmptyPasswordRestoresUnsetAdminAndKeepsOtherNames) {
@@ -60,10 +73,10 @@ TEST(AdminRecovery, EmptyPasswordRestoresUnsetAdminAndKeepsOtherNames) {
     EXPECT_FALSE(recovered.find("admin")->password_verifier.has_value());
     EXPECT_TRUE(recovered.find("alice")->password_verifier.has_value());
     EXPECT_EQ(
-        recovered.authenticate("admin", ""),
+        recovered.authenticate_password("admin", ""),
         sx::admin::AuthenticationStatus::password_change_required);
     EXPECT_EQ(
-        recovered.authenticate("alice", "old alice password"),
+        recovered.authenticate_password("alice", "old alice password"),
         sx::admin::AuthenticationStatus::denied);
 }
 

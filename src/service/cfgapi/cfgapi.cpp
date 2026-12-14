@@ -356,7 +356,7 @@ bool CfgFactory::ensure_admin_config() {
     return true;
 }
 
-sx::admin::AuthenticationStatus CfgFactory::authenticate_administrator(
+sx::admin::AuthenticationStatus CfgFactory::authenticate_admin_password(
     std::string_view name, std::string_view password) {
     auto factory = get();
     // Administrator authentication is available only after startup has
@@ -365,7 +365,17 @@ sx::admin::AuthenticationStatus CfgFactory::authenticate_administrator(
     sx::admin::ConfigStore store({
         *board(), *write_gate(), lock(), factory->archive_storage_,
     });
-    return store.authenticate(name, password);
+    return store.authenticate_password(name, password);
+}
+
+bool CfgFactory::authorize_admin_public_key(
+    const std::string_view name,
+    const std::string_view public_key) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.authorize_public_key(name, public_key);
 }
 
 sx::admin::ChangeResult CfgFactory::create_administrator(
@@ -422,6 +432,35 @@ sx::admin::ChangeResult CfgFactory::set_administrator_enabled(
     });
     return store.set_enabled(
         std::move(expected_revision), std::move(expected_archive_hash), name, enabled);
+}
+
+sx::admin::ChangeResult CfgFactory::set_admin_authorized_keys(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::vector<std::string> authorized_keys) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_authorized_keys(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, std::move(authorized_keys));
+}
+
+sx::admin::ChangeResult CfgFactory::set_admin_password_authentication(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    const bool enabled) {
+
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_password_authentication(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, enabled);
 }
 
 sx::admin::ChangeResult CfgFactory::remove_administrator(
