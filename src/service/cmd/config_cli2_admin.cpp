@@ -74,7 +74,9 @@ public:
             return path == "administrators";
         };
         access.values = [](std::string_view, const std::string_view property) {
-            if(property != "enabled") return std::vector<libcli2::CompletionItem>{};
+            const bool boolean_property =
+                property == "enabled" || property == "password_authentication";
+            if(!boolean_property) return std::vector<libcli2::CompletionItem>{};
             return std::vector<libcli2::CompletionItem>{{"true", {}}, {"false", {}}};
         };
         access.authorize_mutation = [this](
@@ -85,6 +87,11 @@ public:
             const std::string_view path, const std::string_view property,
             const std::vector<std::string>& values, std::string& error) {
             return set(path, property, values, error);
+        };
+        access.toggle = [this](
+            const std::string_view path, const std::string_view property,
+            const std::vector<std::string>& values, std::string& error) {
+            return toggle(path, property, values, error);
         };
         access.secure_set = [this](
             const std::string_view path, const std::string_view property,
@@ -122,7 +129,13 @@ private:
                 auto& entry = entries.add(libconfig::Setting::TypeGroup);
                 entry.add("name", libconfig::Setting::TypeString) = administrator.name;
                 entry.add("enabled", libconfig::Setting::TypeBoolean) = administrator.enabled;
+                entry.add("password_authentication", libconfig::Setting::TypeBoolean) =
+                    administrator.password_authentication;
                 entry.add("password", libconfig::Setting::TypeString) = "<hidden>";
+                auto& keys = entry.add("authorized_keys", libconfig::Setting::TypeArray);
+                for(const auto& key : administrator.authorized_keys) {
+                    keys.add(libconfig::Setting::TypeString) = key;
+                }
             }
             load_error_.clear();
         }
@@ -171,22 +184,91 @@ private:
             error = "password must be entered interactively";
             return false;
         }
-        if(property != "enabled") {
-            error = "only administrator enabled state and password are editable";
+        const bool enabled_property = property == "enabled";
+        const bool password_authentication_property =
+            property == "password_authentication";
+        if(!enabled_property && !password_authentication_property) {
+            error = "only enabled, password_authentication and password are settable";
             return false;
         }
-        bool enabled = false;
-        if(!parse_boolean(values, enabled)) {
-            error = "enabled accepts true or false";
+        bool value = false;
+        if(!parse_boolean(values, value)) {
+            error = std::string(property) + " accepts true or false";
             return false;
         }
         const auto name = administrator_name(path, error);
         const auto generation = current_generation(error);
         if(!name || !generation) return false;
-        const auto result = CfgFactory::set_administrator_enabled(
-            generation->revision, generation->archive_hash, *name, enabled);
-        const bool disabled = result.ok() && result.changed && !enabled;
-        if(disabled) sx::admin::revoke_administrator_access(*name);
+        sx::admin::ChangeResult result;
+        if(enabled_property) {
+            result = CfgFactory::set_administrator_enabled(
+                generation->revision, generation->archive_hash, *name, value);
+        }
+        else {
+            result = CfgFactory::set_admin_password_authentication(
+                generation->revision, generation->archive_hash, *name, value);
+        }
+        const bool access_policy_changed = result.ok() && result.changed;
+        if(access_policy_changed) sx::admin::revoke_administrator_access(*name);
+        return finish(result, error);
+    }
+
+    // `toggle authorized_keys <type> <base64> [comment]` adds an absent key or
+    // removes an existing key with the same cryptographic identity. The
+    // complete replacement is published through Core's guarded transform.
+    bool toggle(
+        const std::string_view path,
+        const std::string_view property,
+        const std::vector<std::string>& values,
+        std::string& error) {
+
+        if(property != "authorized_keys" || values.size() < 2U) {
+            error = "authorized_keys requires a key type, base64 key and optional comment";
+            return false;
+        }
+        const auto name = administrator_name(path, error);
+        if(!name) return false;
+
+        // Capture the generation before reading the key list. A concurrent
+        // change after this point makes the replacement stale instead of
+        // allowing an older list to overwrite a newly published key.
+        const auto generation = current_generation(error);
+        if(!generation) return false;
+        std::string public_key = values.front();
+        for(auto value = values.begin() + 1; value != values.end(); ++value) {
+            public_key += " " + *value;
+        }
+        if(!sx::admin::valid_authorized_key(public_key)) {
+            error = "authorized public key is invalid";
+            return false;
+        }
+
+        auto admins = CfgFactory::administrator_config();
+        const auto* administrator = admins.find(*name);
+        if(!administrator) {
+            error = "administrator entry does not exist";
+            return false;
+        }
+        auto keys = administrator->authorized_keys;
+        const auto public_key_identity = sx::admin::authorized_key_identity(public_key);
+        const auto existing = std::find_if(
+            keys.begin(), keys.end(),
+            [public_key_identity](const std::string_view configured) {
+                return sx::admin::authorized_key_identity(configured) ==
+                    public_key_identity;
+            });
+        if(existing == keys.end()) {
+            keys.push_back(public_key);
+        }
+        else {
+            keys.erase(existing);
+        }
+
+        const auto result = CfgFactory::set_admin_authorized_keys(
+            generation->revision, generation->archive_hash,
+            *name, std::move(keys));
+        const bool changed = result.ok() && result.changed;
+        if(changed) sx::admin::revoke_administrator_access(*name);
         return finish(result, error);
     }
 

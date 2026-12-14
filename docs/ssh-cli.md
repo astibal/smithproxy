@@ -40,8 +40,8 @@ The effective port is `port + tenant_index`: 2200 for the default instance,
 Smithproxy tenant configuration. `address` accepts a numeric IPv4 or IPv6
 address; use `127.0.0.1` for a local-only trial.
 
-SSH verifies username and password against the Core-owned administrative
-SOCK_SEQPACKET socket. The built-in broker resolves the endpoint from
+SSH verifies a password or public-key signature against the Core-owned
+administrative SOCK_SEQPACKET socket. The built-in broker resolves the endpoint from
 `admin.cfg` (including tenant defaults and the startup environment override).
 Wrong credentials, malformed replies, unavailable service and timeouts deny
 login. The Core managed-administrator/PAM policy and throttling remain authoritative;
@@ -67,11 +67,45 @@ SSH authentication is polled without blocking the shared SSH event loop.
 Authentication requests expire after three seconds. The auth endpoint's kernel
 UID must match the expected Core UID. External brokers currently require the
 same UID as Core (the built-in broker knows the configured Core run-as UID).
-The existing printable-ASCII credential policy remains. libssh exposes
+The existing printable-ASCII password policy remains. libssh exposes
 passwords as C strings; embedded NUL truncation remains a known limitation,
-covered by an expected-failure regression test. User public-key authentication
-is not part of this patch. SSH is enabled by default on the loopback-only
-default address.
+covered by an expected-failure regression test. SSH is enabled by default on
+the loopback-only default address.
+
+Public keys belong to native administrators in `admin.cfg`; PAM-only identities
+cannot own them. Add or remove a key from an authenticated CLI session with the
+same `toggle` command (an existing value is removed):
+
+```text
+configure terminal
+edit admin administrators admin
+toggle authorized_keys ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+end
+```
+
+The accepted value is an OpenSSH `.pub` line: key type, base64 blob and an
+optional printable comment. Leading `authorized_keys` options are rejected.
+Comments are stored as human-readable labels but do not participate in key
+matching or duplicate detection. Each administrator may have up to 32 keys.
+Changing this list revokes that administrator's pending
+tickets and active management sessions. Offline admin recovery clears every
+authorized key together with the old passwords.
+
+After at least one key is installed, password login can be disabled for that
+administrator without affecting other accounts:
+
+```text
+configure terminal
+edit admin administrators admin
+set password_authentication false
+end
+```
+
+Core then rejects that native administrator's password while retaining
+public-key login. The final authorized key cannot be removed while password
+authentication is disabled. Set `password_authentication true` before removing
+it. Offline admin recovery restores password authentication for all retained
+accounts and clears their keys.
 
 Restart Smithproxy with the updated configuration, then connect interactively:
 
@@ -79,6 +113,9 @@ Restart Smithproxy with the updated configuration, then connect interactively:
 ssh -tt -p 2200 -o PreferredAuthentications=password \
     -o PubkeyAuthentication=no "$USER@127.0.0.1"
 ```
+
+After provisioning a key, ordinary OpenSSH public-key login needs no special
+options, for example `ssh -tt -p 2200 -i ~/.ssh/id_ed25519 admin@127.0.0.1`.
 
 Verify the displayed host fingerprint against the public key corresponding to the provisioned private key.
 Try `help`, `diag sys cli stats`, command history, and `quit`. Two clients can
