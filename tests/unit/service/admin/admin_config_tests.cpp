@@ -3,7 +3,24 @@
 #include <service/admin/admin_config.hpp>
 #include <utils/crypto.hpp>
 
+#include <string>
+#include <utility>
+#include <vector>
+
 namespace {
+
+constexpr std::string_view test_public_key =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+constexpr std::string_view test_public_key_with_comment =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/ astib@razer";
+constexpr std::string_view test_rsa_public_key =
+    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDIlbkckYNvZ3SaAZ5dDP5kAQQXk5Zymi1jYeM22ASecZjrxasiCDvOu7mmuctbSfUqwIPlLL/RjO91kPX4VvRE3kSFsCK9+xa+3T//jGeXXnw+4u3pJ3M8KGgrqmn5kwg9lVCTCNfUK+AfTqhSClA/6yjdUsPragi5yC4rjJaS86QSLmtRuKQiyyv2UJpWAaHgx6r/W77b9E3fp0lVzuJH1Qa+2W24/KEf3gJtIdVipPSAABfPp0wJTkOhtFJNEF8LpcenK892ILbNpVEewxEykj/QIjEpzpIY/tp0lwKxgUFOBEcvwagij2Az6lPnq8dZZkYnDJMD+CsN2PA3vn3b";
+constexpr std::string_view test_ecdsa_p256_public_key =
+    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKLbD77qhjRCu23y1q2WWPbVEkRgyHY8fmPUNRpsXkQT9ggxVP2LayBfGXW9LJHpgzqMJB/kHPjJ3LGpXvA1HiU=";
+constexpr std::string_view test_ecdsa_p384_public_key =
+    "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBJfXqYtTfNyXisUBHgFLjF9/oPvHEapo6GwEAqm4AdGYetUuySyuCZa47DKcvgTQJE8mdjgwN9VwirNjI+lZRbEDPOjeJ1vediwH9iw1hlbpoWKuVsKCJpkUezDw+Nf/ZA==";
+constexpr std::string_view test_ecdsa_p521_public_key =
+    "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBACmU1neiimEKtEh+7HIyH8hro+hkMz+p7tRRlgmDKRZTb/cvEbqjHPtdIh6CuWG0Z32B+3+GphVCjkOfwCuOe1BRwDF7aSBBkZj9+KTsGB8pVmBPppD4x6zNBLQ5QeTbq46COKzdURndtc1x9MOqp+xuktvUTh2zzrpVUFvWWXRZLNhoQ==";
 
 std::string verifier(std::string_view password = "test password") {
     auto result = sx::crypto::password_verifier(password);
@@ -22,7 +39,7 @@ TEST(AdminConfig, InitialConfigContainsOnlyEnabledAdminWithUnsetPassword) {
     EXPECT_TRUE(admin.enabled);
     EXPECT_FALSE(admin.password_verifier.has_value());
     EXPECT_EQ(
-        initial.authenticate("admin", ""),
+        initial.authenticate_password("admin", ""),
         sx::admin::AuthenticationStatus::password_change_required);
 }
 
@@ -30,16 +47,110 @@ TEST(AdminConfig, RoundTripsTypedAdministratorRecords) {
     sx::admin::Admins config;
     const auto first_verifier = verifier("first password");
     const auto second_verifier = verifier("second password");
-    config.upsert({"alice@example.test", true, first_verifier});
+    config.upsert({
+        "alice@example.test", true, first_verifier,
+        {std::string(test_public_key_with_comment)},
+    });
     config.upsert({"disabled-admin", false, second_verifier});
 
     const auto parsed = sx::admin::Admins::parse(config.serialize());
 
     ASSERT_EQ(parsed.administrators().size(), 2U);
     EXPECT_EQ(parsed.administrators()[0],
-              (sx::admin::Administrator{"alice@example.test", true, first_verifier}));
+              (sx::admin::Administrator{
+                  "alice@example.test", true, first_verifier,
+                  {std::string(test_public_key_with_comment)},
+              }));
     EXPECT_EQ(parsed.administrators()[1],
               (sx::admin::Administrator{"disabled-admin", false, second_verifier}));
+}
+
+TEST(AdminConfig, PublicKeysAuthorizeOnlyTheirEnabledNativeAdministrator) {
+    sx::admin::Admins config;
+    config.upsert({
+        "alice", true, verifier("alice password"),
+        {std::string(test_public_key_with_comment)},
+    });
+    config.upsert({
+        "disabled", false, verifier("disabled password"),
+        {std::string(test_public_key)},
+    });
+
+    EXPECT_TRUE(config.authorize_public_key("alice", test_public_key));
+    EXPECT_FALSE(config.authorize_public_key("bob", test_public_key));
+    EXPECT_FALSE(config.authorize_public_key("disabled", test_public_key));
+    EXPECT_FALSE(config.authorize_public_key(
+        "alice", "ssh-ed25519 AAAAC3NzaWrongKey"));
+}
+
+TEST(AdminConfig, ValidatesAuthorizedKeyInputMatrix) {
+    const std::string valid_key{test_public_key};
+    const std::string valid_key_with_long_comment =
+        valid_key + " deployment key on workstation";
+    const std::string embedded_nul = valid_key + std::string{"\0suffix", 7U};
+    const std::string oversized = "ssh-ed25519 " + std::string(
+        sx::admin::maximum_authorized_key_bytes, 'A');
+
+    const std::vector<std::pair<std::string, bool>> cases{
+        {valid_key, true},
+        {std::string(test_public_key_with_comment), true},
+        {valid_key_with_long_comment, true},
+        {std::string(test_rsa_public_key), true},
+        {std::string(test_ecdsa_p256_public_key), true},
+        {std::string(test_ecdsa_p384_public_key), true},
+        {std::string(test_ecdsa_p521_public_key), true},
+        {"", false},
+        {"ssh-ed25519", false},
+        {"ssh-ed25519 ", false},
+        {valid_key + " ", false},
+        {"ssh-ed25519 AAAA!3NzaC1lZDI1NTE5AAAAIA==", false},
+        {"ssh-ed25519 AAAA=3NzaC1lZDI1NTE5AAAAIA==", false},
+        {"ssh-ed25519 AAA", false},
+        {"ssh-ed25519 AAAAAA==", false},
+        {"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5", false},
+        {"ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/", false},
+        {"ssh-dss AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/", false},
+        {valid_key + " comment\ncontrol", false},
+        {embedded_nul, false},
+        {oversized, false},
+    };
+
+    for(const auto& [key, expected] : cases) {
+        SCOPED_TRACE(::testing::PrintToString(key));
+        EXPECT_EQ(sx::admin::valid_authorized_key(key), expected);
+    }
+}
+
+TEST(AdminConfig, KeyOnlyAdministratorRejectsPasswordAuthentication) {
+    sx::admin::Admins config;
+    config.upsert({
+        "alice", true, verifier("alice password"),
+        {std::string(test_public_key)}, false,
+    });
+
+    EXPECT_EQ(
+        config.authenticate_password("alice", "alice password"),
+        sx::admin::AuthenticationStatus::denied);
+    EXPECT_TRUE(config.authorize_public_key("alice", test_public_key));
+
+    const auto parsed = sx::admin::Admins::parse(config.serialize());
+    ASSERT_NE(parsed.find("alice"), nullptr);
+    EXPECT_FALSE(parsed.find("alice")->password_authentication);
+}
+
+TEST(AdminConfig, MissingPasswordAuthenticationFieldDefaultsToEnabled) {
+    const auto password = verifier("alice password");
+    const auto parsed = sx::admin::Admins::parse(
+        "admin = { schema_version = 1; administrators = ("
+        "{ name = \"alice\"; enabled = true; password_verifier = \"" +
+        password + "\"; } ); };"
+    );
+
+    ASSERT_NE(parsed.find("alice"), nullptr);
+    EXPECT_TRUE(parsed.find("alice")->password_authentication);
+    EXPECT_EQ(
+        parsed.authenticate_password("alice", "alice password"),
+        sx::admin::AuthenticationStatus::authenticated);
 }
 
 TEST(AdminConfig, RoundTripsExplicitUnsetCredential) {
@@ -53,10 +164,10 @@ TEST(AdminConfig, RoundTripsExplicitUnsetCredential) {
     ASSERT_NE(parsed.find("admin"), nullptr);
     EXPECT_FALSE(parsed.find("admin")->password_verifier.has_value());
     EXPECT_EQ(
-        parsed.authenticate("admin", ""),
+        parsed.authenticate_password("admin", ""),
         sx::admin::AuthenticationStatus::password_change_required);
     EXPECT_EQ(
-        parsed.authenticate("admin", "arbitrary password"),
+        parsed.authenticate_password("admin", "arbitrary password"),
         sx::admin::AuthenticationStatus::password_change_required);
 }
 
@@ -83,17 +194,17 @@ TEST(AdminConfig, AuthenticatesEnabledAdministratorsWithoutLeakingUnknownNames) 
     config.upsert({"initial", true, std::nullopt});
     config.upsert({"disabled-initial", false, std::nullopt});
 
-    EXPECT_EQ(config.authenticate("alice", "correct password"),
+    EXPECT_EQ(config.authenticate_password("alice", "correct password"),
               sx::admin::AuthenticationStatus::authenticated);
-    EXPECT_EQ(config.authenticate("alice", "wrong password"),
+    EXPECT_EQ(config.authenticate_password("alice", "wrong password"),
               sx::admin::AuthenticationStatus::denied);
-    EXPECT_EQ(config.authenticate("disabled", "disabled password"),
+    EXPECT_EQ(config.authenticate_password("disabled", "disabled password"),
               sx::admin::AuthenticationStatus::denied);
-    EXPECT_EQ(config.authenticate("initial", ""),
+    EXPECT_EQ(config.authenticate_password("initial", ""),
               sx::admin::AuthenticationStatus::password_change_required);
-    EXPECT_EQ(config.authenticate("disabled-initial", ""),
+    EXPECT_EQ(config.authenticate_password("disabled-initial", ""),
               sx::admin::AuthenticationStatus::denied);
-    EXPECT_EQ(config.authenticate("missing", "correct password"),
+    EXPECT_EQ(config.authenticate_password("missing", "correct password"),
               sx::admin::AuthenticationStatus::pam_candidate);
 }
 
@@ -113,6 +224,11 @@ TEST(AdminConfig, RejectsUnknownSchemaIncompleteRecordsAndDuplicateNames) {
     EXPECT_THROW(sx::admin::Admins::parse(R"(
         admin = { schema_version = 1; administrators = (); unexpected = true; };
     )"), std::invalid_argument);
+    EXPECT_THROW(sx::admin::Admins::parse(R"(
+        admin = { schema_version = 1; administrators = (
+            { name = "admin"; enabled = true; password_authentication = false; }
+        ); };
+    )"), std::invalid_argument);
 }
 
 TEST(AdminConfig, RejectsInvalidNamesAndPasswordVerifiersBeforeSerialization) {
@@ -121,5 +237,15 @@ TEST(AdminConfig, RejectsInvalidNamesAndPasswordVerifiersBeforeSerialization) {
     EXPECT_THROW(config.upsert({"name with spaces", true, verifier()}), std::invalid_argument);
     EXPECT_THROW(config.upsert({u8"ádmin", true, verifier()}), std::invalid_argument);
     EXPECT_THROW(config.upsert({"admin", true, "plaintext"}), std::invalid_argument);
+    EXPECT_THROW(config.upsert({
+        "admin", true, verifier(), {"ssh-ed25519 not+a+key comment"},
+    }), std::invalid_argument);
+    EXPECT_THROW(config.upsert({
+        "admin", true, verifier(),
+        {std::string(test_public_key), std::string(test_public_key_with_comment)},
+    }), std::invalid_argument);
+    EXPECT_THROW(config.upsert({
+        "admin", true, verifier(), {}, false,
+    }), std::invalid_argument);
     EXPECT_TRUE(config.administrators().empty());
 }

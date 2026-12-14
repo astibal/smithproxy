@@ -1705,7 +1705,9 @@ if("${USE_LIBSSH}" STREQUAL "Y")
             src/proxy/ssh/sshstream.cpp)
     target_link_libraries(smithproxy LibSSH::LibSSH)
     if(TARGET sx_gtests)
+        target_compile_definitions(sx_gtests PRIVATE USE_LIBSSH)
         target_sources(sx_gtests PRIVATE
+                src/service/cli/ssh_cli.cpp
                 src/service/cli/ssh_identity.cpp
                 src/proxy/ssh/sshmitm.cpp
                 tests/unit/service/cli/ssh_identity_tests.cpp
