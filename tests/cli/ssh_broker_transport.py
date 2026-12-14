@@ -36,6 +36,11 @@ class Lab:
         self.path = Path(self.tmp.name)
         self.key = self.path / 'host'
         subprocess.run(['ssh-keygen', '-q', '-t', key_type, '-N', '', '-f', str(self.key)], check=True)
+        self.user_key = self.path / 'admin'
+        subprocess.run([
+            'ssh-keygen', '-q', '-t', 'ed25519', '-N', '',
+            '-f', str(self.user_key)
+        ], check=True)
         archive = self.path / 'config.cftar'
         entries = {
             'manifest.json': b'{"format":"smithproxy-cftar","version":1}',
@@ -242,6 +247,22 @@ class Lab:
             raise
         return tr
 
+    def connect_public_key(self, key=None, user='test'):
+        tr = paramiko.Transport((self.address, self.ssh))
+        tr.start_client(timeout=3)
+        expected_key = paramiko.Ed25519Key.from_private_key_file(str(self.key))
+        if tr.get_remote_server_key() != expected_key:
+            tr.close()
+            raise AssertionError('port belongs to another SSH server')
+        private_key = key or paramiko.Ed25519Key.from_private_key_file(
+            str(self.user_key))
+        try:
+            tr.auth_publickey(user, private_key)
+        except BaseException:
+            tr.close()
+            raise
+        return tr
+
     def connect_with_password_change(self, password, handler, user='admin'):
         tr = paramiko.Transport((self.address, self.ssh))
         tr.start_client(timeout=3)
@@ -328,10 +349,51 @@ class SshBrokerTests(unittest.TestCase):
         finally:
             transport.close()
 
-    def test_password_is_the_only_authentication_method(self):
+    def test_password_and_public_key_are_authentication_methods(self):
         lab = self.lab()
         lab.ready()
-        self.assertEqual(self.offered_methods(lab, 'alice'), ['password'])
+        self.assertEqual(
+            set(self.offered_methods(lab, 'alice')),
+            {'password', 'publickey'})
+
+    def test_signed_public_key_is_authorized_by_core_before_cli_handoff(self):
+        lab = self.lab()
+        expected_key = ' '.join(
+            lab.user_key.with_suffix('.pub').read_text().split()[:2])
+
+        def auth_handler(request):
+            if (request.get('operation') == 'authorize_public_key' and
+                    request.get('username') == 'test' and
+                    request.get('public_key') == expected_key):
+                ticket = secrets.token_hex(32)
+                lab.tickets.add(ticket)
+                return {'version': 1, 'status': 'accepted', 'identity': 'test',
+                        'authentication_method': 'public-key',
+                        'cli_ticket': ticket}
+            return {'version': 1, 'status': 'rejected'}
+
+        lab.auth_handler = auth_handler
+        lab.ready()
+        with lab.connect_public_key() as transport:
+            channel = lab.shell(transport)
+            channel.sendall(b'quit\r')
+            self.assertEqual(channel.recv(64), b'quit\r')
+
+        self.assertEqual(len(lab.auth_requests), 1)
+        self.assertEqual(
+            lab.auth_requests[0]['operation'], 'authorize_public_key')
+        self.assertNotIn('password', lab.auth_requests[0])
+
+    def test_rejected_public_key_never_reaches_cli(self):
+        lab = self.lab()
+        lab.ready()
+
+        with self.assertRaises(paramiko.AuthenticationException):
+            lab.connect_public_key()
+
+        self.assertEqual(lab.front_connections, 0)
+        self.assertEqual(
+            lab.auth_requests[-1]['operation'], 'authorize_public_key')
 
     def test_wrong_password_never_reaches_cli(self):
         lab = self.lab()

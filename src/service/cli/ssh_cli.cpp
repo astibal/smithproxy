@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <vector>
 #include <arpa/inet.h>
@@ -239,6 +240,36 @@ std::string peer_address(const sockaddr_storage &address) {
     return text.data();
 }
 
+// Converts the libssh key object into the exact persisted OpenSSH form used by
+// admin.cfg. Comments and authorized_keys options are intentionally excluded.
+std::optional<std::string> canonical_public_key(const ssh_key key) {
+
+    if(!key || ssh_key_is_public(key) != 1) return std::nullopt;
+    const auto key_type = ssh_key_type(key);
+    const bool supported_type =
+        key_type == SSH_KEYTYPE_RSA ||
+        key_type == SSH_KEYTYPE_ED25519 ||
+        key_type == SSH_KEYTYPE_ECDSA_P256 ||
+        key_type == SSH_KEYTYPE_ECDSA_P384 ||
+        key_type == SSH_KEYTYPE_ECDSA_P521 ||
+        key_type == SSH_KEYTYPE_SK_ECDSA ||
+        key_type == SSH_KEYTYPE_SK_ED25519;
+    if(!supported_type) return std::nullopt;
+
+    const char* type = ssh_key_type_to_char(key_type);
+    if(!type) return std::nullopt;
+
+    char* encoded = nullptr;
+    if(ssh_pki_export_pubkey_base64(key, &encoded) != SSH_OK || !encoded) {
+        return std::nullopt;
+    }
+    const std::unique_ptr<char, decltype(&ssh_string_free_char)> holder(
+        encoded, ssh_string_free_char);
+    std::string result = std::string(type) + " " + encoded;
+    if(result.size() > 3072U) return std::nullopt;
+    return result;
+}
+
 struct Session {
     enum class PasswordChangeStage {
         none,
@@ -352,6 +383,45 @@ struct Session {
             return finish_authentication(false);
         }
         return remove_event_session();
+    }
+
+    // libssh has already verified the request signature before this function
+    // forwards the canonical public key to Core for administrator authorization.
+    bool begin_public_key_authorization(
+        const char* user,
+        const ssh_key key) {
+
+        const auto public_key = canonical_public_key(key);
+        const bool valid_user = user != nullptr && printable_login(user, 128);
+        if(!valid_user || !public_key || admission.blocked(ip, SshClock::now())) {
+            admission.fail(ip, SshClock::now());
+            return finish_authentication(false);
+        }
+        clear_password_change();
+        if(!authentication.start_public_key(
+               config.auth_socket_path, user, *public_key,
+               config.auth_socket_uid, ip)) {
+            return finish_authentication(false);
+        }
+        return remove_event_session();
+    }
+
+    // A public-key probe carries no signature and grants no authority. Replying
+    // PK_OK for every well-formed supported key avoids exposing account/key
+    // membership; the following signed request is still authorized by Core.
+    bool accept_public_key_probe(const ssh_key key) {
+
+        const bool supported_key = canonical_public_key(key).has_value();
+        int result = SSH_ERROR;
+        if(supported_key) {
+            result = ssh_message_auth_reply_pk_ok_simple(login_message);
+        }
+        else {
+            result = ssh_message_reply_default(login_message);
+        }
+        ssh_message_free(login_message);
+        login_message = nullptr;
+        return result == SSH_OK;
     }
 
     // Advertises the only method that can collect and confirm a replacement
@@ -517,10 +587,12 @@ struct Session {
                 ? ssh_message_subtype(login_message) : 0;
             const bool none_request = method == SSH_AUTH_METHOD_NONE;
             const bool password_request = method == SSH_AUTH_METHOD_PASSWORD;
+            const bool public_key_request = method == SSH_AUTH_METHOD_PUBLICKEY;
             const bool interactive_request = method == SSH_AUTH_METHOD_INTERACTIVE;
             const bool changing_password =
                 password_change_stage != PasswordChangeStage::none;
             const bool supported_request = none_request || password_request ||
+                public_key_request ||
                 (interactive_request && changing_password);
             if(!supported_request || authenticated) {
                 ssh_message_reply_default(login_message);
@@ -529,7 +601,8 @@ struct Session {
                 return true;
             }
             if(none_request) {
-                return reject_with_methods(SSH_AUTH_METHOD_PASSWORD);
+                return reject_with_methods(
+                    SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_PUBLICKEY);
             }
             if(interactive_request) {
                 const bool awaiting_request = password_change_stage ==
@@ -539,6 +612,25 @@ struct Session {
                 if(awaiting_request) return request_new_password();
                 if(awaiting_response) return begin_password_initialization();
                 return false;
+            }
+            if(public_key_request) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                const auto state = ssh_message_auth_publickey_state(login_message);
+                const auto key = ssh_message_auth_pubkey(login_message);
+#pragma GCC diagnostic pop
+                if(state == SSH_PUBLICKEY_STATE_NONE) {
+                    return accept_public_key_probe(key);
+                }
+                if(state == SSH_PUBLICKEY_STATE_VALID) {
+                    return begin_public_key_authorization(
+                        ssh_message_auth_user(login_message), key);
+                }
+
+                // Reject every unrecognized or invalid state. Only libssh's
+                // explicit signature-valid result may reach Core authorization.
+                admission.fail(ip, SshClock::now());
+                return finish_authentication(false);
             }
             const char* user = ssh_message_auth_user(login_message);
 #pragma GCC diagnostic push
@@ -664,7 +756,8 @@ struct Session {
         // server callbacks here would make libssh reject unhandled auth messages.
         ssh_set_auth_methods(
             ssh,
-            SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE);
+            SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_INTERACTIVE |
+            SSH_AUTH_METHOD_PUBLICKEY);
         const int result = ssh_handle_key_exchange(ssh);
         key_exchange_done = result == SSH_OK;
         if(!key_exchange_done && result != SSH_AGAIN) {
