@@ -4,6 +4,7 @@
 
 #include <service/admin/auth_socket.hpp>
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/cli/cli_broker.hpp>
 #include <service/daemon.hpp>
 #include <service/httpd/httpd.hpp>
 
@@ -194,7 +195,10 @@ public:
                 return sx::admin::InitialPasswordStatus::rejected;
             },
             report_auth_socket,
-            sx::admin::authorize_public_key) {}
+            sx::admin::authorize_public_key,
+            [](const pid_t peer_pid) {
+                return sx::comm::cli::trusted_internal_broker_peer(peer_pid);
+            }) {}
 
     ~AdminAuthProvider() { stop(); }
 

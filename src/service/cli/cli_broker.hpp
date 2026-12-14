@@ -160,6 +160,8 @@ bool ingress_peer_allowed(int fd) noexcept;
 bool receive_handshake(int fd, Transport& transport, int timeout_ms = 5000);
 void set_internal_failure_handler(std::function<void()> handler);
 pid_t internal_broker_pid() noexcept;
+// True only while peer_pid names the live child broker created by Core.
+bool trusted_internal_broker_peer(pid_t peer_pid) noexcept;
 sx::comm::stream::Stats stats() noexcept;
 bool uses_external_broker() noexcept;
 std::string external_path();

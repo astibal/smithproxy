@@ -170,6 +170,7 @@ bool handle_public_key_authorization(
     nlohmann::json& request,
     const struct ucred& peer,
     const sx::admin::AuthSocket::AuthorizePublicKey& authorize_public_key,
+    const sx::admin::AuthSocket::PublicKeyPeerAllowed& public_key_peer_allowed,
     nlohmann::json& response) {
 
     // Validate the operation-specific payload before deriving any transport
@@ -186,11 +187,19 @@ bool handle_public_key_authorization(
         username, sx::admin::login_name_input);
     const bool valid_key = sx::admin::valid_authorized_key(public_key);
 
-    // Bind the request to its kernel-authenticated broker and validated SSH or
-    // local-console transport metadata. Caller-provided identity is not trusted.
+    // A public key proves nothing without the SSH signature check. Accept this
+    // assertion only from the exact broker process that owns the SSH frontend;
+    // UID, socket access and caller-provided transport metadata are insufficient.
+    const bool trusted_ssh_peer = peer.pid > 0 && public_key_peer_allowed &&
+        public_key_peer_allowed(peer.pid);
+    const bool has_source = request.contains("source");
+    const bool ssh_binding = has_source && !request.contains("transport") &&
+        !request.contains("handoff_proof");
     const auto source = authentication_source(request, peer);
     const auto binding = cli_request_binding(request, peer);
-    const bool valid_context = source && binding && authorize_public_key;
+    const bool valid_context = trusted_ssh_peer && ssh_binding && source && binding &&
+        binding->component == sx::comm::cli::HandoffComponent::ssh &&
+        authorize_public_key;
     if(!valid_username || !valid_key || !valid_context) return false;
 
     const auto result = authorize_public_key(*source, username, public_key);
@@ -276,12 +285,14 @@ AuthSocket::AuthSocket(
     Authenticate authenticate,
     InitializePassword initialize_password,
     Log log,
-    AuthorizePublicKey authorize_public_key):
+    AuthorizePublicKey authorize_public_key,
+    PublicKeyPeerAllowed public_key_peer_allowed):
     path_(std::move(path)),
     authenticate_(std::move(authenticate)),
     initialize_password_(std::move(initialize_password)),
     log_(std::move(log)),
-    authorize_public_key_(std::move(authorize_public_key)) {}
+    authorize_public_key_(std::move(authorize_public_key)),
+    public_key_peer_allowed_(std::move(public_key_peer_allowed)) {}
 
 AuthSocket::~AuthSocket() { stop(); }
 
@@ -526,7 +537,8 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
             }
             if(public_key_request && cli_requested) {
                 valid_request = handle_public_key_authorization(
-                    request, peer, authorize_public_key_, response);
+                    request, peer, authorize_public_key_,
+                    public_key_peer_allowed_, response);
             }
             if(initialization_request &&
                has_string_username &&

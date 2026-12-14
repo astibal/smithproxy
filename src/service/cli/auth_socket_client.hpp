@@ -43,8 +43,7 @@ public:
         const char* username,
         std::string_view public_key,
         uid_t expected_uid,
-        std::string_view remote_address = {},
-        std::string_view handoff_proof = {});
+        std::string_view remote_address);
 
     // Starts the one-time transition from an unset to an initialized password.
     // A successful response grants no session or CLI capability.

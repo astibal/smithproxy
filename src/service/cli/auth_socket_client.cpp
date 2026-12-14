@@ -71,8 +71,7 @@ bool AuthSocketClient::start_public_key(
     const char* username,
     const std::string_view public_key,
     const uid_t expected_uid,
-    const std::string_view remote_address,
-    const std::string_view handoff_proof) {
+    const std::string_view remote_address) {
 
     nlohmann::json document{
         {"version", 1},
@@ -81,7 +80,8 @@ bool AuthSocketClient::start_public_key(
         {"username", username},
         {"public_key", public_key},
     };
-    if(!add_transport_binding(document, remote_address, handoff_proof)) {
+    if(remote_address.empty() ||
+       !add_transport_binding(document, remote_address, {})) {
         return false;
     }
     return start_request(

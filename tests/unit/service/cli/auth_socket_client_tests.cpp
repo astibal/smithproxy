@@ -133,14 +133,15 @@ TEST_F(AuthSocketClientTest, PublicKeyAuthorizationUsesDedicatedCoreBackend) {
                 "public-key",
                 true,
             };
-        });
+        },
+        [](const pid_t peer_pid) { return peer_pid == ::getpid(); });
     ASSERT_TRUE(server.start());
 
     Client client;
     const auto key =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
     ASSERT_TRUE(client.start_public_key(
-        socket_path_.string(), "admin", key, ::geteuid()));
+        socket_path_.string(), "admin", key, ::geteuid(), "192.0.2.10"));
 
     EXPECT_EQ(finish(client), Client::State::accepted);
     EXPECT_EQ(observed_username, "admin");

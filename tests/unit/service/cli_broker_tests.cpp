@@ -263,8 +263,12 @@ TEST(CliBrokerTest, InternalBrokerNeverPublishesPlaintextTcp) {
     config.listen_port = port;
     config.tcp_enabled = true;
     ASSERT_EQ(sx::comm::cli::start_internal_broker(std::move(config)), 0);
+    const auto broker_pid = sx::comm::cli::internal_broker_pid();
+    EXPECT_TRUE(sx::comm::cli::trusted_internal_broker_peer(broker_pid));
+    EXPECT_FALSE(sx::comm::cli::trusted_internal_broker_peer(::getpid()));
     EXPECT_EQ(connect_loopback(port), -1);
     EXPECT_EQ(sx::comm::cli::stop_broker(), 0);
+    EXPECT_FALSE(sx::comm::cli::trusted_internal_broker_peer(broker_pid));
 }
 
 TEST(CliBrokerTest, InternalBrokerAdoptsPublicSocketOwner) {
@@ -583,10 +587,13 @@ TEST(CliBrokerTest, InternalBrokerFailureInvokesFatalHandler) {
     std::atomic<bool> failed{false};
     sx::comm::cli::set_internal_failure_handler([&failed] { failed.store(true); });
     ASSERT_EQ(sx::comm::cli::start_internal_broker({}), 0);
-    ASSERT_EQ(::kill(sx::comm::cli::internal_broker_pid(), SIGKILL), 0);
+    const auto broker_pid = sx::comm::cli::internal_broker_pid();
+    ASSERT_TRUE(sx::comm::cli::trusted_internal_broker_peer(broker_pid));
+    ASSERT_EQ(::kill(broker_pid, SIGKILL), 0);
     for(unsigned attempt = 0; attempt < 100 && !failed.load(); ++attempt)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_TRUE(failed.load());
+    EXPECT_FALSE(sx::comm::cli::trusted_internal_broker_peer(broker_pid));
     EXPECT_EQ(sx::comm::cli::stop_broker(), -1);
     sx::comm::cli::set_internal_failure_handler({});
 }

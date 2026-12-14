@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <string_view>
+#include <sys/types.h>
 #include <thread>
 
 namespace sx::admin {
@@ -32,6 +33,7 @@ public:
         std::string_view source,
         std::string_view username,
         std::string_view public_key)>;
+    using PublicKeyPeerAllowed = std::function<bool(pid_t)>;
     using Log = std::function<void(bool warning, std::string_view message)>;
 
     // Creates a local JSON authentication endpoint. The callbacks own login
@@ -41,7 +43,8 @@ public:
         Authenticate authenticate,
         InitializePassword initialize_password = {},
         Log log = {},
-        AuthorizePublicKey authorize_public_key = {});
+        AuthorizePublicKey authorize_public_key = {},
+        PublicKeyPeerAllowed public_key_peer_allowed = {});
     ~AuthSocket();
 
     // Publishes the Unix socket and starts its worker. Returns false when the
@@ -73,6 +76,7 @@ private:
     InitializePassword initialize_password_;
     Log log_;
     AuthorizePublicKey authorize_public_key_;
+    PublicKeyPeerAllowed public_key_peer_allowed_;
     std::thread worker_;
     std::atomic_bool running_ {false};
     std::atomic_bool stopping_ {false};

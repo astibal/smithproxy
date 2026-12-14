@@ -672,7 +672,8 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationIssuesTicketOnlyOnSuccess) {
                 "public-key",
                 true,
             };
-        });
+        },
+        [](const pid_t peer_pid) { return peer_pid == ::getpid(); });
     ASSERT_TRUE(server.start());
 
     const auto request = [](const std::string& key) {
@@ -682,6 +683,10 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationIssuesTicketOnlyOnSuccess) {
             {"purpose", "cli"},
             {"username", "alice"},
             {"public_key", key},
+            {"source", {
+                {"transport", "ssh"},
+                {"remote_address", "192.0.2.10"},
+            }},
         };
     };
     const auto rejected = exchange(request(unauthorized_key));
@@ -695,4 +700,76 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationIssuesTicketOnlyOnSuccess) {
         ticket, ::geteuid());
     ASSERT_TRUE(identity);
     EXPECT_EQ(identity->username, "alice");
+}
+
+TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationRejectsLocalHandoffBinding) {
+    std::size_t authorization_calls = 0U;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        {},
+        {},
+        [&](auto, auto, auto) {
+            ++authorization_calls;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted,
+                "alice",
+                "public-key",
+                true,
+            };
+        },
+        [](const pid_t peer_pid) { return peer_pid == ::getpid(); });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "authorize_public_key"},
+        {"purpose", "cli"},
+        {"username", "alice"},
+        {"public_key",
+         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/"},
+        {"transport", "local"},
+        {"handoff_proof", std::string(sx::comm::cli::component_proof_size, 'a')},
+    });
+
+    EXPECT_EQ(response.at("status"), "invalid_request");
+    EXPECT_FALSE(response.contains("cli_ticket"));
+    EXPECT_EQ(authorization_calls, 0U);
+}
+
+TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationRejectsUntrustedSshPeer) {
+    std::size_t authorization_calls = 0U;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        {},
+        {},
+        [&](auto, auto, auto) {
+            ++authorization_calls;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted,
+                "alice",
+                "public-key",
+                true,
+            };
+        },
+        [](pid_t) { return false; });
+    ASSERT_TRUE(server.start());
+
+    const auto response = exchange({
+        {"version", 1},
+        {"operation", "authorize_public_key"},
+        {"purpose", "cli"},
+        {"username", "alice"},
+        {"public_key",
+         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/"},
+        {"source", {
+            {"transport", "ssh"},
+            {"remote_address", "192.0.2.10"},
+        }},
+    });
+
+    EXPECT_EQ(response.at("status"), "invalid_request");
+    EXPECT_FALSE(response.contains("cli_ticket"));
+    EXPECT_EQ(authorization_calls, 0U);
 }

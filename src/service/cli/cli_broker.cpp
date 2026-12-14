@@ -34,6 +34,7 @@ std::mutex state_mutex;
 int core_listener = -1;
 int broker_control = -1;
 pid_t broker_pid = -1;
+bool broker_live = false;
 std::string owned_path;
 std::atomic<bool> broker_stop{false};
 std::atomic<bool> broker_stopping{false};
@@ -934,6 +935,18 @@ int run_ssh_worker(const SshConfig &config, const std::string &path, const std::
 #endif
 
 void monitor_broker(pid_t child) {
+    // Observe termination without reaping first. This lets us revoke trust
+    // while the kernel still reserves the child's PID against reuse.
+    siginfo_t child_info{};
+    int observed;
+    do {
+        observed = ::waitid(P_PID, child, &child_info, WEXITED | WNOWAIT);
+    } while(observed < 0 && errno == EINTR);
+    {
+        std::lock_guard lock(state_mutex);
+        broker_live = false;
+    }
+
     int status = 0;
     pid_t result;
     do {
@@ -1073,6 +1086,7 @@ int start_internal_broker(BrokerConfig config, SshConfig *ssh) {
     ::close(controls[1]);
     broker_control = controls[0];
     broker_pid = child;
+    broker_live = true;
     broker_stopping.store(false, std::memory_order_relaxed);
     try {
         broker_monitor = std::thread(monitor_broker, child);
@@ -1083,6 +1097,7 @@ int start_internal_broker(BrokerConfig config, SshConfig *ssh) {
         while(::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
         }
         broker_pid = -1;
+        broker_live = false;
         discard_internal_ingress();
         errno = EAGAIN;
         ++stream::exception_counters().broker_monitor_failed;
@@ -1227,6 +1242,7 @@ int stop_broker() {
     {
         std::lock_guard lock(state_mutex);
         broker_pid = -1;
+        broker_live = false;
         sx::comm::stream::destroy_shared_stats(shared_stats);
         shared_stats = nullptr;
     }
@@ -1239,6 +1255,11 @@ int stop_broker() {
 pid_t internal_broker_pid() noexcept {
     std::lock_guard lock(state_mutex);
     return broker_pid;
+}
+
+bool trusted_internal_broker_peer(const pid_t peer_pid) noexcept {
+    std::lock_guard lock(state_mutex);
+    return peer_pid > 0 && broker_live && broker_pid == peer_pid && owned_path.empty();
 }
 
 void set_internal_failure_handler(std::function<void()> handler) {
