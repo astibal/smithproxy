@@ -39,13 +39,22 @@ struct LoginResult {
 };
 
 // Authenticates one management login from the supplied transport source.
-// Managed administrators take precedence; PAM is considered only when the
-// requested name has no managed record. The result also carries throttle timing
-// and the identity metadata needed to create a management session.
-LoginResult authenticate(
+// Authenticates a password. Managed administrators take precedence; PAM is
+// considered only when the requested name has no managed record. The result
+// also carries throttle timing and the identity metadata needed to create a
+// management session.
+LoginResult authenticate_password(
     std::string_view source,
     std::string_view username,
     std::string_view password);
+
+// Authorizes a public key whose SSH signature has already been verified by the
+// SSH frontend. Only native administrators can own keys; success carries the
+// same identity metadata as password login.
+LoginResult authorize_public_key(
+    std::string_view source,
+    std::string_view username,
+    std::string_view public_key);
 
 // Reports whether system-account administrator login is available at runtime.
 bool pam_login_available();

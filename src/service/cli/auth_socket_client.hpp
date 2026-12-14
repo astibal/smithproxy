@@ -36,6 +36,16 @@ public:
         std::string_view remote_address = {},
         std::string_view handoff_proof = {});
 
+    // Starts authentication for a public key whose SSH signature has already
+    // been verified by libssh. Core still owns key authorization and tickets.
+    bool start_public_key(
+        const std::string& path,
+        const char* username,
+        std::string_view public_key,
+        uid_t expected_uid,
+        std::string_view remote_address = {},
+        std::string_view handoff_proof = {});
+
     // Starts the one-time transition from an unset to an initialized password.
     // A successful response grants no session or CLI capability.
     bool start_password_initialization(

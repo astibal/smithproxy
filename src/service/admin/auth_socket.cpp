@@ -164,6 +164,56 @@ nlohmann::json response_for(const sx::admin::LoginResult& result) {
     return response;
 }
 
+// Validates one public-key authorization request, delegates the configured-key
+// decision to Core and issues a CLI ticket bound to the authenticated broker.
+bool handle_public_key_authorization(
+    nlohmann::json& request,
+    const struct ucred& peer,
+    const sx::admin::AuthSocket::AuthorizePublicKey& authorize_public_key,
+    nlohmann::json& response) {
+
+    // Validate the operation-specific payload before deriving any transport
+    // identity or consulting the administrator store.
+    const bool has_string_username =
+        request.contains("username") && request["username"].is_string();
+    const bool has_string_public_key =
+        request.contains("public_key") && request["public_key"].is_string();
+    if(!has_string_username || !has_string_public_key) return false;
+
+    const auto username = request["username"].get<std::string>();
+    const auto public_key = request["public_key"].get<std::string>();
+    const bool valid_username = sx::validate::text_input(
+        username, sx::admin::login_name_input);
+    const bool valid_key = sx::admin::valid_authorized_key(public_key);
+
+    // Bind the request to its kernel-authenticated broker and validated SSH or
+    // local-console transport metadata. Caller-provided identity is not trusted.
+    const auto source = authentication_source(request, peer);
+    const auto binding = cli_request_binding(request, peer);
+    const bool valid_context = source && binding && authorize_public_key;
+    if(!valid_username || !valid_key || !valid_context) return false;
+
+    const auto result = authorize_public_key(*source, username, public_key);
+    response = response_for(result);
+    if(result.status != sx::admin::LoginStatus::accepted) return true;
+
+    // Authorization grants no direct socket access. Mint a one-time ticket
+    // tied to the same component, UID, optional PID and handoff proof.
+    const auto ticket = sx::admin::CliTickets::instance().issue(
+        binding->component, peer.uid, binding->pid,
+        binding->proof, {result.identity});
+    if(ticket) {
+        response["cli_ticket"] = *ticket;
+    }
+    else {
+        response = {
+            {"version", protocol_version},
+            {"status", "unavailable"},
+        };
+    }
+    return true;
+}
+
 // Distinguishes a live endpoint from a stale socket owned by an earlier Core.
 bool active_socket(const std::string& path) {
     const int probe = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -225,11 +275,13 @@ AuthSocket::AuthSocket(
     std::filesystem::path path,
     Authenticate authenticate,
     InitializePassword initialize_password,
-    Log log):
+    Log log,
+    AuthorizePublicKey authorize_public_key):
     path_(std::move(path)),
     authenticate_(std::move(authenticate)),
     initialize_password_(std::move(initialize_password)),
-    log_(std::move(log)) {}
+    log_(std::move(log)),
+    authorize_public_key_(std::move(authorize_public_key)) {}
 
 AuthSocket::~AuthSocket() { stop(); }
 
@@ -419,6 +471,8 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
 
             const bool authentication_request =
                 valid_version && operation == "authenticate";
+            const bool public_key_request =
+                valid_version && operation == "authorize_public_key";
             const bool initialization_request =
                 valid_version && operation == "initialize_password";
             const bool has_string_username =
@@ -469,6 +523,10 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                         }
                     }
                 }
+            }
+            if(public_key_request && cli_requested) {
+                valid_request = handle_public_key_authorization(
+                    request, peer, authorize_public_key_, response);
             }
             if(initialization_request &&
                has_string_username &&

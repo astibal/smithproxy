@@ -595,3 +595,104 @@ TEST_F(AdminAuthSocketTest, RejectsMalformedLocalBindingBeforePasswordVerificati
     }
     EXPECT_EQ(authentication_calls, 0U);
 }
+
+TEST_F(AdminAuthSocketTest, RejectsMalformedPublicKeyRequestsBeforeCoreAuthorization) {
+    std::size_t authorization_calls = 0;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        {},
+        {},
+        [&](auto, auto, auto) {
+            ++authorization_calls;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted,
+                "alice",
+                "public-key",
+                true,
+            };
+        });
+    ASSERT_TRUE(server.start());
+
+    const std::string valid_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+    const std::vector<nlohmann::json> malformed_requests{
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"username", "alice"}, {"public_key", valid_key}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"public_key", valid_key}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", 7}, {"public_key", valid_key}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", ""}, {"public_key", valid_key}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"}, {"public_key", 7}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"}, {"public_key", ""}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"},
+         {"public_key", valid_key + std::string{"\0suffix", 7U}}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"},
+         {"public_key", "ssh-ed25519 not-base64"}},
+        {{"version", 1}, {"operation", "authorize_public_key"},
+         {"purpose", "cli"}, {"username", "alice"},
+         {"public_key", valid_key},
+         {"source", {{"transport", "ssh"}, {"remote_address", "invalid"}}}},
+    };
+
+    for(const auto& request : malformed_requests) {
+        const auto response = exchange(request);
+        EXPECT_EQ(response.at("status"), "invalid_request") << request.dump();
+    }
+    EXPECT_EQ(authorization_calls, 0U);
+}
+
+TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationIssuesTicketOnlyOnSuccess) {
+    const std::string authorized_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+    const std::string unauthorized_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D+";
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        {},
+        {},
+        [&](std::string_view, std::string_view username, std::string_view key) {
+            const bool authorized = username == "alice" && key == authorized_key;
+            if(!authorized) {
+                return sx::admin::LoginResult{
+                    sx::admin::LoginStatus::rejected, {}, {}, false};
+            }
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted,
+                "alice",
+                "public-key",
+                true,
+            };
+        });
+    ASSERT_TRUE(server.start());
+
+    const auto request = [](const std::string& key) {
+        return nlohmann::json{
+            {"version", 1},
+            {"operation", "authorize_public_key"},
+            {"purpose", "cli"},
+            {"username", "alice"},
+            {"public_key", key},
+        };
+    };
+    const auto rejected = exchange(request(unauthorized_key));
+    EXPECT_EQ(rejected.at("status"), "rejected");
+    EXPECT_FALSE(rejected.contains("cli_ticket"));
+
+    const auto accepted = exchange(request(authorized_key));
+    ASSERT_EQ(accepted.at("status"), "accepted");
+    const auto ticket = accepted.at("cli_ticket").get<std::string>();
+    const auto identity = sx::admin::CliTickets::instance().redeem_ticket(
+        ticket, ::geteuid());
+    ASSERT_TRUE(identity);
+    EXPECT_EQ(identity->username, "alice");
+}

@@ -181,7 +181,7 @@ public:
             report_runtime_credential),
         admin_auth_socket_(
             policy_.admin_socket_path,
-            sx::admin::authenticate,
+            sx::admin::authenticate_password,
             [](const std::string_view username, const std::string_view password) {
                 const auto result = CfgFactory::initialize_admin_password(
                     username, password);
@@ -193,7 +193,8 @@ public:
                 }
                 return sx::admin::InitialPasswordStatus::rejected;
             },
-            report_auth_socket) {}
+            report_auth_socket,
+            sx::admin::authorize_public_key) {}
 
     ~AdminAuthProvider() { stop(); }
 

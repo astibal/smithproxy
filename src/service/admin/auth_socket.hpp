@@ -28,6 +28,10 @@ public:
     using InitializePassword = std::function<InitialPasswordStatus(
         std::string_view username,
         std::string_view password)>;
+    using AuthorizePublicKey = std::function<LoginResult(
+        std::string_view source,
+        std::string_view username,
+        std::string_view public_key)>;
     using Log = std::function<void(bool warning, std::string_view message)>;
 
     // Creates a local JSON authentication endpoint. The callbacks own login
@@ -36,7 +40,8 @@ public:
         std::filesystem::path path,
         Authenticate authenticate,
         InitializePassword initialize_password = {},
-        Log log = {});
+        Log log = {},
+        AuthorizePublicKey authorize_public_key = {});
     ~AuthSocket();
 
     // Publishes the Unix socket and starts its worker. Returns false when the
@@ -67,6 +72,7 @@ private:
     Authenticate authenticate_;
     InitializePassword initialize_password_;
     Log log_;
+    AuthorizePublicKey authorize_public_key_;
     std::thread worker_;
     std::atomic_bool running_ {false};
     std::atomic_bool stopping_ {false};

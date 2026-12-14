@@ -66,6 +66,28 @@ bool AuthSocketClient::start(
         path, document, expected_uid, RequestKind::authentication);
 }
 
+bool AuthSocketClient::start_public_key(
+    const std::string& path,
+    const char* username,
+    const std::string_view public_key,
+    const uid_t expected_uid,
+    const std::string_view remote_address,
+    const std::string_view handoff_proof) {
+
+    nlohmann::json document{
+        {"version", 1},
+        {"operation", "authorize_public_key"},
+        {"purpose", "cli"},
+        {"username", username},
+        {"public_key", public_key},
+    };
+    if(!add_transport_binding(document, remote_address, handoff_proof)) {
+        return false;
+    }
+    return start_request(
+        path, document, expected_uid, RequestKind::authentication);
+}
+
 bool AuthSocketClient::start_password_initialization(
     const std::string& path,
     const char* username,

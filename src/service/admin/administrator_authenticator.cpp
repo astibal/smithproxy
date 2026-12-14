@@ -32,7 +32,7 @@ bool pam_login_available() {
 #endif
 }
 
-LoginResult authenticate(
+LoginResult authenticate_password(
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
@@ -61,7 +61,7 @@ LoginResult authenticate(
     // fail closed and must never silently reopen the PAM path.
     AuthenticationStatus managed_status = AuthenticationStatus::denied;
     try {
-        managed_status = CfgFactory::authenticate_administrator(username, password);
+        managed_status = CfgFactory::authenticate_admin_password(username, password);
     }
     catch(...) {
         return {LoginStatus::unavailable, {}, {}, false, 0};
@@ -127,6 +127,60 @@ LoginResult authenticate(
         std::string(username),
         "pam",
         false,
+        0,
+    };
+}
+
+LoginResult authorize_public_key(
+    const std::string_view source,
+    const std::string_view username,
+    const std::string_view public_key) {
+
+    // Reject malformed identity data before it reaches throttling or the
+    // persisted administrator configuration.
+    const bool valid_username = sx::validate::text_input(
+        username, login_name_input);
+    const bool valid_key = valid_authorized_key(public_key);
+    if(!valid_username || !valid_key) {
+        return {LoginStatus::rejected, {}, {}, false, 0};
+    }
+
+    // Apply the shared login rate limit before consulting whether the signed
+    // key belongs to this administrator.
+    auto& throttle = sx::webserver::LoginThrottle::instance();
+    const auto throttle_decision = throttle.permit(source, username);
+    if(!throttle_decision.allowed) {
+        return {
+            LoginStatus::throttled,
+            {},
+            {},
+            false,
+            throttle_decision.retry_after_seconds,
+        };
+    }
+
+    // The SSH frontend has already authenticated possession of the private
+    // key. Core now authorizes its public half against admin.cfg.
+    bool authorized = false;
+    try {
+        authorized = CfgFactory::authorize_admin_public_key(
+            username, public_key);
+    }
+    catch(...) {
+        return {LoginStatus::unavailable, {}, {}, false, 0};
+    }
+    if(!authorized) {
+        return {LoginStatus::rejected, {}, {}, false, 0};
+    }
+
+    // Success carries the native administrator identity used to mint the
+    // transport-bound CLI ticket in the auth-socket layer.
+    throttle.record_success(source, username);
+    return {
+        LoginStatus::accepted,
+        std::string(username),
+        "public-key",
+        true,
         0,
     };
 }

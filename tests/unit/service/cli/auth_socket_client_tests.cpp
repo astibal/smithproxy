@@ -113,4 +113,39 @@ TEST_F(AuthSocketClientTest, ReportsMissingInitializationBackendAsUnavailable) {
     EXPECT_EQ(finish(client), Client::State::unavailable);
 }
 
+TEST_F(AuthSocketClientTest, PublicKeyAuthorizationUsesDedicatedCoreBackend) {
+    std::string observed_username;
+    std::string observed_key;
+    sx::admin::AuthSocket server(
+        socket_path_,
+        [](std::string_view, std::string_view, std::string_view) {
+            return sx::admin::LoginResult{};
+        },
+        {},
+        {},
+        [&](std::string_view, const std::string_view username,
+            const std::string_view public_key) {
+            observed_username = username;
+            observed_key = public_key;
+            return sx::admin::LoginResult{
+                sx::admin::LoginStatus::accepted,
+                std::string(username),
+                "public-key",
+                true,
+            };
+        });
+    ASSERT_TRUE(server.start());
+
+    Client client;
+    const auto key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/";
+    ASSERT_TRUE(client.start_public_key(
+        socket_path_.string(), "admin", key, ::geteuid()));
+
+    EXPECT_EQ(finish(client), Client::State::accepted);
+    EXPECT_EQ(observed_username, "admin");
+    EXPECT_EQ(observed_key, key);
+    EXPECT_FALSE(client.ticket.empty());
+}
+
 } // namespace
