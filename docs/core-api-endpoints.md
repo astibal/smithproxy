@@ -52,6 +52,9 @@ Multiple methods on one path are intentionally listed in one row.
 | `runtime + bearer` | `GET`, `POST`, `DELETE` | `/api/admin/administrators` | `administrator` | Lists, creates, or removes managed administrators. |
 | `runtime + bearer` | `PATCH` | `/api/admin/administrators/enabled` | `administrator` | Enables or disables a managed administrator. |
 | `runtime + bearer` | `PUT` | `/api/admin/administrators/password` | `administrator` | Changes a managed administrator password. |
+| `runtime + bearer` | `PUT` | `/api/admin/administrators/authorized-keys` | `administrator` | Replaces the complete bounded OpenSSH authorized-key set for a managed administrator. A real change revokes that administrator's active access. |
+| `runtime + bearer` | `PATCH` | `/api/admin/administrators/password-authentication` | `administrator` | Enables or disables native password authentication. Disabling it requires an authorized key and revokes that administrator's active access. |
+| `runtime + bearer` | `POST` | `/api/admin/cli-ticket` | `administrator` | Issues a short-lived, one-use ticket that binds an authenticated administrator session to a protected CLI handoff. |
 | `runtime + bearer` | `GET` | `/api/config/archive/download` | `archive` | Downloads the active native configuration archive. |
 | `runtime + bearer` | `GET` | `/api/config/archive/previous/download` | `archive` | Downloads the immediately previous native configuration archive. |
 | `runtime + bearer` | `GET`, `PUT`, `DELETE` | `/api/config/archive/resource` | `archive` | Reads, replaces, or removes an individually managed archive resource. Protected root resources remain subject to the resource API restrictions. |
@@ -87,7 +90,7 @@ Multiple methods on one path are intentionally listed in one row.
 | `runtime + bearer` | `POST` | `/api/webhook/register` | `standard` | Registers the legacy anonymous webhook override. |
 | `runtime + bearer` | `POST` | `/api/webhook/unregister` | `standard` | Removes the legacy anonymous webhook override. |
 
-The table contains 43 unique paths. `/api/status/ping` is intentionally shown
+The table contains 44 unique paths. `/api/status/ping` is intentionally shown
 in two access classes because its contract depends on the build type.
 
 ## Direct Core compatibility paths
