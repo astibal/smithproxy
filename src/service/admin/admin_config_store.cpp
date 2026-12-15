@@ -169,6 +169,40 @@ ChangeResult ConfigStore::change_password(
         });
 }
 
+// Imports a pre-derived verifier through the same revision-guarded transform
+// used by an interactive password change. Plaintext never enters this path.
+ChangeResult ConfigStore::change_password_verifier(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::string verifier) {
+
+    const bool valid_administrator = valid_name(name);
+    const bool valid_verifier = sx::crypto::password_verifier_supported(verifier);
+
+    if(!valid_administrator) {
+        return {
+            ChangeStatus::invalid_name,
+            {},
+            detail_for(ChangeStatus::invalid_name),
+        };
+    }
+
+    if(!valid_verifier) {
+        return {
+            ChangeStatus::invalid_password,
+            {},
+            detail_for(ChangeStatus::invalid_password),
+        };
+    }
+
+    return apply_change(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        [name = std::string(name), verifier = std::move(verifier)](Admins& admins) mutable {
+            return replace_password(admins, std::move(name), std::move(verifier));
+        });
+}
+
 // Uses the same guarded archive transform as ordinary admin changes,
 // but permits only the one-way unset-to-verifier transition. Competing first
 // password attempts therefore serialize at the configuration write gate.

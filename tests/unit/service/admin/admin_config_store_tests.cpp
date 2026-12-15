@@ -137,6 +137,32 @@ TEST_F(AdminConfigStoreTest, ChangesPasswordThroughTypedResourceUpdate) {
         "second password", *administrator->password_verifier));
 }
 
+TEST_F(AdminConfigStoreTest, ImportsOnlySupportedPasswordVerifier) {
+    ASSERT_TRUE(store().create(
+        board.revision_current(), hash(), "alice", "first password").ok());
+    const auto imported = sx::crypto::password_verifier("imported password");
+    ASSERT_TRUE(imported.has_value());
+
+    const auto accepted = store().change_password_verifier(
+        board.revision_current(), hash(), "alice", *imported);
+
+    ASSERT_TRUE(accepted.ok());
+    EXPECT_TRUE(accepted.changed);
+    EXPECT_EQ(
+        store().authenticate_password("alice", "imported password"),
+        sx::admin::AuthenticationStatus::authenticated);
+
+    const auto writes_before_rejection = archive.writes;
+    const auto rejected = store().change_password_verifier(
+        board.revision_current(), hash(), "alice", "$unsupported$verifier");
+
+    EXPECT_EQ(rejected.status, sx::admin::ChangeStatus::invalid_password);
+    EXPECT_EQ(archive.writes, writes_before_rejection);
+    EXPECT_EQ(
+        store().authenticate_password("alice", "imported password"),
+        sx::admin::AuthenticationStatus::authenticated);
+}
+
 TEST_F(AdminConfigStoreTest, InitializesOnlyAnUnsetAdminPassword) {
     sx::admin::Admins admins;
     admins.upsert({"admin", true, std::nullopt});

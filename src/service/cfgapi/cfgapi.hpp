@@ -293,6 +293,11 @@ public:
         std::string expected_archive_hash,
         std::string_view name,
         std::string_view password);
+    static sx::admin::ChangeResult change_administrator_password_verifier(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        std::string verifier);
     // Performs the unauthenticated first-password transition. The store still
     // requires an existing enabled admin with an unset verifier.
     static sx::admin::ChangeResult initialize_admin_password(

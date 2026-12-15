@@ -67,6 +67,12 @@ public:
                                  std::string expected_archive_hash,
                                  std::string_view name,
                                  std::string_view password);
+    // Imports one already-derived verifier. This is intentionally separate
+    // from plaintext password changes so callers cannot confuse the formats.
+    ChangeResult change_password_verifier(std::string expected_revision,
+                                          std::string expected_archive_hash,
+                                          std::string_view name,
+                                          std::string verifier);
     // Sets the first verifier only while the named enabled admin is
     // still in the explicit unset state. It never replaces a live credential.
     ChangeResult initialize_password(std::string expected_revision,

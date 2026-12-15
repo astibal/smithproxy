@@ -132,6 +132,7 @@ private:
                 entry.add("password_authentication", libconfig::Setting::TypeBoolean) =
                     administrator.password_authentication;
                 entry.add("password", libconfig::Setting::TypeString) = "<hidden>";
+                entry.add("password_verifier", libconfig::Setting::TypeString) = "<hidden>";
                 auto& keys = entry.add("authorized_keys", libconfig::Setting::TypeArray);
                 for(const auto& key : administrator.authorized_keys) {
                     keys.add(libconfig::Setting::TypeString) = key;
@@ -184,11 +185,16 @@ private:
             error = "password must be entered interactively";
             return false;
         }
+
+        if(property == "password_verifier") {
+            return change_password_verifier(path, values, error);
+        }
+
         const bool enabled_property = property == "enabled";
         const bool password_authentication_property =
             property == "password_authentication";
         if(!enabled_property && !password_authentication_property) {
-            error = "only enabled, password_authentication and password are settable";
+            error = "only enabled, password_authentication, password and password_verifier are settable";
             return false;
         }
         bool value = false;
@@ -312,6 +318,30 @@ private:
             generation->revision, generation->archive_hash, *name, password);
         const bool password_changed = result.ok() && result.changed;
         if(password_changed) sx::admin::revoke_administrator_access(*name);
+        return finish(result, error);
+    }
+
+    // Accepts only an already-derived supported verifier. Administrators who
+    // have plaintext use the separate hidden, double-prompt password command.
+    bool change_password_verifier(
+        const std::string_view path,
+        const std::vector<std::string>& values,
+        std::string& error) {
+
+        if(values.size() != 1U) {
+            error = "password_verifier requires exactly one supported verifier";
+            return false;
+        }
+
+        const auto name = administrator_name(path, error);
+        const auto generation = current_generation(error);
+        if(!name || !generation) return false;
+
+        const auto result = CfgFactory::change_administrator_password_verifier(
+            generation->revision, generation->archive_hash, *name, values.front());
+        const bool password_changed = result.ok() && result.changed;
+        if(password_changed) sx::admin::revoke_administrator_access(*name);
+
         return finish(result, error);
     }
 

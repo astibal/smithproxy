@@ -405,6 +405,24 @@ sx::admin::ChangeResult CfgFactory::change_administrator_password(
         std::move(expected_revision), std::move(expected_archive_hash), name, password);
 }
 
+// Exposes verifier import to trusted configuration frontends without exposing
+// ConfigStore's archive and locking dependencies to those callers.
+sx::admin::ChangeResult CfgFactory::change_administrator_password_verifier(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::string verifier) {
+
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+
+    return store.change_password_verifier(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, std::move(verifier));
+}
+
 // Snapshots the current native generation for the trusted Core-only first
 // password operation. A concurrent configuration write makes the guarded
 // transform stale; it can never turn this operation into a password replace.
