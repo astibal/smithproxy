@@ -63,4 +63,34 @@ TEST(AdministratorApiRequestTest, RequiresExactChangeShapes) {
     }).request);
 }
 
+TEST(AdministratorApiRequestTest, DecodesAuthorizedKeysAndPasswordAuthentication) {
+    const auto keys = sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"},
+        {"authorized_keys", json::array({
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/ admin@host",
+        })},
+    });
+    const auto password_authentication =
+        sx::webserver::parse_administrator_password_authentication_request({
+            {"name", "admin"}, {"enabled", false},
+        });
+
+    ASSERT_TRUE(keys.request);
+    ASSERT_EQ(keys.request->authorized_keys.size(), 1U);
+    ASSERT_TRUE(password_authentication.request);
+    EXPECT_FALSE(password_authentication.request->enabled);
+}
+
+TEST(AdministratorApiRequestTest, RejectsMalformedAuthorizedKeyPolicyShapes) {
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"authorized_keys", "not-an-array"},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"authorized_keys", json::array({7})},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_password_authentication_request({
+        {"name", "admin"}, {"enabled", "false"},
+    }).request);
+}
+
 }  // namespace

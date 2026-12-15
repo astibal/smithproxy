@@ -235,6 +235,8 @@ Http_JsonResponseParams administrator_collection(
         for(const auto& administrator : config.administrators()) {
             administrators.push_back({
                 {"name", administrator.name}, {"enabled", administrator.enabled},
+                {"password_authentication", administrator.password_authentication},
+                {"authorized_keys", administrator.authorized_keys},
             });
         }
 
@@ -293,6 +295,43 @@ Http_JsonResponseParams administrator_enabled(
                 return active_administrator_lockout();
             return std::nullopt;
         });
+}
+
+// Replaces the complete authorized-key set atomically. Any real change revokes
+// the target administrator's tickets and sessions after the archive commits.
+Http_JsonResponseParams administrator_authorized_keys(
+    MHD_Connection* connection, const std::string&, const std::string& request) {
+    return change_administrator<AdministratorAuthorizedKeysRequest>(
+        connection, request, parse_administrator_authorized_keys_request,
+        [](const Preconditions& expected, const AdministratorAuthorizedKeysRequest& decoded) {
+            return CfgFactory::set_admin_authorized_keys(
+                expected.revision, expected.archive_hash,
+                decoded.name, decoded.authorized_keys);
+        },
+        [](const AdministratorAuthorizedKeysRequest& decoded) {
+            sx::admin::revoke_administrator_access(decoded.name);
+        },
+        "authorized_keys_changed");
+}
+
+// Changes whether the native password verifier may authenticate this account.
+// Disabling the method also revokes access already issued to that identity.
+Http_JsonResponseParams administrator_password_authentication(
+    MHD_Connection* connection, const std::string&, const std::string& request) {
+    return change_administrator<AdministratorPasswordAuthenticationRequest>(
+        connection, request, parse_administrator_password_authentication_request,
+        [](const Preconditions& expected,
+           const AdministratorPasswordAuthenticationRequest& decoded) {
+            return CfgFactory::set_admin_password_authentication(
+                expected.revision, expected.archive_hash,
+                decoded.name, decoded.enabled);
+        },
+        [](const AdministratorPasswordAuthenticationRequest& decoded) {
+            if(!decoded.enabled) {
+                sx::admin::revoke_administrator_access(decoded.name);
+            }
+        },
+        "password_authentication_changed");
 }
 
 Http_JsonResponseParams administrator_cli_ticket(

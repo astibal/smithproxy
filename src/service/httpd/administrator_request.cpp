@@ -1,5 +1,6 @@
 #include "administrator_api.hpp"
 
+#include <service/admin/admin_config.hpp>
 #include <service/httpd/httpd.hpp>
 
 #include <openssl/crypto.h>
@@ -100,6 +101,55 @@ parse_administrator_remove_request(const nlohmann::json& document) {
             "request requires a string name field");
     }
     return {AdministratorRemoveRequest{document["name"].get<std::string>()}, {}};
+}
+
+// Performs structural admission at the HTTP boundary. ConfigStore remains the
+// authority for OpenSSH key syntax, duplicates, and account invariants.
+AdministratorRequestResult<AdministratorAuthorizedKeysRequest>
+parse_administrator_authorized_keys_request(const nlohmann::json& document) {
+    const bool valid_fields = has_only_fields(
+        document, {"name", "authorized_keys", HttpSessions::ATT_AUTH_TOKEN,
+                   HttpSessions::ATT_CSRF_TOKEN});
+    const auto keys = document.find("authorized_keys");
+    const bool valid_array = keys != document.end() && keys->is_array() &&
+        keys->size() <= sx::admin::maximum_authorized_keys;
+
+    if(!valid_fields || !has_string(document, "name") || !valid_array) {
+        return invalid_request<AdministratorAuthorizedKeysRequest>(
+            "request requires string name and bounded authorized_keys array fields");
+    }
+    std::vector<std::string> authorized_keys;
+    authorized_keys.reserve(keys->size());
+
+    for(const auto& key : *keys) {
+        if(!key.is_string()) {
+            return invalid_request<AdministratorAuthorizedKeysRequest>(
+                "authorized_keys entries must be strings");
+        }
+        authorized_keys.push_back(key.get<std::string>());
+    }
+
+    return {AdministratorAuthorizedKeysRequest{
+        document["name"].get<std::string>(), std::move(authorized_keys)}, {}};
+}
+
+// Accepts only the named boolean policy field; authorization and account
+// invariants are enforced by the protected handler and ConfigStore.
+AdministratorRequestResult<AdministratorPasswordAuthenticationRequest>
+parse_administrator_password_authentication_request(const nlohmann::json& document) {
+    const bool valid_fields = has_only_fields(
+        document, {"name", "enabled", HttpSessions::ATT_AUTH_TOKEN,
+                   HttpSessions::ATT_CSRF_TOKEN});
+    const auto enabled = document.find("enabled");
+
+    if(!valid_fields || !has_string(document, "name") ||
+       enabled == document.end() || !enabled->is_boolean()) {
+        return invalid_request<AdministratorPasswordAuthenticationRequest>(
+            "request requires string name and boolean enabled fields");
+    }
+
+    return {AdministratorPasswordAuthenticationRequest{
+        document["name"].get<std::string>(), enabled->get<bool>()}, {}};
 }
 
 }  // namespace sx::webserver

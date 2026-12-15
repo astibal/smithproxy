@@ -34,6 +34,8 @@ GUI_SURFACE_PATHS = {
     "/api/admin/administrators",
     "/api/admin/administrators/enabled",
     "/api/admin/administrators/password",
+    "/api/admin/administrators/authorized-keys",
+    "/api/admin/administrators/password-authentication",
     "/api/admin/cli-ticket",
     "/api/logout",
     "/api/session",

@@ -642,6 +642,32 @@ namespace sx::webserver {
         server.addController(
             std::shared_ptr<lmh::Controller>(administrator_enabled_handler));
 
+        // Credential-management endpoints deliberately use the same runtime,
+        // bearer, and administrator-capability gate as the existing admin API.
+        auto* administrator_keys_handler = make_api_responder(
+            ApiEndpointId::admin_administrators_authorized_keys_put,
+            authorized::token_protected<Http_JsonResponseParams>(
+                administrator_authorized_keys,
+                authorized::Access::administrator));
+        administrator_keys_handler->Content_Type = "application/json";
+        administrator_keys_handler->Max_Request_Body_Size =
+            administrator_request_limit;
+
+        server.addController(
+            std::shared_ptr<lmh::Controller>(administrator_keys_handler));
+
+        auto* administrator_password_authentication_handler = make_api_responder(
+            ApiEndpointId::admin_administrators_password_authentication_patch,
+            authorized::token_protected<Http_JsonResponseParams>(
+                administrator_password_authentication,
+                authorized::Access::administrator));
+        administrator_password_authentication_handler->Content_Type = "application/json";
+        administrator_password_authentication_handler->Max_Request_Body_Size =
+            administrator_request_limit;
+
+        server.addController(std::shared_ptr<lmh::Controller>(
+            administrator_password_authentication_handler));
+
         auto* cli_ticket = make_api_responder(
             ApiEndpointId::admin_cli_ticket_post,
             authorized::token_protected<Http_JsonResponseParams>(
