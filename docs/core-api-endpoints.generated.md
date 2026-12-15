@@ -12,6 +12,8 @@
 | `admin_administrators_delete` | `DELETE` | `/api/admin/administrators` | `runtime_and_session` | `administrator` | `gui` |
 | `admin_administrators_enabled_patch` | `PATCH` | `/api/admin/administrators/enabled` | `runtime_and_session` | `administrator` | `gui` |
 | `admin_administrators_password_put` | `PUT` | `/api/admin/administrators/password` | `runtime_and_session` | `administrator` | `gui` |
+| `admin_administrators_authorized_keys_put` | `PUT` | `/api/admin/administrators/authorized-keys` | `runtime_and_session` | `administrator` | `gui` |
+| `admin_administrators_password_authentication_patch` | `PATCH` | `/api/admin/administrators/password-authentication` | `runtime_and_session` | `administrator` | `gui` |
 | `admin_cli_ticket_post` | `POST` | `/api/admin/cli-ticket` | `runtime_and_session` | `administrator` | `gui` |
 | `config_archive_download_get` | `GET` | `/api/config/archive/download` | `runtime_and_session` | `archive` | `always` |
 | `config_archive_previous_download_get` | `GET` | `/api/config/archive/previous/download` | `runtime_and_session` | `archive` | `always` |
