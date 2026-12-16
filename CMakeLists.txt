@@ -533,7 +533,9 @@ if("${USE_LIBSSH}" STREQUAL "Y")
     target_sources(smithproxy-cli-broker PRIVATE
             src/service/cli/auth_socket_client.cpp
             src/service/cli/ssh_cli.cpp)
-    target_link_libraries(smithproxy-cli-broker LibSSH::LibSSH)
+    target_link_libraries(smithproxy-cli-broker
+            LibSSH::LibSSH
+            nlohmann_json::nlohmann_json)
 endif()
 
 add_executable(smithproxy-cli
