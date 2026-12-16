@@ -210,8 +210,7 @@ std::string status_text(const libcli2::Decorator& decor) {
             first_path = false;
         }
     }
-    output << decor.key("libpcre2-8:") << ' '
-           << libraries.at("pcre2").at("version").get<std::string>() << '\n';
+    field("libpcre2-8", libraries.at("pcre2").at("version").get<std::string>());
     const auto& ngtcp2 = libraries.at("ngtcp2");
 
     if(ngtcp2.at("enabled").get<bool>()) {
