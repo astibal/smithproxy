@@ -35,8 +35,13 @@ std::optional<std::string> generate_admin_host_key() {
     const std::unique_ptr<ssh_key_struct, KeyDeleter> key(generated);
 
     char* exported = nullptr;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 11, 0)
     const int result = ssh_pki_export_privkey_base64_format(
         key.get(), nullptr, nullptr, nullptr, &exported, SSH_FILE_FORMAT_OPENSSH);
+#else
+    const int result = ssh_pki_export_privkey_base64(
+        key.get(), nullptr, nullptr, nullptr, &exported);
+#endif
     if(result != SSH_OK || !exported) {
         return std::nullopt;
     }

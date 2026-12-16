@@ -31,8 +31,13 @@ TEST(SshIdentity, RejectsMissingAndMalformedPrivateKeys) {
 #endif
     ASSERT_NE(nullptr, generated);
     char* exported = nullptr;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 11, 0)
     ASSERT_EQ(SSH_OK, ssh_pki_export_privkey_base64_format(
         generated, nullptr, nullptr, nullptr, &exported, SSH_FILE_FORMAT_OPENSSH));
+#else
+    ASSERT_EQ(SSH_OK, ssh_pki_export_privkey_base64(
+        generated, nullptr, nullptr, nullptr, &exported));
+#endif
     ASSERT_NE(nullptr, exported);
     EXPECT_FALSE(sx::comm::cli::valid_admin_host_key(exported));
     ssh_string_free_char(exported);
