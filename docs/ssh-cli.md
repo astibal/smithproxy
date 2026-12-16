@@ -77,8 +77,8 @@ cannot own them. Add or remove a key from an authenticated CLI session with the
 same `toggle` command (an existing value is removed):
 
 ```text
-configure terminal
-edit admin administrators admin
+configure engine
+edit administrators admin
 toggle authorized_keys ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 end
 ```
@@ -95,8 +95,8 @@ After at least one key is installed, password login can be disabled for that
 administrator without affecting other accounts:
 
 ```text
-configure terminal
-edit admin administrators admin
+configure engine
+edit administrators admin
 set password_authentication false
 end
 ```

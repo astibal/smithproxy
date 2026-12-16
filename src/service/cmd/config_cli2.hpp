@@ -86,19 +86,18 @@ struct ConfigCli2Access {
     std::function<std::string(std::string_view path)> render;
 };
 
-// Mounts one independently persisted configuration document below the CLI
-// configuration root. The document keeps its own parser, mutation policy and
-// persistence adapter while ConfigCli2Session supplies shared navigation.
+// Describes one independently persisted configuration document selected by a
+// dedicated `configure <name>` command. The document keeps its own parser,
+// mutation policy and persistence adapter.
 struct ConfigCli2Document {
     std::string name;
     std::string description;
     ConfigCli2Access access;
 };
 
-// Presents one compound configuration tree to the CLI. The primary document
-// remains the root, while independently persisted documents are mounted below
-// it and selected through access(). Navigation is shared; each document keeps
-// its own lifecycle, schema policy and persistence callbacks.
+// Presents independently selectable configuration documents through one CLI.
+// Navigation is shared; each document keeps its own lifecycle, schema policy
+// and persistence callbacks.
 class ConfigCli2Session {
 public:
     explicit ConfigCli2Session(
@@ -117,19 +116,19 @@ public:
                     std::string_view member = {}) const;
 
 private:
-    // Select the adapter for the current location. No active mount means the
-    // primary smithproxy.cfg document.
+    // Selects one configuration document before entering configuration mode.
+    // An empty document name selects the primary Smithproxy configuration.
+    bool enter_configuration(std::string_view document = {});
+    // Select the adapter for the active document. No explicit selection means
+    // the primary smithproxy.cfg engine document.
     ConfigCli2Access& access() noexcept;
     const ConfigCli2Access& access() const noexcept;
-    // Adapter callbacks receive a document-local path. path() adds the mount
+    // Adapter callbacks receive a document-local path. path() adds the document
     // name only for the user-facing prompt and `where` output.
     std::string operation_path() const;
-    bool at_configuration_root() const noexcept;
-    bool enter_document(std::string_view name);
     void leave_level(libcli2::Context& context);
     libconfig::Setting* current() const;
-    // Resolve selectors relative to an arbitrary adapter root. This is also
-    // used by completion before a mounted document has actually been entered.
+    // Resolve selectors relative to an arbitrary adapter root.
     static libconfig::Setting* resolve_from(
         libconfig::Setting* setting,
         const std::vector<std::string>& components);
@@ -152,7 +151,7 @@ private:
 
     ConfigCli2Access primary_access_;
     std::vector<ConfigCli2Document> documents_;
-    std::optional<std::size_t> mounted_document_;
+    std::optional<std::size_t> selected_document_;
     bool active_ = false;
     std::vector<std::string> locations_;
     ConfigCli2Access::SecretReader read_secret_;

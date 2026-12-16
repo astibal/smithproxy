@@ -209,7 +209,7 @@ class Gate:
         case, cfg = self.fixture('master-save')
         before = cfg.read_bytes()
         with self.process(self.args.master, case, cfg) as cli:
-            for cmd in ['configure terminal', 'edit address_objects', 'add upgrade_marker',
+            for cmd in ['configure engine', 'edit address_objects', 'add upgrade_marker',
                         'edit upgrade_marker', 'set type cidr', 'set value 192.0.2.0/24',
                         'end', 'end', 'end']:
                 cli.command_ok(cmd)

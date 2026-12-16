@@ -59,7 +59,7 @@ std::string document_path(
     const libconfig::Setting& setting,
     const ConfigCli2Access& access) {
     // Mounted adapters may expose a named group instead of the physical
-    // libconfig root. Keep navigation and mutation callbacks mount-local.
+    // libconfig root. Keep navigation and mutation callbacks document-local.
     const auto path = setting.getPath();
     if(!access.root) return path;
 
@@ -83,51 +83,51 @@ ConfigCli2Session::ConfigCli2Session(
 
 void ConfigCli2Session::reset() noexcept {
     try {
-        const bool mounted_document = mounted_document_.has_value();
-        // Entering a mount nests its lifecycle inside the primary document.
-        // A transport disconnect must unwind both adapters, unlike `end`,
-        // which deliberately leaves one level at a time.
-        if(active_ && mounted_document && access().leave) access().leave();
-        if(active_ && primary_access_.leave) primary_access_.leave();
+        if(active_ && access().leave) access().leave();
     }
     catch(...) {
         // A disconnected CLI session must not propagate adapter cleanup errors.
     }
     active_ = false;
-    mounted_document_.reset();
+    selected_document_.reset();
     locations_.clear();
 }
 
 ConfigCli2Access& ConfigCli2Session::access() noexcept {
-    return mounted_document_
-        ? documents_[*mounted_document_].access : primary_access_;
+    return selected_document_
+        ? documents_[*selected_document_].access : primary_access_;
 }
 
 const ConfigCli2Access& ConfigCli2Session::access() const noexcept {
-    return mounted_document_
-        ? documents_[*mounted_document_].access : primary_access_;
+    return selected_document_
+        ? documents_[*selected_document_].access : primary_access_;
 }
 
-bool ConfigCli2Session::at_configuration_root() const noexcept {
-    return !mounted_document_ && locations_.size() == 1U &&
-        locations_.front().empty();
-}
+bool ConfigCli2Session::enter_configuration(const std::string_view document) {
+    if(active_) return false;
 
-bool ConfigCli2Session::enter_document(const std::string_view name) {
-    const auto found = std::find_if(
-        documents_.begin(), documents_.end(),
-        [name](const ConfigCli2Document& document) { return document.name == name; });
-    if(found == documents_.end()) return false;
-    mounted_document_ = static_cast<std::size_t>(found - documents_.begin());
+    selected_document_.reset();
+    if(!document.empty()) {
+        const auto found = std::find_if(
+            documents_.begin(), documents_.end(),
+            [document](const ConfigCli2Document& candidate) {
+                return candidate.name == document;
+            });
+        if(found == documents_.end()) return false;
+        selected_document_ = static_cast<std::size_t>(found - documents_.begin());
+    }
+
+    active_ = true;
     locations_.assign(1U, {});
     try {
-        // Refresh adapters only when entered. Long-lived CLI sessions thus see
+        // Refresh only the selected adapter. Long-lived CLI sessions thus see
         // changes made through HTTP or another administrator session.
         if(access().enter) access().enter();
     }
     catch(...) {
-        mounted_document_.reset();
-        locations_.assign(1U, {});
+        active_ = false;
+        selected_document_.reset();
+        locations_.clear();
         return false;
     }
     return true;
@@ -150,9 +150,9 @@ std::string ConfigCli2Session::path() const {
     std::unique_lock<std::recursive_mutex> lock;
     if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     auto local = operation_path();
-    if(!mounted_document_) return local;
-    const auto& mount = documents_[*mounted_document_].name;
-    return local.empty() ? mount : mount + "/" + local;
+    if(!selected_document_) return local;
+    const auto& document = documents_[*selected_document_].name;
+    return local.empty() ? document : document + "/" + local;
 }
 
 std::optional<std::string> ConfigCli2Session::rendered() const {
@@ -161,28 +161,6 @@ std::optional<std::string> ConfigCli2Session::rendered() const {
 }
 
 bool ConfigCli2Session::enter_path(const std::vector<std::string>& components) {
-    if(at_configuration_root() && !components.empty()) {
-        // A mount name behaves like the first path component, but is not part
-        // of the libconfig tree supplied to the mounted adapter.
-        const bool mounted_document = enter_document(components.front());
-        if(mounted_document) {
-            if(components.size() == 1U) return true;
-            std::unique_lock<std::recursive_mutex> document_lock;
-            if(access().mutex)
-                document_lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
-            const std::vector<std::string> remainder(
-                components.begin() + 1, components.end());
-            auto* target = resolve(remainder);
-            if(target && navigable(*target)) {
-                locations_.push_back(document_path(*target, access()));
-                return true;
-            }
-            if(access().leave) access().leave();
-            mounted_document_.reset();
-            locations_.assign(1U, {});
-            return false;
-        }
-    }
     std::unique_lock<std::recursive_mutex> lock;
     if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     auto* target = resolve(components);
@@ -193,38 +171,10 @@ bool ConfigCli2Session::enter_path(const std::vector<std::string>& components) {
 
 std::vector<libcli2::CompletionItem>
 ConfigCli2Session::children_at(const std::vector<std::string>& components) const {
-    if(at_configuration_root() && !components.empty()) {
-        // Completion must inspect `edit admin administrators` without changing
-        // the live session location, so resolve against the candidate adapter.
-        const auto mounted = std::find_if(
-            documents_.begin(), documents_.end(),
-            [&components](const ConfigCli2Document& document) {
-                return document.name == components.front();
-            });
-        if(mounted != documents_.end() && mounted->access.root) {
-            std::unique_lock<std::recursive_mutex> document_lock;
-            if(mounted->access.mutex) {
-                document_lock = std::unique_lock<std::recursive_mutex>(
-                    *mounted->access.mutex);
-            }
-            const std::vector<std::string> remainder(
-                components.begin() + 1, components.end());
-            auto* node = resolve_from(&mounted->access.root(), remainder);
-            return node
-                ? children(*node, mounted->access, true)
-                : std::vector<libcli2::CompletionItem>{};
-        }
-    }
-
     std::unique_lock<std::recursive_mutex> lock;
     if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     const auto* node = resolve(components);
-    auto result = node ? children(*node, true) : std::vector<libcli2::CompletionItem>{};
-    if(at_configuration_root() && components.empty()) {
-        for(const auto& document : documents_)
-            result.push_back({document.name, document.description});
-    }
-    return result;
+    return node ? children(*node, true) : std::vector<libcli2::CompletionItem>{};
 }
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::current_children() const {
@@ -421,19 +371,30 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
             return !session(context).active();
         });
 
-    cli.command("configure terminal")
-        .help("Enter configuration mode")
+    cli.command("configure engine")
+        .help("Configure the Smithproxy traffic engine")
         .available_if([](const libcli2::Context& context) { return !session(context).active(); })
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
             auto& state = session(context);
-            state.active_ = true;
-            state.mounted_document_.reset();
+            if(!state.enter_configuration()) return -1;
             context.mode = "config";
-            state.locations_.clear();
-            state.locations_.push_back({});
-            if (state.access().enter) state.access().enter();
             return 0;
         });
+
+    for(const auto& document : documents_) {
+        const auto name = document.name;
+        cli.command("configure " + name)
+            .help(document.description)
+            .available_if([](const libcli2::Context& context) {
+                return !session(context).active();
+            })
+            .handler([name](libcli2::Context& context, const libcli2::Invocation&) {
+                auto& state = session(context);
+                if(!state.enter_configuration(name)) return -1;
+                context.mode = "config";
+                return 0;
+            });
+    }
 
     cli.command("edit")
         .help("Enter a configuration section")
@@ -658,16 +619,11 @@ void ConfigCli2Session::leave_level(libcli2::Context& context) {
     if(locations_.size() > 1) {
         locations_.pop_back();
     }
-    else if(mounted_document_) {
-        // The mounted root is one logical level below the primary config root.
-        if(access().leave) access().leave();
-        mounted_document_.reset();
-        locations_.assign(1U, {});
-    }
     else {
+        if(access().leave) access().leave();
         locations_.clear();
         active_ = false;
+        selected_document_.reset();
         context.mode = "0";
-        if(primary_access_.leave) primary_access_.leave();
     }
 }

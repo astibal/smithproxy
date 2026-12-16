@@ -365,7 +365,7 @@ try:
             assert not [e for e in Hooks.snapshot() if e.get('action') == 'connection-stop']
             if label == 'settings-fail-open-drop':
                 response = cli(
-                    'configure terminal\nedit settings\n'
+                    'configure engine\nedit settings\n'
                     'set policy_fail_open false\nend\nend')
                 (root / 'settings-apply.txt').write_text(response)
             elif label in ('role-reload-drop', 'policy-reload-drop', 'tls-policy-reload-drop'):
