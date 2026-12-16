@@ -412,6 +412,12 @@ std::vector<libcli2::CompletionItem> ConfigCli2Session::toggle_properties() cons
 }
 
 void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
+    cli.command("configure")
+        .help("Enter configuration mode")
+        .available_if([](const libcli2::Context& context) {
+            return !session(context).active();
+        });
+
     cli.command("configure terminal")
         .help("Enter configuration mode")
         .available_if([](const libcli2::Context& context) { return !session(context).active(); })

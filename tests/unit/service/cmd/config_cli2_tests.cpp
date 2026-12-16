@@ -635,6 +635,10 @@ TEST_F(ConfigCli2Test, ResetLeavesMountedAndPrimaryDocuments) {
 
 TEST_F(ConfigCli2Test, ConfigureCannotBeEnteredTwiceAndResetReturnsToExecCommands) {
     ASSERT_TRUE(cli.execute("configure terminal", context));
+    const auto config_commands = cli.complete("", context);
+    EXPECT_TRUE(std::none_of(
+        config_commands.items.begin(), config_commands.items.end(),
+        [](const auto& item) { return item.value == "configure"; }));
     EXPECT_FALSE(cli.execute("configure terminal", context));
     state->reset();
     EXPECT_FALSE(state->active());
