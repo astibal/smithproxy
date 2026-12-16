@@ -33,10 +33,14 @@ struct ConfigCli2Access {
     // Supplied by the interactive transport. Secrets never become command
     // arguments and therefore cannot leak into history or diagnostics.
     using SecretReader = std::function<bool(std::string_view prompt, std::string& value)>;
+    // Secure mutations may publish their result before a required access
+    // revocation closes the current administrator session.
+    using SuccessReporter = std::function<void(std::string_view message)>;
     using SecureValueOperation = std::function<bool(
         std::string_view path, std::string_view property,
         const std::vector<std::string>& values,
         const SecretReader& read_secret,
+        const SuccessReporter& report_success,
         std::string& error)>;
     using SecureCollectionOperation = std::function<bool(
         std::string_view path, const std::vector<std::string>& arguments,
@@ -53,6 +57,9 @@ struct ConfigCli2Access {
     // parts of the live libconfig tree. Optional for standalone users/tests.
     std::recursive_mutex* mutex = nullptr;
     std::function<std::vector<libcli2::CompletionItem>(std::string_view path, std::string_view property)> values;
+    // Controls property discovery for `set`; mutation authorization remains a
+    // separate final check and must not rely on this presentation callback.
+    std::function<bool(std::string_view path, std::string_view property)> can_set_property;
     std::function<std::vector<libcli2::CompletionItem>(std::string_view path)> add_arguments;
     std::function<std::string(std::string_view parent_path, const libconfig::Setting& entry)> describe_entry;
     std::function<ConfigCollectionKind(std::string_view path)> collection_kind;

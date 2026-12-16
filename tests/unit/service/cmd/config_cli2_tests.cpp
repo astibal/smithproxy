@@ -374,6 +374,55 @@ TEST_F(ConfigCli2Test, CompletionReadsCurrentNodeAndPreviousArgument) {
     EXPECT_EQ(values.items.front().value, "udp");
 }
 
+TEST_F(ConfigCli2Test, SetCompletionHonorsDocumentPropertyPolicy) {
+    access.can_set_property = [](
+        std::string_view,
+        const std::string_view property) {
+
+        return property != "features";
+    };
+    ConfigCli2Session filtered_state(access);
+    libcli2::Cli filtered_cli;
+    filtered_state.register_commands(filtered_cli);
+    libcli2::Context filtered_context;
+    filtered_context.user_data = &filtered_state;
+    filtered_context.privilege = 15;
+
+    ASSERT_TRUE(filtered_cli.execute("configure terminal", filtered_context));
+    ASSERT_TRUE(filtered_cli.execute("edit policy [0]", filtered_context));
+    EXPECT_TRUE(filtered_cli.complete("set f", filtered_context).items.empty());
+
+    const auto toggle = filtered_cli.complete("toggle f", filtered_context);
+    ASSERT_EQ(toggle.items.size(), 1U);
+    EXPECT_EQ(toggle.items.front().value, "features");
+}
+
+TEST_F(ConfigCli2Test, CommandsAreOfferedOnlyWhereTheyApply) {
+    ASSERT_TRUE(cli.execute("configure terminal", context));
+
+    const auto root = cli.complete("", context);
+    EXPECT_TRUE(std::any_of(
+        root.items.begin(), root.items.end(),
+        [](const auto& item) { return item.value == "edit"; }));
+    EXPECT_TRUE(std::none_of(
+        root.items.begin(), root.items.end(),
+        [](const auto& item) {
+            return item.value == "set" || item.value == "toggle";
+        }));
+
+    ASSERT_TRUE(cli.execute("edit policy [0]", context));
+    const auto entry = cli.complete("", context);
+    EXPECT_TRUE(std::none_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "edit"; }));
+    EXPECT_TRUE(std::any_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "set"; }));
+    EXPECT_TRUE(std::any_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "toggle"; }));
+}
+
 TEST_F(ConfigCli2Test, CompletionIncludesPropertiesMissingFromTheLiveObject) {
     ASSERT_TRUE(cli.execute("configure terminal", context));
     ASSERT_TRUE(cli.execute("edit policy [1]", context));
@@ -548,6 +597,7 @@ TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveRea
 
     std::vector<std::string> prompts;
     std::vector<std::string> received_secrets;
+    std::vector<std::string> notices;
     ConfigCli2Access admin_access;
     admin_access.root = [&admin_config]() -> libconfig::Setting& {
         return admin_config.getRoot();
@@ -563,11 +613,13 @@ TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveRea
         std::string_view, std::string_view property,
         const std::vector<std::string>& values,
         const ConfigCli2Access::SecretReader& read_secret,
+        const ConfigCli2Access::SuccessReporter& report_success,
         std::string&) {
         if(property != "password" || !values.empty()) return false;
         std::string secret;
         if(!read_secret("New password: ", secret)) return false;
         received_secrets.push_back(std::move(secret));
+        report_success("Password changed.");
         return true;
     };
     admin_access.secure_add = [&received_secrets](
@@ -589,6 +641,9 @@ TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveRea
         return true;
     });
     context.user_data = state.get();
+    context.write = [&notices](const std::string_view message) {
+        notices.emplace_back(message);
+    };
     libcli2::Cli mounted_cli;
     state->register_commands(mounted_cli);
 
@@ -603,6 +658,8 @@ TEST_F(ConfigCli2Test, MountedDocumentAcceptsSecretsOnlyThroughTheInteractiveRea
     EXPECT_EQ(prompts, (std::vector<std::string>{"New password: ", "New password: "}));
     EXPECT_EQ(received_secrets,
               (std::vector<std::string>{"not-on-the-command-line", "not-on-the-command-line"}));
+    ASSERT_FALSE(notices.empty());
+    EXPECT_EQ(notices.back(), "Password changed.");
 }
 
 TEST_F(ConfigCli2Test, ResetLeavesMountedAndPrimaryDocuments) {

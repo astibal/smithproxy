@@ -362,7 +362,10 @@ std::vector<libcli2::CompletionItem> ConfigCli2Session::properties() const {
             const std::string name = child.getName()
                 ? child.getName() : "[" + std::to_string(i) + "]";
 
-            if(names.insert(name).second) result.push_back({name, {}});
+            const bool property_visible = !access().can_set_property ||
+                access().can_set_property(operation_path(), name);
+            if(property_visible && names.insert(name).second)
+                result.push_back({name, {}});
         }
     };
 
@@ -434,7 +437,10 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
 
     cli.command("edit")
         .help("Enter a configuration section")
-        .available_if([](const libcli2::Context& context) { return session(context).active(); })
+        .available_if([](const libcli2::Context& context) {
+            const auto& state = session(context);
+            return state.active() && !state.children_at({}).empty();
+        })
         .argument({"path", "Section name or list index", true, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
                        const auto& state = session(request.context);
@@ -452,7 +458,12 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
     cli.command("set")
         .help("Set a property in the current section")
         .available_if([](const libcli2::Context& context) {
-            return writable(context, ConfigMutation::set);
+            const auto& state = session(context);
+            const bool operation_supported =
+                state.access().set || state.access().secure_set;
+            return operation_supported &&
+                writable(context, ConfigMutation::set) &&
+                !state.properties().empty();
         })
         .argument({"property", "Property name", true, false, {}, {},
                    [](const libcli2::CompletionRequest& request) { return session(request.context).properties(); }})
@@ -479,10 +490,13 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
                 return -1;
             std::vector<std::string> values(call.arguments.begin() + 1, call.arguments.end());
             std::string error;
+            const auto report_success = [&context](const std::string_view message) {
+                context.print(libcli2::Style::success, message);
+            };
             const bool written = secure
                 ? state.access().secure_set(
                       state.operation_path(), call.arguments.front(), values,
-                      state.read_secret_, error)
+                      state.read_secret_, report_success, error)
                 : state.access().set(
                       state.operation_path(), call.arguments.front(), values, error);
             if (!written) {
@@ -495,7 +509,10 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
     cli.command("toggle")
         .help("Toggle values in a list property")
         .available_if([](const libcli2::Context& context) {
-            return writable(context, ConfigMutation::toggle);
+            const auto& state = session(context);
+            return state.access().toggle &&
+                writable(context, ConfigMutation::toggle) &&
+                !state.toggle_properties().empty();
         })
         .argument({"property", "List property name", true, false, {}, {},
                    [](const libcli2::CompletionRequest& request) { return session(request.context).toggle_properties(); }})

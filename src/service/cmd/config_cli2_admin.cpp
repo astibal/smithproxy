@@ -73,6 +73,15 @@ public:
         access.can_add = [](const std::string_view path) {
             return path == "administrators";
         };
+        access.can_set_property = [](
+            std::string_view,
+            const std::string_view property) {
+
+            return property == "enabled" ||
+                property == "password_authentication" ||
+                property == "password" ||
+                property == "password_verifier";
+        };
         access.values = [](std::string_view, const std::string_view property) {
             const bool boolean_property =
                 property == "enabled" || property == "password_authentication";
@@ -97,9 +106,11 @@ public:
             const std::string_view path, const std::string_view property,
             const std::vector<std::string>& values,
             const ConfigCli2Access::SecretReader& read_secret,
+            const ConfigCli2Access::SuccessReporter& report_success,
             std::string& error) {
             if(property != "password") return set(path, property, values, error);
-            return change_password(path, values, read_secret, error);
+            return change_password(
+                path, values, read_secret, report_success, error);
         };
         access.secure_add = [this](
             const std::string_view path, const std::vector<std::string>& arguments,
@@ -228,7 +239,7 @@ private:
         const std::vector<std::string>& values,
         std::string& error) {
 
-        if(property != "authorized_keys" || values.size() < 2U) {
+        if(property != "authorized_keys" || values.empty()) {
             error = "authorized_keys requires a key type, base64 key and optional comment";
             return false;
         }
@@ -304,6 +315,7 @@ private:
         const std::string_view path,
         const std::vector<std::string>& values,
         const ConfigCli2Access::SecretReader& read_secret,
+        const ConfigCli2Access::SuccessReporter& report_success,
         std::string& error) {
         if(!values.empty()) {
             error = "password is accepted only through the secure prompt";
@@ -317,8 +329,18 @@ private:
         const auto result = CfgFactory::change_administrator_password(
             generation->revision, generation->archive_hash, *name, password);
         const bool password_changed = result.ok() && result.changed;
-        if(password_changed) sx::admin::revoke_administrator_access(*name);
-        return finish(result, error);
+        if(!finish(result, error)) return false;
+        if(password_changed) {
+            if(report_success) {
+                report_success(
+                    "Password changed for '" + *name +
+                    "'. All sessions for this administrator terminated.");
+            }
+            // The success message is written synchronously before shutdown()
+            // revokes the current CLI transport together with other sessions.
+            sx::admin::revoke_administrator_access(*name);
+        }
+        return true;
     }
 
     // Accepts only an already-derived supported verifier. Administrators who
