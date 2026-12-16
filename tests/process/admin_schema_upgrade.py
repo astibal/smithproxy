@@ -111,11 +111,15 @@ def run(args: argparse.Namespace) -> None:
                     if process.poll() is not None:
                         log.seek(0)
                         raise AssertionError("Smithproxy exited early:\n" + log.read())
-                    upgraded = archive_contents(archive)["smithproxy.cfg"]
+                    contents = archive_contents(archive)
+                    upgraded = contents["smithproxy.cfg"]
                     schema = str(current_schema()).encode()
                     schema_is_current = re.search(
                         rb"schema\s*=\s*" + schema + rb"\b", upgraded)
-                    if schema_is_current and b"enable_password" not in upgraded:
+                    admin_exists = "admin.cfg" in contents
+                    if (schema_is_current and
+                            b"enable_password" not in upgraded and
+                            admin_exists):
                         break
                     time.sleep(0.1)
                 else:

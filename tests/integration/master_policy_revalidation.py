@@ -167,7 +167,9 @@ threading.Thread(target=hooks.serve_forever, daemon=True).start()
 origin = subprocess.Popen(['unshare', '-n', sys.executable, __file__, 'origin', str(root)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 proxy = None
-socket_prefix = pathlib.Path('/tmp') / f'sx-rv-{os.getpid()}'
+socket_directory = root / 'runtime'
+socket_directory.mkdir(mode=0o750, exist_ok=True)
+socket_prefix = socket_directory / f'sx-rv-{os.getpid()}'
 auth_socket = socket_prefix.with_name(socket_prefix.name + '-auth.sock')
 cli_socket = socket_prefix.with_name(socket_prefix.name + '-cli.sock')
 cli_session = None

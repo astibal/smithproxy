@@ -93,7 +93,7 @@ private:
         auto& root = document_->getRoot();
         if(!root.exists(name_)) return root;
 
-        auto& named_root = root[name_];
+        auto& named_root = root[name_.c_str()];
         return named_root.isGroup() ? named_root : root;
     }
 
@@ -174,7 +174,8 @@ private:
                 return false;
             }
 
-            auto& setting = parent[std::string(property)];
+            const std::string property_name(property);
+            auto& setting = parent[property_name.c_str()];
             const auto previous = cfgapi_detail::serialize_config(*document_);
             if(!previous || !assign(setting, values.front(), error)) return false;
 
