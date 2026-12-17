@@ -41,3 +41,10 @@ ConfigCli2Document make_gui_config_document() {
             (void)sx::auth::parse_gui_runtime_credentials(content);
         });
 }
+
+std::string render_gui_config_document() {
+    auto document = make_gui_config_document();
+    if(document.access.enter) document.access.enter();
+    if(!document.access.render) return "GUI configuration is unavailable";
+    return document.access.render({});
+}

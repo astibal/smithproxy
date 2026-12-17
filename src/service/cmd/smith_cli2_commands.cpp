@@ -1,4 +1,7 @@
 #include "smith_cli2_commands.hpp"
+
+#include "config_cli2_admin.hpp"
+#include "config_cli2_gui.hpp"
 #include "smith_cli2_debug.hpp"
 #include "smith_cli2_test.hpp"
 #include "config_cli2.hpp"
@@ -325,13 +328,38 @@ std::string render(libconfig::Config& config) {
     return result;
 }
 
-std::string render_full_config() {
+std::string render_engine_config() {
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     return render(CfgFactory::cfg_obj());
 }
 
+void append_config_document(
+    std::ostringstream& output,
+    const std::string_view label,
+    const std::string_view filename,
+    std::string content) {
+
+    output << "// ===== " << label << " (separate " << filename << ") =====\n";
+    output << "// This section is shown together for inspection; keep it in "
+           << filename << " when importing configuration.\n";
+    output << content;
+    if(content.empty() || content.back() != '\n') output << '\n';
+    output << '\n';
+}
+
+std::string render_all_config_documents() {
+    std::ostringstream output;
+    append_config_document(output, "engine configuration", "smithproxy.cfg",
+                           render_engine_config());
+    append_config_document(output, "administrator configuration", "admin.cfg",
+                           render_admin_config_document());
+    append_config_document(output, "GUI configuration", "gui.cfg",
+                           render_gui_config_document());
+    return output.str();
+}
+
 std::string render_current_config(std::string_view path) {
-    if (path.empty()) return render_full_config();
+    if (path.empty()) return render_engine_config();
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     try {
         auto& source = CfgFactory::cfg_obj().lookup(std::string(path));
@@ -495,11 +523,35 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
         .available_if(exec_mode)
         .handler(show_status);
 
+    cli.command("show config engine")
+        .reset_definition()
+        .help("Show the main Smithproxy engine configuration")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            context.print(render_engine_config());
+            return 0;
+        });
+
+    cli.command("show config admin")
+        .reset_definition()
+        .help("Show administrator configuration without password material")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            context.print(render_admin_config_document());
+            return 0;
+        });
+
+    cli.command("show config gui")
+        .reset_definition()
+        .help("Show GUI and runtime credential configuration")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            context.print(render_gui_config_document());
+            return 0;
+        });
+
     cli.command("show config full")
         .reset_definition()
-        .help("Show complete Smithproxy configuration")
+        .help("Show engine, administrator and GUI configuration documents")
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
-            context.print(render_full_config());
+            context.print(render_all_config_documents());
             return 0;
         });
 

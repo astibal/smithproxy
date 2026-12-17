@@ -425,3 +425,10 @@ ConfigCli2Document make_admin_config_document() {
     mount.access.root = [document, root]() -> libconfig::Setting& { return root(); };
     return mount;
 }
+
+std::string render_admin_config_document() {
+    auto document = make_admin_config_document();
+    if(document.access.enter) document.access.enter();
+    if(!document.access.render) return "administrator configuration is unavailable";
+    return document.access.render({});
+}
