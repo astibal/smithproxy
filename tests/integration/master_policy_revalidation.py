@@ -17,6 +17,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -167,11 +168,10 @@ threading.Thread(target=hooks.serve_forever, daemon=True).start()
 origin = subprocess.Popen(['unshare', '-n', sys.executable, __file__, 'origin', str(root)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 proxy = None
-socket_directory = root / 'runtime'
-socket_directory.mkdir(mode=0o750, exist_ok=True)
-socket_prefix = socket_directory / f'sx-rv-{os.getpid()}'
-auth_socket = socket_prefix.with_name(socket_prefix.name + '-auth.sock')
-cli_socket = socket_prefix.with_name(socket_prefix.name + '-cli.sock')
+socket_runtime = tempfile.TemporaryDirectory(prefix='sx-rv-')
+socket_directory = pathlib.Path(socket_runtime.name)
+auth_socket = socket_directory / 'auth.sock'
+cli_socket = socket_directory / 'cli.sock'
 cli_session = None
 try:
     pid = int(origin.stdout.readline())
@@ -483,3 +483,4 @@ finally:
         try: proxy.wait(timeout=10)
         except subprocess.TimeoutExpired: proxy.kill(); proxy.wait()
     origin.terminate(); origin.wait(timeout=5)
+    socket_runtime.cleanup()
