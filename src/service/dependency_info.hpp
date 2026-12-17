@@ -8,6 +8,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #endif
 #include <pcre2.h>
+#include <lsqpack.h>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -44,6 +45,13 @@ inline nlohmann::json status() {
     }
 
     result["pcre2"] = {{"version", version}, {"code_unit_width", 8}};
+    result["lsqpack"] = {
+        {"version", std::to_string(LSQPACK_MAJOR_VERSION) + "." +
+                    std::to_string(LSQPACK_MINOR_VERSION) + "." +
+                    std::to_string(LSQPACK_PATCH_VERSION)},
+        {"linkage", "static"},
+        {"source", "vendored"}
+    };
     result["openssl"] = {
         {"version", OpenSSL_version(OPENSSL_VERSION)},
         {"build_version", build::openssl_version},

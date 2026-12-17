@@ -211,6 +211,7 @@ std::string status_text(const libcli2::Decorator& decor) {
         }
     }
     field("libpcre2-8", libraries.at("pcre2").at("version").get<std::string>());
+    field("ls-qpack", libraries.at("lsqpack").at("version").get<std::string>());
     const auto& ngtcp2 = libraries.at("ngtcp2");
 
     if(ngtcp2.at("enabled").get<bool>()) {
