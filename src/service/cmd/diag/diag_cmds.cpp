@@ -1341,6 +1341,7 @@ void append_stream_broker_stats(std::ostringstream& output,
            << "  exceptions.ssh_listener_failed: " << stats.exceptions.ssh_listener_failed << "\n"
            << "  exceptions.plain_listener_failed: " << stats.exceptions.plain_listener_failed << "\n"
            << "  exceptions.broker_monitor_failed: " << stats.exceptions.broker_monitor_failed << "\n"
+           << "  exceptions.stats_snapshot_failed: " << stats.exceptions.stats_snapshot_failed << "\n"
            << "  exceptions.ssh_authentication_failed: " << stats.exceptions.ssh_authentication_failed << "\n"
            << "  exceptions.ssh_session_failed: " << stats.exceptions.ssh_session_failed;
 }
@@ -1470,6 +1471,44 @@ int cli_diag_sys_ssh_status(DiagCli* cli, const char* command,
     return CLI_OK;
 }
 
+int cli_diag_sys_ssh_admission(DiagCli* cli, const char* command,
+                               char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto admission = sx::comm::cli::stats().ssh_admission;
+
+    std::ostringstream output;
+    output << "Administrative SSH admission:\n"
+           << "  tracked addresses: " << admission.tracked_addresses << "\n"
+           << "  active sessions: " << admission.active_sessions << "\n"
+           << "  recent authentication failures: " << admission.recent_failures << "\n"
+           << "  total authentication failures: " << admission.total_failures << "\n"
+           << "  bans started: " << admission.bans_started << "\n"
+           << "  connections rejected by ban: " << admission.banned_rejections << "\n"
+           << "  terminal input violations: " << admission.terminal_violations << "\n"
+           << "  active bans: " << admission.bans.size();
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_ssh_ban_list(DiagCli* cli, const char* command,
+                              char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto bans = sx::comm::cli::stats().ssh_admission.bans;
+
+    std::ostringstream output;
+    output << "Administrative SSH bans:\n";
+    for(const auto& ban : bans) {
+        output << "  address=" << ban.address
+               << " remaining=" << ban.remaining_seconds << "s\n";
+    }
+    if(bans.empty()) output << "  none\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
 int cli_diag_admin_status(DiagCli* cli, const char* command,
                           char* argv[], int argc) {
     // Summarize identities and live access without exposing any credential.
@@ -1513,7 +1552,8 @@ int cli_diag_admin_list(DiagCli* cli, const char* command,
     for(const auto& administrator : administrators) {
         output << "  name=" << administrator.name
                << " enabled=" << yes_no(administrator.enabled)
-               << " authentication=local-password\n";
+               << " password=" << yes_no(administrator.password_authentication)
+               << " authorized-keys=" << administrator.authorized_keys.size() << "\n";
     }
     if(administrators.empty()) output << "  none (PAM access may still be available)\n";
 
@@ -1584,23 +1624,6 @@ int cli_diag_admin_session_list(DiagCli* cli, const char* command,
     auto rendered = output.str();
     if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
     cli_print(cli, "%s", rendered.c_str());
-    return CLI_OK;
-}
-
-int cli_diag_admin_session_logout(DiagCli* cli, const char* command,
-                                  char* argv[], int argc) {
-    // Revoke every live transport for one managed or PAM identity.
-    debug_cli_params(cli, command, argv, argc);
-    if(argc != 1 || !sx::admin::valid_name(argv[0])) {
-        cli_print(cli, "usage: diag admin session logout <administrator>");
-        return CLI_ERROR;
-    }
-
-    const std::string administrator = argv[0];
-    sx::admin::revoke_administrator_access(administrator);
-    cli_print(cli,
-              "Administrator %s logged out from all active and pending sessions",
-              administrator.c_str());
     return CLI_OK;
 }
 
@@ -3835,6 +3858,9 @@ void register_diags(libcli2::Cli& native) {
             diag_register_command(cli, diag_sys_runtime_credentials, "status", cli_diag_sys_runtime_credentials_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display runtime credential worker and generation status");
         auto diag_sys_ssh = diag_register_command(cli, diag_sys, "ssh", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrative SSH listener diagnostics");
             diag_register_command(cli, diag_sys_ssh, "status", cli_diag_sys_ssh_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display administrative SSH configuration and listener failures");
+            diag_register_command(cli, diag_sys_ssh, "admission", cli_diag_sys_ssh_admission, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display SSH admission counters and active ban count");
+            auto diag_sys_ssh_ban = diag_register_command(cli, diag_sys_ssh, "ban", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrative SSH source bans");
+                diag_register_command(cli, diag_sys_ssh_ban, "list", cli_diag_sys_ssh_ban_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list currently banned SSH source addresses");
         auto diag_sys_api = diag_register_command(cli, diag_sys, "api", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "API communication broker diagnostics");
             diag_register_command(cli, diag_sys_api, "stats", cli_diag_sys_api_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display API broker statistics");
         auto diag_sys_webhook = diag_register_command(cli, diag_sys, "webhook", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "webhook communication broker diagnostics");
@@ -3859,10 +3885,23 @@ void register_diags(libcli2::Cli& native) {
                                   cli_diag_admin_session_list,
                                   PRIVILEGE_PRIVILEGED, MODE_EXEC,
                                   "list active HTTP, CLI and SSH administrator sessions");
-            diag_register_command(cli, diag_admin_session, "logout",
-                                  cli_diag_admin_session_logout,
-                                  PRIVILEGE_PRIVILEGED, MODE_EXEC,
-                                  "logout all sessions for an administrator");
+    native.command("execute admin session logout")
+        .reset_definition()
+        .help("Logout all active and pending sessions for an administrator")
+        .available_if([](const libcli2::Context& context) {
+            return context.privilege >= PRIVILEGE_PRIVILEGED && context.mode == "0";
+        })
+        .argument({"administrator", "Administrator identity", true, false, {},
+                   [](const std::string_view value) {
+                       return sx::admin::valid_name(value);
+                   }})
+        .handler([](libcli2::Context& context, const libcli2::Invocation& invocation) {
+            const auto& administrator = invocation.arguments.front();
+            sx::admin::revoke_administrator_access(administrator);
+            context.print("Administrator " + administrator +
+                          " logged out from all active and pending sessions");
+            return 0;
+        });
     auto diag_ssl = diag_register_command(cli, diag, "tls", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "ssl related troubleshooting commands");
     auto diag_ssl_cache = diag_register_command(cli, diag_ssl, "cache", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "diagnose ssl certificate cache");
     diag_register_command(cli, diag_ssl_cache, "stats", cli_diag_ssl_cache_stats, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "display ssl cert cache statistics");

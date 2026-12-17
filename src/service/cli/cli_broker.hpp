@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sys/types.h>
@@ -53,6 +54,7 @@ struct ExceptionCounters {
     std::atomic<std::uint64_t> ssh_listener_failed{0};
     std::atomic<std::uint64_t> plain_listener_failed{0};
     std::atomic<std::uint64_t> broker_monitor_failed{0};
+    std::atomic<std::uint64_t> stats_snapshot_failed{0};
     std::atomic<std::uint64_t> ssh_authentication_failed{0};
     std::atomic<std::uint64_t> ssh_session_failed{0};
 };
@@ -65,8 +67,30 @@ struct ExceptionStats {
     std::uint64_t ssh_listener_failed = 0;
     std::uint64_t plain_listener_failed = 0;
     std::uint64_t broker_monitor_failed = 0;
+    std::uint64_t stats_snapshot_failed = 0;
     std::uint64_t ssh_authentication_failed = 0;
     std::uint64_t ssh_session_failed = 0;
+};
+
+struct SshBanStats {
+    std::string address;
+    std::uint64_t remaining_seconds = 0;
+};
+
+struct SshAdmissionStats {
+    std::uint64_t tracked_addresses = 0;
+    std::uint64_t active_sessions = 0;
+    std::uint64_t recent_failures = 0;
+    std::uint64_t total_failures = 0;
+    std::uint64_t bans_started = 0;
+    std::uint64_t banned_rejections = 0;
+    std::uint64_t terminal_violations = 0;
+    std::vector<SshBanStats> bans;
+};
+
+struct SshBanEvent {
+    std::string address;
+    std::string reason;
 };
 
 struct Stats {
@@ -80,6 +104,7 @@ struct Stats {
     std::uint64_t bytes_to_core = 0;
     std::uint64_t bytes_from_core = 0;
     ExceptionStats exceptions;
+    SshAdmissionStats ssh_admission;
 };
 
 class SharedStats;
@@ -127,7 +152,12 @@ private:
 int create_unix_listener(const std::string& path);
 SharedStats* create_shared_stats();
 void destroy_shared_stats(SharedStats* stats);
-Stats snapshot(const SharedStats* stats) noexcept;
+Stats snapshot(const SharedStats* stats);
+void publish_ssh_admission(SharedStats* stats, const SshAdmissionStats& admission) noexcept;
+void publish_ssh_ban_event(SharedStats* stats, std::string_view address,
+                           std::string_view reason) noexcept;
+std::vector<SshBanEvent> ssh_ban_events(const SharedStats* stats,
+                                        std::uint64_t& cursor);
 
 // Validate kernel-supplied Unix peer identity. A usable process ID and an
 // explicitly trusted effective UID are both required.
@@ -159,6 +189,8 @@ int ingress_fd();
 bool ingress_peer_allowed(int fd) noexcept;
 bool receive_handshake(int fd, Transport& transport, int timeout_ms = 5000);
 void set_internal_failure_handler(std::function<void()> handler);
+void set_ssh_ban_event_handler(
+    std::function<void(const sx::comm::stream::SshBanEvent&)> handler);
 pid_t internal_broker_pid() noexcept;
 // True only while peer_pid names the live child broker created by Core.
 bool trusted_internal_broker_peer(pid_t peer_pid) noexcept;

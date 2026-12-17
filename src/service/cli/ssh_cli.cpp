@@ -344,11 +344,8 @@ struct Session {
     }
 
     void violation() {
-        admission.ban(ip, SshClock::now());
+        admission.terminal_violation(ip, SshClock::now());
         dead = true;
-        ::syslog(LOG_NOTICE,
-                 "SSH CLI tenant=%u peer=%s: invalid terminal input; banned for 180 seconds",
-                 config.tenant_index, ip.c_str());
     }
 
     static Session &self(void *data) { return *static_cast<Session *>(data); }
@@ -1162,7 +1159,15 @@ int run_ssh_listener(const SshConfig &config, const std::string &comm_path,
     if(!event.value) {
         return -1;
     }
-    SshAdmission admission;
+    SshAdmission admission([&config, stats](const std::string_view address,
+                                           const std::string_view reason) {
+        ::syslog(LOG_NOTICE,
+                 "SSH CLI tenant=%u peer=%.*s: banned for 180 seconds (%.*s)",
+                 config.tenant_index,
+                 static_cast<int>(address.size()), address.data(),
+                 static_cast<int>(reason.size()), reason.data());
+        stream::publish_ssh_ban_event(stats, address, reason);
+    });
     Sessions sessions;
     sessions.reserve(config.max_sessions);
     while(!stop.load(std::memory_order_relaxed)) {
@@ -1177,6 +1182,24 @@ int run_ssh_listener(const SshConfig &config, const std::string &comm_path,
         }
 
         reap_sessions(sessions);
+
+        const auto snapshot = admission.snapshot(SshClock::now());
+        stream::SshAdmissionStats diagnostics;
+        diagnostics.tracked_addresses = snapshot.tracked_addresses;
+        diagnostics.active_sessions = snapshot.active_sessions;
+        diagnostics.recent_failures = snapshot.recent_failures;
+        diagnostics.total_failures = snapshot.total_failures;
+        diagnostics.bans_started = snapshot.bans_started;
+        diagnostics.banned_rejections = snapshot.banned_rejections;
+        diagnostics.terminal_violations = snapshot.terminal_violations;
+        diagnostics.bans.reserve(snapshot.bans.size());
+        for(const auto& ban : snapshot.bans) {
+            diagnostics.bans.push_back({
+                ban.address,
+                static_cast<std::uint64_t>(std::max<std::int64_t>(
+                    0, ban.remaining.count()))});
+        }
+        stream::publish_ssh_admission(stats, diagnostics);
     }
     return 0;
 }

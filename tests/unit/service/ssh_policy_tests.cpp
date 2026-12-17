@@ -44,6 +44,30 @@ TEST(SshAdmission, CapacityNeverEvictsActiveBans) {
     EXPECT_TRUE(guard.admit("new", now+180s));
 }
 
+TEST(SshAdmission, SnapshotReportsBansCountersAndObserverReason) {
+    std::string observed_address;
+    std::string observed_reason;
+    SshAdmission guard([&](std::string_view address, std::string_view reason) {
+        observed_address = address;
+        observed_reason = reason;
+    });
+    const auto now = SshClock::time_point{} + 1h;
+    ASSERT_TRUE(guard.admit("192.0.2.1", now));
+    guard.terminal_violation("192.0.2.1", now + 1s);
+    EXPECT_FALSE(guard.admit("192.0.2.1", now + 2s));
+
+    const auto state = guard.snapshot(now + 2s);
+    ASSERT_EQ(state.bans.size(), 1u);
+    EXPECT_EQ(state.bans.front().address, "192.0.2.1");
+    EXPECT_EQ(state.bans.front().remaining, 179s);
+    EXPECT_EQ(state.active_sessions, 1u);
+    EXPECT_EQ(state.bans_started, 1u);
+    EXPECT_EQ(state.banned_rejections, 1u);
+    EXPECT_EQ(state.terminal_violations, 1u);
+    EXPECT_EQ(observed_address, "192.0.2.1");
+    EXPECT_EQ(observed_reason, "invalid terminal input");
+}
+
 TEST(SshInput, FragmentedEscapeIsHeldUntilValidated) {
     SshInputFilter filter;
     std::string out;

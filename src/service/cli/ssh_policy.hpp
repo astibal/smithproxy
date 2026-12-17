@@ -2,10 +2,13 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace sx::comm::cli {
 
@@ -30,6 +33,27 @@ class SshAdmission {
     static constexpr auto ban_time = std::chrono::minutes(3);
     static constexpr std::size_t capacity = 4096;
 
+    struct Ban {
+        std::string address;
+        std::chrono::seconds remaining{};
+    };
+
+    struct Snapshot {
+        std::size_t tracked_addresses = 0;
+        std::size_t active_sessions = 0;
+        std::size_t recent_failures = 0;
+        std::uint64_t total_failures = 0;
+        std::uint64_t bans_started = 0;
+        std::uint64_t banned_rejections = 0;
+        std::uint64_t terminal_violations = 0;
+        std::vector<Ban> bans;
+    };
+
+    using BanObserver = std::function<void(std::string_view, std::string_view)>;
+
+    explicit SshAdmission(BanObserver observer = {})
+        : observer_(std::move(observer)) {}
+
     bool blocked(const std::string& ip, SshClock::time_point now) {
         const auto it = entries_.find(ip);
         if(it == entries_.end()) {
@@ -43,6 +67,7 @@ class SshAdmission {
     // room for an attacker cycling through source addresses.
     bool admit(const std::string& ip, SshClock::time_point now) {
         if(blocked(ip, now)) {
+            ++banned_rejections_;
             return false;
         }
         if(auto it = entries_.find(ip); it != entries_.end()) {
@@ -81,13 +106,14 @@ class SshAdmission {
             return;
         }
         auto& entry = it->second;
+        ++total_failures_;
         expire(entry, now);
         if(entry.until > now) {
             return;
         }
         entry.failures.push_back(now);
         if(entry.failures.size() >= 5) {
-            ban(ip, now);
+            start_ban(ip, entry, now, "authentication failures");
         }
     }
 
@@ -96,12 +122,35 @@ class SshAdmission {
         if(it == entries_.end()) {
             return;
         }
-        auto& entry = it->second;
-        if(entry.until > now) {
-            return;
+        start_ban(ip, it->second, now, "administrative request");
+    }
+
+    void terminal_violation(const std::string& ip, SshClock::time_point now) {
+        ++terminal_violations_;
+        const auto it = entries_.find(ip);
+        if(it == entries_.end()) return;
+        start_ban(ip, it->second, now, "invalid terminal input");
+    }
+
+    Snapshot snapshot(SshClock::time_point now) {
+        Snapshot result;
+        result.total_failures = total_failures_;
+        result.bans_started = bans_started_;
+        result.banned_rejections = banned_rejections_;
+        result.terminal_violations = terminal_violations_;
+        result.bans.reserve(entries_.size());
+
+        for(auto& [address, entry] : entries_) {
+            expire(entry, now);
+            result.active_sessions += entry.active;
+            result.recent_failures += entry.failures.size();
+            if(entry.until <= now) continue;
+            result.bans.push_back({
+                address,
+                std::chrono::duration_cast<std::chrono::seconds>(entry.until - now)});
         }
-        entry.failures.clear();
-        entry.until = now + ban_time;
+        result.tracked_addresses = entries_.size();
+        return result;
     }
 
   private:
@@ -110,6 +159,19 @@ class SshAdmission {
         std::deque<SshClock::time_point> failures;
         SshClock::time_point until{};
     };
+
+    void start_ban(
+        const std::string& ip,
+        Entry& entry,
+        SshClock::time_point now,
+        const std::string_view reason) {
+
+        if(entry.until > now) return;
+        entry.failures.clear();
+        entry.until = now + ban_time;
+        ++bans_started_;
+        if(observer_) observer_(ip, reason);
+    }
     static void expire(Entry& entry, SshClock::time_point now) {
         if(entry.until != SshClock::time_point{} && now >= entry.until) {
             entry.until = {};
@@ -120,6 +182,11 @@ class SshAdmission {
         }
     }
     std::unordered_map<std::string, Entry> entries_;
+    BanObserver observer_;
+    std::uint64_t total_failures_ = 0;
+    std::uint64_t bans_started_ = 0;
+    std::uint64_t banned_rejections_ = 0;
+    std::uint64_t terminal_violations_ = 0;
 };
 
 // Only sequences understood by SocketEditor are allowed. A partial escape is

@@ -41,6 +41,7 @@ std::atomic<bool> broker_stopping{false};
 std::atomic<int> broker_wait_status{0};
 std::thread broker_monitor;
 std::function<void()> internal_failure_handler;
+std::function<void(const sx::comm::stream::SshBanEvent&)> ssh_ban_event_handler;
 sx::comm::stream::SharedStats *shared_stats = nullptr;
 
 // Convert a configured path into the exact sockaddr length required for either
@@ -409,6 +410,17 @@ namespace sx::comm::stream {
 
 class SharedStats {
   public:
+    struct SharedSshBan {
+        std::array<char, 64> address{};
+        std::uint64_t remaining_seconds = 0;
+    };
+
+    struct SharedSshBanEvent {
+        std::atomic<std::uint64_t> generation{0};
+        std::array<char, 64> address{};
+        std::array<char, 64> reason{};
+    };
+
     std::atomic<std::uint64_t> accepted{0};
     std::atomic<std::uint64_t> rejected{0};
     std::atomic<std::uint64_t> core_connect_errors{0};
@@ -419,6 +431,25 @@ class SharedStats {
     std::atomic<std::uint64_t> bytes_to_core{0};
     std::atomic<std::uint64_t> bytes_from_core{0};
     ExceptionCounters exceptions;
+    struct {
+        enum : std::size_t {
+            maximum_bans = 4096,
+            ban_event_capacity = 64,
+        };
+
+        std::atomic<std::uint64_t> admission_sequence{0};
+        std::uint64_t tracked_addresses = 0;
+        std::uint64_t active_sessions = 0;
+        std::uint64_t recent_failures = 0;
+        std::uint64_t total_failures = 0;
+        std::uint64_t bans_started = 0;
+        std::uint64_t banned_rejections = 0;
+        std::uint64_t terminal_violations = 0;
+        std::size_t ban_count = 0;
+        std::array<SharedSshBan, maximum_bans> bans{};
+        std::atomic<std::uint64_t> ban_event_sequence{0};
+        std::array<SharedSshBanEvent, ban_event_capacity> ban_events{};
+    } ssh;
 };
 
 namespace {
@@ -446,19 +477,48 @@ void destroy_shared_stats(SharedStats *stats) {
     ::munmap(stats, sizeof(SharedStats));
 }
 
-Stats snapshot(const SharedStats *stats) noexcept {
+Stats snapshot(const SharedStats *stats) {
     Stats result;
     if(stats) {
-        result = {stats->accepted.load(),
-                  stats->rejected.load(),
-                  stats->core_connect_errors.load(),
-                  stats->active.load(),
-                  stats->peak_active.load(),
-                  stats->completed.load(),
-                  stats->relay_errors.load(),
-                  stats->bytes_to_core.load(),
-                  stats->bytes_from_core.load(),
-                  {}};
+        result.accepted = stats->accepted.load();
+        result.rejected = stats->rejected.load();
+        result.core_connect_errors = stats->core_connect_errors.load();
+        result.active = stats->active.load();
+        result.peak_active = stats->peak_active.load();
+        result.completed = stats->completed.load();
+        result.relay_errors = stats->relay_errors.load();
+        result.bytes_to_core = stats->bytes_to_core.load();
+        result.bytes_from_core = stats->bytes_from_core.load();
+
+        // The SSH worker is the sole writer. A sequence lock gives Core one
+        // coherent diagnostic view without placing a process-shared mutex in
+        // the connection path.
+        for(unsigned attempt = 0; attempt < 4; ++attempt) {
+            const auto before = stats->ssh.admission_sequence.load(std::memory_order_acquire);
+            if(before & 1U) continue;
+
+            SshAdmissionStats admission;
+            admission.tracked_addresses = stats->ssh.tracked_addresses;
+            admission.active_sessions = stats->ssh.active_sessions;
+            admission.recent_failures = stats->ssh.recent_failures;
+            admission.total_failures = stats->ssh.total_failures;
+            admission.bans_started = stats->ssh.bans_started;
+            admission.banned_rejections = stats->ssh.banned_rejections;
+            admission.terminal_violations = stats->ssh.terminal_violations;
+            const auto count = std::min(
+                stats->ssh.ban_count, stats->ssh.bans.size());
+            admission.bans.reserve(count);
+            for(std::size_t index = 0; index < count; ++index) {
+                const auto& ban = stats->ssh.bans[index];
+                admission.bans.push_back({ban.address.data(), ban.remaining_seconds});
+            }
+
+            const auto after = stats->ssh.admission_sequence.load(std::memory_order_acquire);
+            if(before == after && !(after & 1U)) {
+                result.ssh_admission = std::move(admission);
+                break;
+            }
+        }
     }
 
     // Include startup failures recorded before shared storage existed or after
@@ -484,12 +544,87 @@ Stats snapshot(const SharedStats *stats) noexcept {
     result.exceptions.broker_monitor_failed =
         local_exceptions.broker_monitor_failed.load() +
         (stats ? stats->exceptions.broker_monitor_failed.load() : 0);
+    result.exceptions.stats_snapshot_failed =
+        local_exceptions.stats_snapshot_failed.load() +
+        (stats ? stats->exceptions.stats_snapshot_failed.load() : 0);
     result.exceptions.ssh_authentication_failed =
         local_exceptions.ssh_authentication_failed.load() +
         (stats ? stats->exceptions.ssh_authentication_failed.load() : 0);
     result.exceptions.ssh_session_failed =
         local_exceptions.ssh_session_failed.load() +
         (stats ? stats->exceptions.ssh_session_failed.load() : 0);
+    return result;
+}
+
+void publish_ssh_admission(
+    SharedStats *stats,
+    const SshAdmissionStats& admission) noexcept {
+
+    if(!stats) return;
+    const auto sequence = stats->ssh.admission_sequence.load(std::memory_order_relaxed);
+    stats->ssh.admission_sequence.store(sequence + 1U, std::memory_order_release);
+
+    stats->ssh.tracked_addresses = admission.tracked_addresses;
+    stats->ssh.active_sessions = admission.active_sessions;
+    stats->ssh.recent_failures = admission.recent_failures;
+    stats->ssh.total_failures = admission.total_failures;
+    stats->ssh.bans_started = admission.bans_started;
+    stats->ssh.banned_rejections = admission.banned_rejections;
+    stats->ssh.terminal_violations = admission.terminal_violations;
+    stats->ssh.ban_count = std::min(
+        admission.bans.size(), stats->ssh.bans.size());
+
+    for(std::size_t index = 0; index < stats->ssh.ban_count; ++index) {
+        auto& destination = stats->ssh.bans[index];
+        destination = {};
+        const auto& source = admission.bans[index];
+        const auto size = std::min(source.address.size(), destination.address.size() - 1U);
+        std::memcpy(destination.address.data(), source.address.data(), size);
+        destination.remaining_seconds = source.remaining_seconds;
+    }
+
+    stats->ssh.admission_sequence.store(sequence + 2U, std::memory_order_release);
+}
+
+void publish_ssh_ban_event(
+    SharedStats *stats,
+    const std::string_view address,
+    const std::string_view reason) noexcept {
+
+    if(!stats) return;
+    const auto generation = stats->ssh.ban_event_sequence.load(std::memory_order_relaxed) + 1U;
+    auto& event = stats->ssh.ban_events[
+        (generation - 1U) % stats->ssh.ban_events.size()];
+    event.generation.store(0, std::memory_order_relaxed);
+    event.address = {};
+    event.reason = {};
+    const auto address_size = std::min(address.size(), event.address.size() - 1U);
+    const auto reason_size = std::min(reason.size(), event.reason.size() - 1U);
+    std::memcpy(event.address.data(), address.data(), address_size);
+    std::memcpy(event.reason.data(), reason.data(), reason_size);
+    event.generation.store(generation, std::memory_order_release);
+    stats->ssh.ban_event_sequence.store(generation, std::memory_order_release);
+}
+
+std::vector<SshBanEvent> ssh_ban_events(
+    const SharedStats *stats,
+    std::uint64_t& cursor) {
+
+    std::vector<SshBanEvent> result;
+    if(!stats) return result;
+    const auto newest = stats->ssh.ban_event_sequence.load(std::memory_order_acquire);
+    const auto oldest = newest > stats->ssh.ban_events.size()
+        ? newest - stats->ssh.ban_events.size() + 1U : 1U;
+    const auto first = std::max(cursor + 1U, oldest);
+    result.reserve(newest >= first ? newest - first + 1U : 0U);
+
+    for(auto generation = first; generation <= newest; ++generation) {
+        const auto& event = stats->ssh.ban_events[
+            (generation - 1U) % stats->ssh.ban_events.size()];
+        if(event.generation.load(std::memory_order_acquire) != generation) continue;
+        result.push_back({event.address.data(), event.reason.data()});
+    }
+    cursor = newest;
     return result;
 }
 
@@ -938,10 +1073,30 @@ void monitor_broker(pid_t child) {
     // Observe termination without reaping first. This lets us revoke trust
     // while the kernel still reserves the child's PID against reuse.
     siginfo_t child_info{};
-    int observed;
-    do {
-        observed = ::waitid(P_PID, child, &child_info, WEXITED | WNOWAIT);
-    } while(observed < 0 && errno == EINTR);
+    std::uint64_t ban_event_cursor = 0;
+    int observed = 0;
+    while(true) {
+        child_info = {};
+        observed = ::waitid(P_PID, child, &child_info, WEXITED | WNOWAIT | WNOHANG);
+        if(observed < 0 && errno == EINTR) continue;
+
+        try {
+            for(const auto& event : stream::ssh_ban_events(shared_stats, ban_event_cursor)) {
+                std::function<void(const stream::SshBanEvent&)> handler;
+                {
+                    std::lock_guard lock(state_mutex);
+                    handler = ssh_ban_event_handler;
+                }
+                if(handler) handler(event);
+            }
+        }
+        catch(...) {
+            ++stream::exception_counters(shared_stats).broker_monitor_failed;
+        }
+
+        if(observed < 0 || child_info.si_pid == child) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     {
         std::lock_guard lock(state_mutex);
         broker_live = false;
@@ -1267,9 +1422,22 @@ void set_internal_failure_handler(std::function<void()> handler) {
     internal_failure_handler = std::move(handler);
 }
 
+void set_ssh_ban_event_handler(
+    std::function<void(const stream::SshBanEvent&)> handler) {
+
+    std::lock_guard lock(state_mutex);
+    ssh_ban_event_handler = std::move(handler);
+}
+
 sx::comm::stream::Stats stats() noexcept {
     std::lock_guard lock(state_mutex);
-    return sx::comm::stream::snapshot(shared_stats);
+    try {
+        return sx::comm::stream::snapshot(shared_stats);
+    }
+    catch(...) {
+        ++stream::exception_counters(shared_stats).stats_snapshot_failed;
+        return {};
+    }
 }
 
 bool uses_external_broker() noexcept {

@@ -1466,6 +1466,13 @@ int main(int argc, char *argv[]) {
             CRI, "internal CLI broker terminated unexpectedly; shutting down Smithproxy");
         SmithProxy::instance().terminate_flag = true;
     });
+    sx::comm::cli::set_ssh_ban_event_handler(
+        [](const sx::comm::stream::SshBanEvent& event) {
+            Log::get()->events().insert(
+                WAR,
+                "administrative SSH source %s banned for 180 seconds: %s",
+                event.address.c_str(), event.reason.c_str());
+        });
     sx::comm::api::set_internal_failure_handler([] {
         api_broker_failed.store(true, std::memory_order_relaxed);
         Log::get()->events().insert(

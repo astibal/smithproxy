@@ -772,7 +772,40 @@ TEST(BrokerDiagnostics, MissingSharedStorageStillCountsEachSite) {
     using namespace sx::comm::stream;
     const auto before = snapshot(nullptr);
     ++exception_counters().broker_monitor_failed;
+    ++exception_counters().stats_snapshot_failed;
     const auto after = snapshot(nullptr);
     EXPECT_EQ(after.exceptions.broker_monitor_failed, before.exceptions.broker_monitor_failed + 1);
+    EXPECT_EQ(after.exceptions.stats_snapshot_failed, before.exceptions.stats_snapshot_failed + 1);
     EXPECT_EQ(after.exceptions.ssh_session_failed, before.exceptions.ssh_session_failed);
+}
+
+
+TEST(BrokerDiagnostics, SshAdmissionSnapshotAndBanEventsCrossProcessBoundary) {
+    using namespace sx::comm::stream;
+    auto* counters = create_shared_stats();
+    ASSERT_NE(counters, nullptr);
+
+    SshAdmissionStats admission;
+    admission.tracked_addresses = 3;
+    admission.active_sessions = 1;
+    admission.bans_started = 2;
+    admission.terminal_violations = 1;
+    admission.bans.push_back({"192.0.2.10", 123});
+    publish_ssh_admission(counters, admission);
+    publish_ssh_ban_event(counters, "192.0.2.10", "invalid terminal input");
+
+    const auto state = snapshot(counters);
+    std::uint64_t cursor = 0;
+    const auto events = ssh_ban_events(counters, cursor);
+    destroy_shared_stats(counters);
+
+    EXPECT_EQ(state.ssh_admission.tracked_addresses, 3u);
+    EXPECT_EQ(state.ssh_admission.active_sessions, 1u);
+    ASSERT_EQ(state.ssh_admission.bans.size(), 1u);
+    EXPECT_EQ(state.ssh_admission.bans.front().address, "192.0.2.10");
+    EXPECT_EQ(state.ssh_admission.bans.front().remaining_seconds, 123u);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().address, "192.0.2.10");
+    EXPECT_EQ(events.front().reason, "invalid terminal input");
+    EXPECT_EQ(cursor, 1u);
 }
