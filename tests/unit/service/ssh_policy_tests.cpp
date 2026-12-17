@@ -78,6 +78,19 @@ TEST(SshInput, FragmentedEscapeIsHeldUntilValidated) {
     EXPECT_FALSE(filter.pending());
 }
 
+TEST(SshInput, AcceptsStandardModifiedArrowSequences) {
+    for(char modifier = '2'; modifier <= '8'; ++modifier) {
+        for(char arrow = 'A'; arrow <= 'D'; ++arrow) {
+            SshInputFilter filter;
+            std::string output;
+            const std::string sequence = std::string("\033[1;") + modifier + arrow;
+            EXPECT_TRUE(filter.append(sequence, output, SshClock::now())) << sequence;
+            EXPECT_EQ(output, sequence);
+            EXPECT_FALSE(filter.pending());
+        }
+    }
+}
+
 TEST(SshInput, ExhaustiveByteAllowlist) {
     for(unsigned i=0; i<256; ++i) {
         SshInputFilter filter; std::string out; char byte=static_cast<char>(i);
@@ -92,6 +105,8 @@ TEST(SshInput, RejectsInvalidAndExpiredEscape) {
     const auto now=SshClock::time_point{}+1h;
     EXPECT_FALSE(invalid.append("\033]52;clipboard",out,now));
     EXPECT_TRUE(out.empty());
+    SshInputFilter unknown;
+    EXPECT_FALSE(unknown.append("\033[1;9D",out,now));
     ASSERT_TRUE(expired.append("\033[",out,now));
     EXPECT_TRUE(expired.expired(now+2s));
     EXPECT_FALSE(expired.append("A",out,now+2s));

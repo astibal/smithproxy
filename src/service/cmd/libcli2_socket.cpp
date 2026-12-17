@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -72,16 +73,17 @@ public:
             else if (key == '\t') complete(line, cursor);
             else if (key == '?') show_help(line, cursor);
             else if (key == 27) {
-                unsigned char sequence[2];
-                if (!read_exact(sequence, sizeof(sequence))) return false;
-                if (sequence[0] != '[') continue;
-                if (sequence[1] == 'C' && cursor < line.size()) ++cursor;
-                if (sequence[1] == 'D' && cursor > 0) --cursor;
-                if (sequence[1] == 'A' && !history_.empty() && history_index > 0) {
+                const auto sequence = read_arrow_sequence();
+                if (!sequence) return false;
+                const char arrow = sequence->back();
+                const bool control = sequence->size() == 5 && (*sequence)[3] >= '5';
+                if (arrow == 'C') cursor = control ? next_word(line, cursor) : std::min(cursor + 1, line.size());
+                if (arrow == 'D') cursor = control ? previous_word(line, cursor) : cursor - std::min(cursor, std::size_t{1});
+                if (arrow == 'A' && !history_.empty() && history_index > 0) {
                     if (history_index == history_.size()) saved_line = line;
                     line = history_[--history_index]; cursor = line.size();
                 }
-                if (sequence[1] == 'B' && history_index < history_.size()) {
+                if (arrow == 'B' && history_index < history_.size()) {
                     ++history_index; line = history_index == history_.size() ? saved_line : history_[history_index];
                     cursor = line.size();
                 }
@@ -94,6 +96,31 @@ public:
     }
 
 private:
+    std::optional<std::string> read_arrow_sequence() {
+        unsigned char bytes[5]{};
+        if(!read_exact(bytes, 2) || bytes[0] != '[') return std::nullopt;
+        const bool plain_arrow = bytes[1] >= 'A' && bytes[1] <= 'D';
+        if(plain_arrow) return std::string(reinterpret_cast<char*>(bytes), 2);
+
+        if(bytes[1] != '1' || !read_exact(bytes + 2, 3)) return std::nullopt;
+        const bool modifier = bytes[2] == ';' && bytes[3] >= '2' && bytes[3] <= '8';
+        const bool modified_arrow = bytes[4] >= 'A' && bytes[4] <= 'D';
+        if(!modifier || !modified_arrow) return std::nullopt;
+        return std::string(reinterpret_cast<char*>(bytes), sizeof(bytes));
+    }
+
+    static std::size_t previous_word(std::string_view line, std::size_t cursor) {
+        while(cursor > 0 && line[cursor - 1] == ' ') --cursor;
+        while(cursor > 0 && line[cursor - 1] != ' ') --cursor;
+        return cursor;
+    }
+
+    static std::size_t next_word(std::string_view line, std::size_t cursor) {
+        while(cursor < line.size() && line[cursor] != ' ') ++cursor;
+        while(cursor < line.size() && line[cursor] == ' ') ++cursor;
+        return cursor;
+    }
+
     bool read_exact(void* destination, std::size_t size) {
         auto* bytes = static_cast<unsigned char*>(destination);
         std::size_t received = 0;

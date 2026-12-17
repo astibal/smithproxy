@@ -198,22 +198,13 @@ class SshInputFilter {
             return false;
         }
         for(unsigned char byte : input) {
-            if(escape_size_ != 0) {
-                if(escape_size_ == 1 && byte == '[') {
-                    escape_size_ = 2;
-                    continue;
-                }
-                const bool arrow = byte >= 'A' && byte <= 'D';
-                if(escape_size_ == 2 && arrow) {
-                    output += "\033[";
-                    output += static_cast<char>(byte);
-                    escape_size_ = 0;
-                    continue;
-                }
-                return false;
+            if(pending()) {
+                if(!append_escape(byte, output)) return false;
+                continue;
             }
             if(byte == 0x1b) {
-                escape_size_ = 1;
+                escape_.clear();
+                escape_.push_back('\033');
                 escape_started_ = now;
                 continue;
             }
@@ -229,14 +220,35 @@ class SshInputFilter {
         return true;
     }
     bool pending() const {
-        return escape_size_ != 0;
+        return !escape_.empty();
     }
     bool expired(SshClock::time_point now) const {
         return pending() && now - escape_started_ >= std::chrono::seconds(2);
     }
 
   private:
-    unsigned escape_size_ = 0;
+    bool append_escape(unsigned char byte, std::string& output) {
+        const bool arrow = byte >= 'A' && byte <= 'D';
+        const bool introducer = escape_.size() == 1 && byte == '[';
+        const bool modifier_prefix = escape_ == "\033[" && byte == '1';
+        const bool modifier_separator = escape_ == "\033[1" && byte == ';';
+        const bool modifier = escape_ == "\033[1;" && byte >= '2' && byte <= '8';
+        const bool plain_arrow = escape_ == "\033[" && arrow;
+        const bool modified_arrow = escape_.size() == 5 &&
+                                    escape_.compare(0, 4, "\033[1;") == 0 && arrow;
+
+        if(plain_arrow || modified_arrow) {
+            escape_.push_back(static_cast<char>(byte));
+            output += escape_;
+            escape_.clear();
+            return true;
+        }
+        if(!introducer && !modifier_prefix && !modifier_separator && !modifier) return false;
+        escape_.push_back(static_cast<char>(byte));
+        return true;
+    }
+
+    std::string escape_;
     SshClock::time_point escape_started_{};
 };
 
