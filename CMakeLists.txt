@@ -745,7 +745,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/http/jsonize_tests.cpp
                 src/service/http/jsonize_x509.cpp
                 src/service/http/jsonize_config.cpp
-                tests/unit/service/http/webhooks_tests.cpp
                 src/service/core/sessionlist_state.cpp
                 tests/unit/service/core/sessionlist_tests.cpp
                 tests/unit/service/core/smithproxy_objapi_tests.cpp
@@ -812,7 +811,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/daemon_tests.cpp
                 tests/unit/service/netservice_tests.cpp
                 tests/unit/service/httpd/httpd_tests.cpp
-                tests/unit/proxy/nbrhood_tests.cpp
 
                 src/inspect/engine.hpp
                 src/inspect/engine/http.cpp
@@ -841,7 +839,11 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 socle/common/tests/biostring_tests.cpp
                 socle/common/tests/cast_tests.cpp
                 )
+        # Both headers instantiate the HTTP worker under Release LTO. Keep
+        # their tests with the real curl transport and isolated daemon runtime.
         add_executable(sx_gtests_webhook_lifetime
+                tests/unit/proxy/nbrhood_tests.cpp
+                tests/unit/service/http/webhooks_tests.cpp
                 tests/unit/service/http/webhook_lifetime_tests.cpp
                 src/service/http/request.cpp)
         target_compile_options(sx_gtests_webhook_lifetime PRIVATE

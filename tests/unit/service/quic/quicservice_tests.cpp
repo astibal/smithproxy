@@ -1270,7 +1270,6 @@ TEST(QuicWorkerDispatcher, AppliesIndependentConfiguredCapacities) {
     EXPECT_FALSE(receiver.enqueue(packet)); // Packet cap, despite free bytes.
     EXPECT_EQ(receiver.dropped(0), 2U);
 }
-#endif
 
 // Error evidence outlives the failed receiver; diagnostics enumerate the same count.
 TEST(QuicErrorStats, FailedConstructionRemainsVisible) {
@@ -1285,6 +1284,7 @@ TEST(QuicErrorStats, FailedConstructionRemainsVisible) {
     });
     EXPECT_TRUE(found);
 }
+#endif  // SMITHPROXY_OPENSSL_QUIC
 
 #ifdef SMITHPROXY_ENABLE_NGTCP2
 // Exercise actual ancillary delivery: enabling original-destination metadata
