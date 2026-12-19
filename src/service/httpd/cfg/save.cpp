@@ -3,8 +3,6 @@
 #include <utility>
 
 #ifndef SX_CFG_TRANSACTION_CODEC_ONLY
- #include <service/httpd/mhd_compat.hpp>
-
  #include <service/cfgapi/cfg_save.hpp>
  #include <service/cfgapi/cfgapi.hpp>
  #include <service/httpd/handlers/handlers.hpp>

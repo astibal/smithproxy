@@ -1,7 +1,5 @@
 #include "archive.hpp"
 
-#include <service/httpd/mhd_compat.hpp>
-
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/httpd/handlers/handlers.hpp>
 #include <service/httpd/httpd.hpp>
