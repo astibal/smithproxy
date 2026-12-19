@@ -198,7 +198,7 @@ def assert_administrator_validation(port, headers):
         assert snapshot() == before, code
 
 
-def wait_for_api(process, port, timeout=15):
+def wait_for_api(process, port, headers, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -206,7 +206,7 @@ def wait_for_api(process, port, timeout=15):
             raise RuntimeError(
                 f"smithproxy exited before HTTP API startup ({process.returncode}):\n{output}")
         try:
-            status, _, payload = api_request(port, "GET", "/api/status/ping")
+            status, _, payload = api_request(port, "GET", "/api/status/ping", headers=headers)
             if status == 200 and json.loads(payload)["status"] == "ok":
                 return
         except (OSError, ssl.SSLError, json.JSONDecodeError, KeyError):
@@ -286,9 +286,16 @@ def run(args):
                                       source / "etc/certs/default/srv-key.pem")
         tls_client = None
         try:
-            wait_for_api(process, api_port)
+            release = args.build_type == "Release"
+            ping_headers = {"X-API-Key": api_key} if release else {}
+            wait_for_api(process, api_port, ping_headers)
 
-            status, _, payload = api_request(api_port, "GET", "/api/status/ping")
+            if release:
+                status, _, _ = api_request(api_port, "GET", "/api/status/ping")
+                assert status == 401, status
+
+            status, _, payload = api_request(
+                api_port, "GET", "/api/status/ping", headers=ping_headers)
             assert status == 200
             status_document = json.loads(payload)
             assert status_document["status"] == "ok"
@@ -635,21 +642,27 @@ def run(args):
             document = json.loads(payload)
             assert status == 200 and document.get("status") == "unregistered", (status, document)
 
-            status, _, payload = api_request(
-                api_port, "POST", "/api/status/ping", body="{}",
-                headers={"Content-Type": "application/json"})
-            assert status == 200 and json.loads(payload)["status"] == "ok"
+            # Release accepts a direct API key only for GET. POST requires a
+            # session with CSRF protection and a nonempty request body.
+            if release:
+                for headers in ({}, ping_headers):
+                    status, _, _ = api_request(
+                        api_port, "POST", "/api/status/ping", body="{}", headers=headers)
+                    assert status == 401, status
 
-            status, _, payload = api_request(
-                api_port, "POST", "/api/status/ping", body="",
-                headers={"Content-Type": "application/json"})
-            assert status == 200 and json.loads(payload)["status"] == "ok"
-
-            status, _, payload = api_request(
-                api_port, "POST", "/api/status/ping", body="not-json",
-                headers={"Content-Type": "application/json"})
-            assert status == 200
-            assert json.loads(payload)["error"] == "unknown parameters"
+            post_headers = auth_headers if release else {"Content-Type": "application/json"}
+            # Only the public handler parses JSON. After session authentication,
+            # ping ignores the contents of a nonempty body.
+            for body in ("{}", "", "not-json"):
+                status, _, payload = api_request(
+                    api_port, "POST", "/api/status/ping", body=body, headers=post_headers)
+                if release and not body:
+                    assert status == 401, status
+                elif not release and body == "not-json":
+                    assert status == 200, status
+                    assert json.loads(payload)["error"] == "unknown parameters"
+                else:
+                    assert status == 200 and json.loads(payload)["status"] == "ok"
 
             status, headers, payload = api_request(
                 api_port, "GET", "/api/authorize?key=must-not-be-consumed")
@@ -698,6 +711,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--build-type", default="Debug", help="CMake build type of the tested binary")
     parser.add_argument("--smithproxy", type=pathlib.Path, required=True)
     parser.add_argument("--source", type=pathlib.Path, default=pathlib.Path.cwd())
     run(parser.parse_args())

@@ -1336,6 +1336,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 add_test(NAME integration.core-api
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/httpapi/http_api_integration.py
+                        --build-type=$<CONFIG>
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR})
                 add_test(NAME integration.http_api_no_gui
