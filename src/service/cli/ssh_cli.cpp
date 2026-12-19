@@ -310,6 +310,8 @@ struct Session {
 
     bool key_exchange_done = false;
     bool authenticated = false;
+    bool rejected_key = false;
+    bool failure_charged = false;
     bool channel_opened = false;
     bool shell_requested = false;
     bool connecting = false;
@@ -343,6 +345,20 @@ struct Session {
         }
     }
 
+    void charge_failure() {
+        admission.fail(ip, SshClock::now());
+        failure_charged = true;
+    }
+
+    // Agents may offer several signed identities before a successful login.
+    // Charge a failed key-only session once, without double counting passwords.
+    void finish_admission(SshClock::time_point now) {
+        const bool failed_keys_only = rejected_key && !authenticated && !failure_charged;
+        if(failed_keys_only && !admission.blocked(ip, now)) {
+            admission.fail(ip, now);
+        }
+    }
+
     void violation() {
         admission.terminal_violation(ip, SshClock::now());
         dead = true;
@@ -372,7 +388,7 @@ struct Session {
         };
         const bool input_ok = valid(user, 128, false) && valid(password, 1024, true);
         if(!input_ok || admission.blocked(ip, SshClock::now())) {
-            admission.fail(ip, SshClock::now());
+            charge_failure();
             return finish_authentication(false);
         }
         if(!authentication.start(
@@ -391,7 +407,7 @@ struct Session {
         const auto public_key = canonical_public_key(key);
         const bool valid_user = user != nullptr && printable_login(user, 128);
         if(!valid_user || !public_key || admission.blocked(ip, SshClock::now())) {
-            admission.fail(ip, SshClock::now());
+            charge_failure();
             return finish_authentication(false);
         }
         clear_password_change();
@@ -486,7 +502,7 @@ struct Session {
     bool reject_password_change() {
         (void)ssh_message_auth_set_methods(
             login_message, SSH_AUTH_METHOD_PASSWORD);
-        admission.fail(ip, SshClock::now());
+        charge_failure();
         clear_password_change();
         return finish_authentication(false);
     }
@@ -626,7 +642,7 @@ struct Session {
 
                 // Reject every unrecognized or invalid state. Only libssh's
                 // explicit signature-valid result may reach Core authorization.
-                admission.fail(ip, SshClock::now());
+                charge_failure();
                 return finish_authentication(false);
             }
             const char* user = ssh_message_auth_user(login_message);
@@ -649,13 +665,18 @@ struct Session {
             if(result == AuthSocketClient::State::password_initialized) {
                 return verify_initialized_password();
             }
-            admission.fail(ip, SshClock::now());
+            charge_failure();
             clear_password_change();
             return finish_authentication(false);
         }
-        if(result == AuthSocketClient::State::rejected ||
-           result == AuthSocketClient::State::throttled) {
-            admission.fail(ip, SshClock::now());
+        const bool rejected = result == AuthSocketClient::State::rejected;
+        const bool throttled = result == AuthSocketClient::State::throttled;
+        const bool signed_key = ssh_message_subtype(login_message) == SSH_AUTH_METHOD_PUBLICKEY;
+        if(rejected && signed_key) {
+            rejected_key = true;
+        } else if(rejected || throttled) {
+            // Keep password failures and Core rate limiting immediate.
+            charge_failure();
         }
         const bool accepted = result == AuthSocketClient::State::accepted;
         if(password_change_stage == PasswordChangeStage::verifying) {
@@ -1117,6 +1138,7 @@ void reap_sessions(Sessions &sessions) {
             ++stream::exception_counters((*it)->stats).ssh_authentication_failed;
         }
         if(!alive) {
+            (*it)->finish_admission(now);
             it = sessions.erase(it);
         } else {
             ++it;

@@ -656,6 +656,55 @@ class SshBrokerTests(unittest.TestCase):
         lab = self.lab(ssh_interface='lo' + 'x' * 32)
         self.assertNotEqual(lab.process.wait(3), 0)
 
+    def openssh_login(self, lab, keys, password=None):
+        known = lab.path / 'known_hosts'
+        known.write_text(f'[127.0.0.1]:{lab.ssh} ' + (lab.path / 'host.pub').read_text())
+        askpass = lab.path / 'askpass'
+        askpass.write_text('#!/bin/sh\nprintf %s "$TEST_PASSWORD"\n')
+        askpass.chmod(0o700)
+        env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE='force',
+                   DISPLAY='test', TEST_PASSWORD=password or '')
+        methods = 'publickey' if password is None else 'publickey,password'
+        command = ['ssh', '-T', '-F', '/dev/null', '-oStrictHostKeyChecking=yes',
+                   '-oUserKnownHostsFile=' + str(known), '-oIdentityAgent=none',
+                   '-oIdentitiesOnly=yes', '-oPreferredAuthentications=' + methods,
+                   '-oNumberOfPasswordPrompts=1', '-p', str(lab.ssh)]
+        for key in keys:
+            command.extend(['-i', str(key)])
+        return subprocess.run(command + ['test@127.0.0.1'], input=b'quit\r',
+                              capture_output=True, env=env, timeout=5)
+
+    def test_openssh_rejected_key_then_success_preserves_ip_budget(self):
+        lab = self.lab()
+        lab.ready()
+        for _ in range(6):
+            result = self.openssh_login(lab, [lab.user_key], password='test')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b'hello', result.stdout)
+        operations = [request['operation'] for request in lab.auth_requests]
+        self.assertEqual(operations, ['authorize_public_key', 'authenticate'] * 6)
+
+    def test_openssh_charge_once_per_failed_key_session(self):
+        lab = self.lab()
+        lab.ready()
+        second = lab.path / 'second'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(second)],
+                       check=True)
+        for count in range(1, 6):
+            result = self.openssh_login(lab, [lab.user_key, second])
+            self.assertEqual(result.returncode, 255)
+            self.assertEqual(len(lab.auth_requests), count * 2)
+        self.assertTrue(lab.blocked())
+
+    def test_openssh_password_failure_is_not_charged_twice_with_key(self):
+        lab = self.lab()
+        lab.ready()
+        for count in range(1, 6):
+            result = self.openssh_login(lab, [lab.user_key], password='wrong')
+            self.assertEqual(result.returncode, 255)
+            self.assertEqual(len(lab.auth_requests), count * 2)
+        self.assertTrue(lab.blocked())
+
     def test_openssh_client_verifies_host_key_and_exit_status(self):
         lab = self.lab(); lab.ready()
         known = lab.path / 'known_hosts'
