@@ -165,6 +165,39 @@ def assert_endpoint_authorization_contract(port, runtime_key, ordinary_api_key,
             assert status == 404, ("undocumented method", method, path, status)
 
 
+def assert_administrator_validation(port, headers):
+    """Core validation must reject well-formed mutations without changing the archive."""
+    path = "/api/admin/administrators"
+
+    def snapshot():
+        status, _, payload = api_request(port, "GET", path, headers=headers)
+        assert status == 200, (status, payload)
+        return json.loads(payload)
+
+    before = snapshot()
+    mutation_headers = {
+        **headers,
+        "Content-Type": "application/json",
+        "X-Smithproxy-Expected-Revision": before["revision"],
+        "X-Smithproxy-Archive-SHA256": before["content_hash"],
+    }
+    cases = (
+        ("POST", path, {"name": "bad name", "password": "integration-password"},
+         "invalid_administrator_name"),
+        ("POST", path, {"name": "testuser", "password": ""},
+         "invalid_administrator_password"),
+        ("PUT", path + "/authorized-keys",
+         {"name": "admin", "authorized_keys": ["invalid-key"]},
+         "invalid_administrator_public_key"),
+    )
+    for method, route, body, code in cases:
+        status, _, payload = api_request(
+            port, method, route, body=json.dumps(body), headers=mutation_headers)
+        assert status == 422, (code, status, payload)
+        assert json.loads(payload)["error"]["code"] == code, (code, payload)
+        assert snapshot() == before, code
+
+
 def wait_for_api(process, port, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -344,6 +377,17 @@ def run(args):
                 headers=login_headers)
             assert status == 200, (status, payload)
             assert json.loads(payload)["csrf_token"]
+
+            # Administrator routes require a GUI-bound session and the runtime key.
+            status, _, payload = api_request(
+                api_port, "POST", "/api/login",
+                body=f"username=admin&password={initial_password}",
+                headers=isolated_login_headers)
+            assert status == 200, (status, payload)
+            assert_administrator_validation(api_port, {
+                "X-API-Key": administrator_api_key,
+                "Authorization": "Bearer " + json.loads(payload)["access_token"],
+            })
 
             status, headers, payload = api_request(
                 api_port, "POST", "/api/authorize",
