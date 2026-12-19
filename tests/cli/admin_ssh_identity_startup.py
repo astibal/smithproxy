@@ -23,7 +23,7 @@ def free_port():
         return listener.getsockname()[1]
 
 
-def configure_archive(cftar, source, destination, ssh_port):
+def configure_archive(cftar, source, destination, ssh_port, data_dir=None):
     with tarfile.open(source) as archive:
         entries = [(entry, archive.extractfile(entry).read()) for entry in archive]
 
@@ -33,6 +33,8 @@ def configure_archive(cftar, source, destination, ssh_port):
             continue
         if entry.name == "smithproxy.cfg":
             text = content.decode()
+            if data_dir is not None:
+                text = text.replace("/var/smithproxy/data", str(data_dir))
             text = text.replace("accept_tproxy = TRUE;", "accept_tproxy = FALSE;", 1)
             text = text.replace("accept_redirect = TRUE;", "accept_redirect = FALSE;", 1)
             text = text.replace("accept_socks = TRUE;", "accept_socks = FALSE;", 1)

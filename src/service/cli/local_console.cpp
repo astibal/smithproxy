@@ -490,18 +490,6 @@ int relay_terminal(int terminal_fd, int socket_fd) {
 
 namespace sx::comm::cli {
 
-LocalConsolePaths local_console_paths(const unsigned tenant_index) {
-    auto auth = std::filesystem::path("/run/smithproxy");
-    if(tenant_index != 0U) auth /= "tenant-" + std::to_string(tenant_index);
-    auth /= "admin-auth.sock";
-
-    auto cli = std::filesystem::path("/run");
-    cli /= tenant_index == 0U
-        ? "smithproxy-cli.sock"
-        : "smithproxy-cli-tenant-" + std::to_string(tenant_index) + ".sock";
-    return {std::move(auth), std::move(cli)};
-}
-
 int run_local_console(LocalConsoleOptions options) {
     SignalHandlers signals;
     if(!signals.installed()) {

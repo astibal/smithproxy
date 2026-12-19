@@ -24,7 +24,7 @@ class AuthenticatedCli:
     protected CLI handoff coverage to the real client and server components.
     """
 
-    def __init__(self, client: Path, auth_socket: Path, cli_socket: Path,
+    def __init__(self, client: Path, auth_socket: Path | None, cli_socket: Path | None,
                  password: str = "test-admin-password",
                  password_is_set: bool = False) -> None:
         self.client = client
@@ -54,12 +54,12 @@ class AuthenticatedCli:
     def _spawn(self) -> None:
         pid, terminal = pty.fork()
         if pid == 0:
-            os.execv(str(self.client), [
-                str(self.client),
-                "--user", "admin",
-                "--auth-socket", str(self.auth_socket),
-                "--cli-socket", str(self.cli_socket),
-            ])
+            command = [str(self.client), "--user", "admin"]
+            if self.auth_socket is not None:
+                command.extend(("--auth-socket", str(self.auth_socket)))
+            if self.cli_socket is not None:
+                command.extend(("--cli-socket", str(self.cli_socket)))
+            os.execv(str(self.client), command)
         self.pid = pid
         self.terminal = terminal
 

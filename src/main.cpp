@@ -84,6 +84,7 @@
 
 #include <service/auth/external_authentication.hpp>
 #include <service/admin/admin_recovery_command.hpp>
+#include <service/cli/local_console.hpp>
 #include <service/cfgapi/cfg_pack.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <utils/tenants.hpp>
@@ -185,11 +186,13 @@ int drop_process_identity(const std::string& run_as) {
     return 0;
 }
 
-// Keep the standard deployment path stable while isolating tenants.
 std::string cli_socket_path(const unsigned int tenant_index) {
-    const std::string prefix = ::geteuid() == 0
-        ? "/run/smithproxy-cli"
-        : "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
+    if(::geteuid() == 0) {
+        return sx::comm::cli::local_console_paths(tenant_index).cli_socket.string();
+    }
+
+    // Preserve the per-user fallback for directly unprivileged launches.
+    const std::string prefix = "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
     if(tenant_index != 0U) {
         return prefix + "-tenant-" + std::to_string(tenant_index) + ".sock";
     }
@@ -347,6 +350,17 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                                  const std::optional<std::string>& public_cli_socket,
                                  const std::filesystem::path& admin_auth_socket) {
     auto const& log = DaemonFactory::instance()->get_log();
+
+    // An override of only the auth endpoint must not leave the default
+    // CLI directory missing. Never change permissions on a custom CLI parent.
+    const auto defaults = sx::comm::cli::local_console_paths(CfgFactory::get()->tenant_index);
+    const bool uses_default_cli = ::geteuid() == 0 && !comm_cli && !public_cli_socket;
+    const bool separate_directory = admin_auth_socket.parent_path() != defaults.cli_socket.parent_path();
+    if(uses_default_cli && separate_directory &&
+       !prepare_admin_auth_directory(run_as, defaults.cli_socket)) {
+        log.err("cannot prepare CLI socket directory: %s", string_error().c_str());
+        return -1;
+    }
 
     if(!prepare_admin_auth_directory(run_as, admin_auth_socket)) {
         log.war(

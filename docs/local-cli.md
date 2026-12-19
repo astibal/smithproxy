@@ -25,8 +25,8 @@ The client needs read/write access to both of these mode-`0660` Unix sockets:
 
 | tenant | authentication | CLI ingress |
 | --- | --- | --- |
-| 0 | `/run/smithproxy/admin-auth.sock` | `/run/smithproxy-cli.sock` |
-| N | `/run/smithproxy/tenant-N/admin-auth.sock` | `/run/smithproxy-cli-tenant-N.sock` |
+| 0 | `/run/smithproxy/admin-auth.sock` | `/run/smithproxy/cli.sock` |
+| N | `/run/smithproxy/tenant-N/admin-auth.sock` | `/run/smithproxy/tenant-N/cli.sock` |
 
 Both paths can be selected explicitly for isolated or virtualized instances:
 

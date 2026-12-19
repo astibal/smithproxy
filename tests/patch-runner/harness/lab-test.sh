@@ -6,7 +6,7 @@ export PATH="$ROOT/bin:$PATH"
 export SMITHPROXY_BIN="$ROOT/bin/smithproxy"
 export SMITHPROXY_CLI_CLIENT="$ROOT/bin/smithproxy-cli"
 export SMITHPROXY_ADMIN_AUTH_SOCKET=/run/smithproxy/admin-auth.sock
-export SMITHPROXY_CLI_SOCKET=/run/smithproxy-cli.sock
+export SMITHPROXY_CLI_SOCKET=/run/smithproxy/cli.sock
 export SMITHPROXY_CLI_NAMESPACE_PID_FILE="$ROOT/data/proxy.pid"
 export SMITHPROXY_ADMIN_PASSWORD=patch-runner-admin-password
 

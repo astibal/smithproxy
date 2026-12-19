@@ -1409,6 +1409,13 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         ${PROJECT_SOURCE_DIR}/tests/cli/public_unix_cli_integration.py
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.cli_run_as
+                        COMMAND bash ${PROJECT_SOURCE_DIR}/tests/cli/run_as.sh
+                        ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/cli/run_as.py
+                        $<TARGET_FILE:smithproxy> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.cli_run_as PROPERTIES
+                        LABELS "native;integration;security;cli" TIMEOUT 90
+                        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
                 add_test(NAME integration.admin_ssh_identity
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/cli/admin_ssh_identity_startup.py
