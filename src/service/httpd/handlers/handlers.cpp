@@ -380,7 +380,8 @@ namespace sx::webserver {
             if(!authorized::valid_numeric_address(gui_client_address)) return response;
             source = "gui:" + std::string(gui_client_address);
         }
-        auto authentication = sx::admin::authenticate_password(source, username, password);
+        auto authentication = sx::admin::authenticate_password(
+            sx::admin::PasswordTransport::http, source, username, password);
         if(authentication.status == sx::admin::LoginStatus::password_change_required) {
             response.response = {{"error", "password_change_required"}};
             if(!login.request->new_password) return response;
@@ -396,7 +397,7 @@ namespace sx::webserver {
             // Initializing a verifier grants no authority. Authenticate the
             // persisted credential normally before creating an HTTP session.
             authentication = sx::admin::authenticate_password(
-                source, username, *login.request->new_password);
+                sx::admin::PasswordTransport::http, source, username, *login.request->new_password);
         }
         if(authentication.status == sx::admin::LoginStatus::throttled) {
             response.response_code = MHD_HTTP_TOO_MANY_REQUESTS;

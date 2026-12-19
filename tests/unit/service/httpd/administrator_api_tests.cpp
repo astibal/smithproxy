@@ -77,6 +77,13 @@ TEST(AdministratorApiRequestTest, DecodesAuthorizedKeysAndPasswordAuthentication
 
     ASSERT_TRUE(keys.request);
     ASSERT_EQ(keys.request->authorized_keys.size(), 1U);
+    EXPECT_TRUE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"ssh_authorized_keys", json::array()},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"ssh_authorized_keys", json::array()},
+        {"authorized_keys", json::array()},
+    }).request);
     ASSERT_TRUE(password_authentication.request);
     EXPECT_FALSE(password_authentication.request->enabled);
 }

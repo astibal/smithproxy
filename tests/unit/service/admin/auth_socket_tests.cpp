@@ -74,7 +74,7 @@ TEST_F(AdminAuthSocketTest, ExchangesVersionedJsonWithoutExposingCredentials) {
     std::string observed_password;
     sx::admin::AuthSocket server(
         socket_path_,
-        [&](const std::string_view source,
+        [&](auto, const std::string_view source,
             const std::string_view username,
             const std::string_view password) {
             observed_source = source;
@@ -113,7 +113,7 @@ TEST_F(AdminAuthSocketTest, AddsValidatedSshPeerAddressToLocalSource) {
     std::string observed_source;
     sx::admin::AuthSocket server(
         socket_path_,
-        [&](const std::string_view source, std::string_view, std::string_view) {
+        [&](auto, const std::string_view source, std::string_view, std::string_view) {
             observed_source = source;
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::accepted, "alice", "password", true};
@@ -139,7 +139,7 @@ TEST_F(AdminAuthSocketTest, RejectsInvalidSshPeerAddressWithoutAuthentication) {
     std::size_t authentication_calls = 0;
     sx::admin::AuthSocket server(
         socket_path_,
-        [&](std::string_view, std::string_view, std::string_view) {
+        [&](auto, std::string_view, std::string_view, std::string_view) {
             ++authentication_calls;
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::accepted, "alice", "password", true};
@@ -177,7 +177,7 @@ TEST_F(AdminAuthSocketTest, RejectsUnknownAndOversizedRequestsWithoutAuthenticat
     std::size_t authentication_calls = 0;
     sx::admin::AuthSocket server(
         socket_path_,
-        [&](std::string_view, std::string_view, std::string_view) {
+        [&](auto, std::string_view, std::string_view, std::string_view) {
             ++authentication_calls;
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::accepted, {}, {}, false, 0};
@@ -231,7 +231,7 @@ TEST_F(AdminAuthSocketTest, RejectsMalformedAndIncompleteJsonWithoutAuthenticati
     std::size_t authentication_calls = 0;
     sx::admin::AuthSocket server(
         socket_path_,
-        [&](std::string_view, std::string_view, std::string_view) {
+        [&](auto, std::string_view, std::string_view, std::string_view) {
             ++authentication_calls;
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::accepted, {}, {}, false, 0};
@@ -278,7 +278,7 @@ TEST_F(AdminAuthSocketTest, RejectsMalformedAndIncompleteJsonWithoutAuthenticati
 TEST_F(AdminAuthSocketTest, PreservesThrottleResultInProtocol) {
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::throttled, {}, {}, false, 17};
         });
@@ -298,7 +298,7 @@ TEST_F(AdminAuthSocketTest, PreservesThrottleResultInProtocol) {
 TEST_F(AdminAuthSocketTest, ReportsRequiredPasswordChangeWithoutIssuingCliTicket) {
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view username, std::string_view) {
+        [](auto, std::string_view, std::string_view username, std::string_view) {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::password_change_required,
                 std::string(username),
@@ -326,7 +326,7 @@ TEST_F(AdminAuthSocketTest, InitializesFirstPasswordWithoutCreatingSession) {
     std::string observed_password;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{};
         },
         [&](const std::string_view username, const std::string_view password) {
@@ -353,7 +353,7 @@ TEST_F(AdminAuthSocketTest, RejectsInvalidInitialPasswordRequest) {
     std::size_t initialization_calls = 0;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{};
         },
         [&](std::string_view, std::string_view) {
@@ -374,7 +374,7 @@ TEST_F(AdminAuthSocketTest, RejectsInvalidInitialPasswordRequest) {
 }
 
 TEST_F(AdminAuthSocketTest, DoesNotReplaceAnotherLiveServer) {
-    const auto accepted = [](std::string_view, std::string_view, std::string_view) {
+    const auto accepted = [](auto, std::string_view, std::string_view, std::string_view) {
         return sx::admin::LoginResult{
             sx::admin::LoginStatus::accepted,
             "first-server",
@@ -402,7 +402,7 @@ TEST_F(AdminAuthSocketTest, RejectsUnsafeDirectoryWithoutChangingItsMode) {
     ASSERT_EQ(::chmod(directory_.c_str(), 0777), 0);
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::accepted, {}, {}, false, 0};
         });
@@ -509,7 +509,7 @@ TEST(CliTickets, RevokesOnlyTicketsForSelectedAdministrator) {
 }
 
 TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
-    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto password) {
+    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto, auto password) {
         if(password != "correct") {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::rejected,
@@ -535,7 +535,7 @@ TEST_F(AdminAuthSocketTest, CliLoginIssuesCoreCapabilityOnlyOnSuccess) {
 }
 
 TEST_F(AdminAuthSocketTest, LocalCliTicketBindsKernelIdentityAndEphemeralProof) {
-    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto password) {
+    sx::admin::AuthSocket server(socket_path_, [](auto, auto, auto, auto password) {
         if(password != "correct") {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::rejected, {}, {}, false};
@@ -571,7 +571,7 @@ TEST_F(AdminAuthSocketTest, LocalCliTicketBindsKernelIdentityAndEphemeralProof) 
 
 TEST_F(AdminAuthSocketTest, RejectsMalformedLocalBindingBeforePasswordVerification) {
     std::size_t authentication_calls = 0;
-    sx::admin::AuthSocket server(socket_path_, [&](auto, auto, auto) {
+    sx::admin::AuthSocket server(socket_path_, [&](auto, auto, auto, auto) {
         ++authentication_calls;
         return sx::admin::LoginResult{
             sx::admin::LoginStatus::accepted, "alice", "password", true};
@@ -600,7 +600,7 @@ TEST_F(AdminAuthSocketTest, RejectsMalformedPublicKeyRequestsBeforeCoreAuthoriza
     std::size_t authorization_calls = 0;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        [](auto, auto, auto, auto) { return sx::admin::LoginResult{}; },
         {},
         {},
         [&](auto, auto, auto) {
@@ -657,7 +657,7 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationIssuesTicketOnlyOnSuccess) {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D+";
     sx::admin::AuthSocket server(
         socket_path_,
-        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        [](auto, auto, auto, auto) { return sx::admin::LoginResult{}; },
         {},
         {},
         [&](std::string_view, std::string_view username, std::string_view key) {
@@ -706,7 +706,7 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationRejectsLocalHandoffBinding) {
     std::size_t authorization_calls = 0U;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        [](auto, auto, auto, auto) { return sx::admin::LoginResult{}; },
         {},
         {},
         [&](auto, auto, auto) {
@@ -741,7 +741,7 @@ TEST_F(AdminAuthSocketTest, PublicKeyAuthorizationRejectsUntrustedSshPeer) {
     std::size_t authorization_calls = 0U;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](auto, auto, auto) { return sx::admin::LoginResult{}; },
+        [](auto, auto, auto, auto) { return sx::admin::LoginResult{}; },
         {},
         {},
         [&](auto, auto, auto) {

@@ -280,7 +280,8 @@ public:
     // account when the resource is missing. Returns true only when created.
     static bool ensure_admin_config();
     static sx::admin::AuthenticationStatus authenticate_admin_password(
-        std::string_view name, std::string_view password);
+        std::string_view name, std::string_view password,
+        sx::admin::PasswordTransport transport);
     static bool authorize_admin_public_key(
         std::string_view name, std::string_view public_key);
     static sx::admin::ChangeResult create_administrator(

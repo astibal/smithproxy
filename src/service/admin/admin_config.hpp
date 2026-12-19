@@ -28,6 +28,8 @@ inline constexpr std::size_t maximum_authorized_keys = 32U;
 // Keep one key plus bounded JSON metadata below AuthSocket's 4096-byte packet.
 inline constexpr std::size_t maximum_authorized_key_bytes = 3072U;
 
+enum class PasswordTransport { ssh, local, http };
+
 enum class AuthenticationStatus {
     pam_candidate,
     denied,
@@ -92,7 +94,8 @@ public:
     // pam_candidate when this name has no local record and PAM must decide its
     // administrator access.
     [[nodiscard]] AuthenticationStatus authenticate_password(
-        std::string_view name, std::string_view password) const;
+        std::string_view name, std::string_view password,
+        PasswordTransport transport = PasswordTransport::ssh) const;
 
     // Authorizes a previously authenticated public key for one enabled native
     // administrator. PAM identities have no persistent record to which Core

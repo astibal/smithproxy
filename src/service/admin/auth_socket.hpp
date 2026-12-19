@@ -23,6 +23,7 @@ enum class InitialPasswordStatus {
 class AuthSocket {
 public:
     using Authenticate = std::function<LoginResult(
+        PasswordTransport transport,
         std::string_view source,
         std::string_view username,
         std::string_view password)>;

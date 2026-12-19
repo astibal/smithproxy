@@ -33,6 +33,7 @@ bool pam_login_available() {
 }
 
 LoginResult authenticate_password(
+    PasswordTransport transport,
     const std::string_view source,
     const std::string_view username,
     const std::string_view password) {
@@ -61,7 +62,7 @@ LoginResult authenticate_password(
     // fail closed and must never silently reopen the PAM path.
     AuthenticationStatus managed_status = AuthenticationStatus::denied;
     try {
-        managed_status = CfgFactory::authenticate_admin_password(username, password);
+        managed_status = CfgFactory::authenticate_admin_password(username, password, transport);
     }
     catch(...) {
         return {LoginStatus::unavailable, {}, {}, false, 0};

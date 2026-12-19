@@ -235,6 +235,9 @@ Http_JsonResponseParams administrator_collection(
         for(const auto& administrator : config.administrators()) {
             administrators.push_back({
                 {"name", administrator.name}, {"enabled", administrator.enabled},
+                {"ssh_password_authentication", administrator.password_authentication},
+                {"ssh_authorized_keys", administrator.authorized_keys},
+                // Keep existing management clients working during the transition.
                 {"password_authentication", administrator.password_authentication},
                 {"authorized_keys", administrator.authorized_keys},
             });
@@ -297,24 +300,26 @@ Http_JsonResponseParams administrator_enabled(
         });
 }
 
-// Replaces the complete authorized-key set atomically. Any real change revokes
-// the target administrator's tickets and sessions after the archive commits.
+// Only removals invalidate existing sessions, including replacements.
 Http_JsonResponseParams administrator_authorized_keys(
     MHD_Connection* connection, const std::string&, const std::string& request) {
+    bool key_removed = false;
     return change_administrator<AdministratorAuthorizedKeysRequest>(
         connection, request, parse_administrator_authorized_keys_request,
-        [](const Preconditions& expected, const AdministratorAuthorizedKeysRequest& decoded) {
-            return CfgFactory::set_admin_authorized_keys(
+        [&key_removed](const Preconditions& expected, const AdministratorAuthorizedKeysRequest& decoded) {
+            auto result = CfgFactory::set_admin_authorized_keys(
                 expected.revision, expected.archive_hash,
                 decoded.name, decoded.authorized_keys);
+            key_removed = result.key_removed;
+            return result;
         },
-        [](const AdministratorAuthorizedKeysRequest& decoded) {
-            sx::admin::revoke_administrator_access(decoded.name);
+        [&key_removed](const AdministratorAuthorizedKeysRequest& decoded) {
+            if(key_removed) sx::admin::revoke_administrator_access(decoded.name);
         },
         "authorized_keys_changed");
 }
 
-// Changes whether the native password verifier may authenticate this account.
+// Changes password login for SSH only.
 // Disabling the method also revokes access already issued to that identity.
 Http_JsonResponseParams administrator_password_authentication(
     MHD_Connection* connection, const std::string&, const std::string& request) {

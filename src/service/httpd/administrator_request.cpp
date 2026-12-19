@@ -107,16 +107,19 @@ parse_administrator_remove_request(const nlohmann::json& document) {
 // authority for OpenSSH key syntax, duplicates, and account invariants.
 AdministratorRequestResult<AdministratorAuthorizedKeysRequest>
 parse_administrator_authorized_keys_request(const nlohmann::json& document) {
+    // Accept either spelling, never both in the same request.
+    const auto field = document.contains("ssh_authorized_keys")
+        ? "ssh_authorized_keys" : "authorized_keys";
     const bool valid_fields = has_only_fields(
-        document, {"name", "authorized_keys", HttpSessions::ATT_AUTH_TOKEN,
+        document, {"name", field, HttpSessions::ATT_AUTH_TOKEN,
                    HttpSessions::ATT_CSRF_TOKEN});
-    const auto keys = document.find("authorized_keys");
+    const auto keys = document.find(field);
     const bool valid_array = keys != document.end() && keys->is_array() &&
         keys->size() <= sx::admin::maximum_authorized_keys;
 
     if(!valid_fields || !has_string(document, "name") || !valid_array) {
         return invalid_request<AdministratorAuthorizedKeysRequest>(
-            "request requires string name and bounded authorized_keys array fields");
+            "request requires string name and bounded ssh_authorized_keys array fields");
     }
     std::vector<std::string> authorized_keys;
     authorized_keys.reserve(keys->size());
@@ -124,7 +127,7 @@ parse_administrator_authorized_keys_request(const nlohmann::json& document) {
     for(const auto& key : *keys) {
         if(!key.is_string()) {
             return invalid_request<AdministratorAuthorizedKeysRequest>(
-                "authorized_keys entries must be strings");
+                "ssh_authorized_keys entries must be strings");
         }
         authorized_keys.push_back(key.get<std::string>());
     }

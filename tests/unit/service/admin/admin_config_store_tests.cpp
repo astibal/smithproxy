@@ -232,7 +232,16 @@ TEST_F(AdminConfigStoreTest, ReplacesAuthorizedKeysWithoutChangingPassword) {
 
     ASSERT_TRUE(result.ok());
     EXPECT_TRUE(result.changed);
+    EXPECT_FALSE(result.key_removed);
+    const auto relabel = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice", {std::string(test_public_key)});
+    ASSERT_TRUE(relabel.ok());
+    EXPECT_FALSE(relabel.key_removed);
     const auto config = store().read();
+    const auto removal = store().set_authorized_keys(
+        board.revision_current(), hash(), "alice", {});
+    ASSERT_TRUE(removal.ok());
+    EXPECT_TRUE(removal.key_removed);
     EXPECT_TRUE(config.authorize_public_key("alice", test_public_key));
     EXPECT_EQ(
         config.authenticate_password("alice", "alice password"),

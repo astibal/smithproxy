@@ -521,7 +521,12 @@ void AuthSocket::serve_client(const int descriptor) noexcept {
                     password.value, password_input);
                 if(valid_username && valid_password && source && binding) {
                     valid_request = true;
-                    const auto result = authenticate_(*source, username, password.value);
+                    // Use the validated ticket binding, never the audit source string.
+                    // Unbound requests retain the stricter SSH policy.
+                    const bool local = cli_requested && !request.contains("source") &&
+                        binding->component == sx::comm::cli::HandoffComponent::local;
+                    const auto transport = local ? PasswordTransport::local : PasswordTransport::ssh;
+                    const auto result = authenticate_(transport, *source, username, password.value);
                     response = response_for(result);
                     if(cli_requested && result.status == LoginStatus::accepted) {
                         const auto ticket = CliTickets::instance().issue(

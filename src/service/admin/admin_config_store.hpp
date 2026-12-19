@@ -29,6 +29,7 @@ struct ChangeResult {
     sx::cfg::ResourceWriteResult persistence;
     std::string detail;
     bool changed {false};
+    bool key_removed {false};
 
     [[nodiscard]] bool ok() const noexcept { return status == ChangeStatus::written; }
 };
@@ -52,7 +53,8 @@ public:
 
     // Authenticates a password against the current persisted admin.cfg snapshot.
     [[nodiscard]] AuthenticationStatus authenticate_password(
-        std::string_view name, std::string_view password) const;
+        std::string_view name, std::string_view password,
+        PasswordTransport transport = PasswordTransport::ssh) const;
     // Authorizes a previously authenticated public key against that snapshot.
     [[nodiscard]] bool authorize_public_key(
         std::string_view name, std::string_view public_key) const;

@@ -78,13 +78,13 @@ public:
             const std::string_view property) {
 
             return property == "enabled" ||
-                property == "password_authentication" ||
+                property == "ssh_password_authentication" ||
                 property == "password" ||
                 property == "password_verifier";
         };
         access.values = [](std::string_view, const std::string_view property) {
             const bool boolean_property =
-                property == "enabled" || property == "password_authentication";
+                property == "enabled" || property == "ssh_password_authentication";
             if(!boolean_property) return std::vector<libcli2::CompletionItem>{};
             return std::vector<libcli2::CompletionItem>{{"true", {}}, {"false", {}}};
         };
@@ -140,11 +140,11 @@ private:
                 auto& entry = entries.add(libconfig::Setting::TypeGroup);
                 entry.add("name", libconfig::Setting::TypeString) = administrator.name;
                 entry.add("enabled", libconfig::Setting::TypeBoolean) = administrator.enabled;
-                entry.add("password_authentication", libconfig::Setting::TypeBoolean) =
+                entry.add("ssh_password_authentication", libconfig::Setting::TypeBoolean) =
                     administrator.password_authentication;
                 entry.add("password", libconfig::Setting::TypeString) = "<hidden>";
                 entry.add("password_verifier", libconfig::Setting::TypeString) = "<hidden>";
-                auto& keys = entry.add("authorized_keys", libconfig::Setting::TypeArray);
+                auto& keys = entry.add("ssh_authorized_keys", libconfig::Setting::TypeArray);
                 for(const auto& key : administrator.authorized_keys) {
                     keys.add(libconfig::Setting::TypeString) = key;
                 }
@@ -203,9 +203,9 @@ private:
 
         const bool enabled_property = property == "enabled";
         const bool password_authentication_property =
-            property == "password_authentication";
+            property == "ssh_password_authentication";
         if(!enabled_property && !password_authentication_property) {
-            error = "only enabled, password_authentication, password and password_verifier are settable";
+            error = "only enabled, ssh_password_authentication, password and password_verifier are settable";
             return false;
         }
         bool value = false;
@@ -230,7 +230,7 @@ private:
         return finish(result, error);
     }
 
-    // `toggle authorized_keys <type> <base64> [comment]` adds an absent key or
+    // `toggle ssh_authorized_keys <type> <base64> [comment]` adds an absent key or
     // removes an existing key with the same cryptographic identity. The
     // complete replacement is published through Core's guarded transform.
     bool toggle(
@@ -239,8 +239,8 @@ private:
         const std::vector<std::string>& values,
         std::string& error) {
 
-        if(property != "authorized_keys" || values.empty()) {
-            error = "authorized_keys requires a key type, base64 key and optional comment";
+        if(property != "ssh_authorized_keys" || values.empty()) {
+            error = "ssh_authorized_keys requires a key type, base64 key and optional comment";
             return false;
         }
         const auto name = administrator_name(path, error);
@@ -284,8 +284,7 @@ private:
         const auto result = CfgFactory::set_admin_authorized_keys(
             generation->revision, generation->archive_hash,
             *name, std::move(keys));
-        const bool changed = result.ok() && result.changed;
-        if(changed) sx::admin::revoke_administrator_access(*name);
+        if(result.key_removed) sx::admin::revoke_administrator_access(*name);
         return finish(result, error);
     }
 

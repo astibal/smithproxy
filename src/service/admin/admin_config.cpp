@@ -55,8 +55,19 @@ sx::admin::Administrator parse_administrator(const Setting& setting) {
     require_type(setting, Setting::TypeGroup, "administrator");
     require_members(setting, {
         "name", "enabled", "password_verifier", "authorized_keys",
-        "password_authentication",
+        "password_authentication", "ssh_password_authentication", "ssh_authorized_keys",
     });
+
+    // Read legacy archives, but never silently resolve conflicting policy names.
+    const auto field = [&setting](const char* current, const char* legacy) {
+        if(!setting.exists(current)) return legacy;
+        if(setting.exists(legacy)) {
+            throw std::invalid_argument("duplicate administrator SSH policy field");
+        }
+        return current;
+    };
+    const auto password_field = field("ssh_password_authentication", "password_authentication");
+    const auto keys_field = field("ssh_authorized_keys", "authorized_keys");
 
     std::string name;
     bool enabled = true;
@@ -66,8 +77,8 @@ sx::admin::Administrator parse_administrator(const Setting& setting) {
     if(!complete) throw std::invalid_argument("administrator entry is incomplete");
     if(!sx::admin::valid_name(name))
         throw std::invalid_argument("administrator name is invalid");
-    if(setting.exists("password_authentication")) {
-        const auto& password_setting = setting["password_authentication"];
+    if(setting.exists(password_field)) {
+        const auto& password_setting = setting[password_field];
         require_type(
             password_setting, Setting::TypeBoolean,
             "administrator password authentication state");
@@ -86,8 +97,8 @@ sx::admin::Administrator parse_administrator(const Setting& setting) {
     }
 
     std::vector<std::string> authorized_keys;
-    if(setting.exists("authorized_keys")) {
-        const auto& keys = setting["authorized_keys"];
+    if(setting.exists(keys_field)) {
+        const auto& keys = setting[keys_field];
         require_type(keys, Setting::TypeArray, "administrator authorized keys");
         if(keys.getLength() > static_cast<int>(sx::admin::maximum_authorized_keys)) {
             throw std::invalid_argument("administrator has too many authorized keys");
@@ -272,14 +283,14 @@ std::string Admins::serialize() const {
         auto& entry = entries.add(Setting::TypeGroup);
         entry.add("name", Setting::TypeString) = administrator.name;
         entry.add("enabled", Setting::TypeBoolean) = administrator.enabled;
-        entry.add("password_authentication", Setting::TypeBoolean) =
+        entry.add("ssh_password_authentication", Setting::TypeBoolean) =
             administrator.password_authentication;
         if(administrator.password_verifier) {
             entry.add("password_verifier", Setting::TypeString) =
                 *administrator.password_verifier;
         }
         if(!administrator.authorized_keys.empty()) {
-            auto& keys = entry.add("authorized_keys", Setting::TypeArray);
+            auto& keys = entry.add("ssh_authorized_keys", Setting::TypeArray);
             for(const auto& key : administrator.authorized_keys) {
                 keys.add(Setting::TypeString) = key;
             }
@@ -303,7 +314,8 @@ const Administrator* Admins::find(std::string_view name) const noexcept {
 }
 
 AuthenticationStatus Admins::authenticate_password(
-    std::string_view name, std::string_view password) const {
+    std::string_view name, std::string_view password,
+    PasswordTransport transport) const {
     // Always perform one verifier operation, including unknown and disabled
     // names, so account discovery does not gain a cheap timing distinction.
     const Administrator* administrator = nullptr;
@@ -312,8 +324,8 @@ AuthenticationStatus Admins::authenticate_password(
     }
     const bool configured = administrator != nullptr;
     const bool enabled = configured && administrator->enabled;
-    const bool password_allowed = enabled &&
-        administrator->password_authentication;
+    const bool ssh_login = transport == PasswordTransport::ssh;
+    const bool password_allowed = enabled && (!ssh_login || administrator->password_authentication);
     const bool verifier_present = enabled &&
         administrator->password_verifier.has_value();
     std::string_view verifier = fallback_password_verifier();

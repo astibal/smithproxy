@@ -77,9 +77,9 @@ cannot own them. Add or remove a key from an authenticated CLI session with the
 same `toggle` command (an existing value is removed):
 
 ```text
-configure engine
+configure admin
 edit administrators admin
-toggle authorized_keys ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+toggle ssh_authorized_keys ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 end
 ```
 
@@ -87,27 +87,37 @@ The accepted value is an OpenSSH `.pub` line: key type, base64 blob and an
 optional printable comment. Leading `authorized_keys` options are rejected.
 Comments are stored as human-readable labels but do not participate in key
 matching or duplicate detection. Each administrator may have up to 32 keys.
-Changing this list revokes that administrator's pending
-tickets and active management sessions. Offline admin recovery clears every
+Adding keys, reordering them or changing comments preserves existing sessions.
+Removing a key revokes the administrator's pending tickets and active management
+sessions. Offline admin recovery clears every
 authorized key together with the old passwords.
 
-After at least one key is installed, password login can be disabled for that
+After at least one key is installed, SSH password login can be disabled for that
 administrator without affecting other accounts:
 
 ```text
-configure engine
+configure admin
 edit administrators admin
-set password_authentication false
+set ssh_password_authentication false
 end
 ```
 
-Core then rejects that native administrator's password while retaining
-public-key login. The final authorized key cannot be removed while password
-authentication is disabled. Set `password_authentication true` before removing
+This disables password authentication only on SSH. Local CLI and HTTP/GUI
+logins still require a valid password and an enabled account. Older archives
+with `password_authentication = false` adopt this SSH-only interpretation on
+upgrade, so check GUI access before deploying. The next administrator write
+stores the canonical `ssh_password_authentication` and `ssh_authorized_keys`
+names. Providing both spellings of a field in one record is rejected.
+Before rolling back to a version that only understands legacy fields, restore
+its matching archive. The management API retains existing routes and legacy
+response fields for compatibility.
+
+The final authorized key cannot be removed while SSH password
+authentication is disabled. Set `ssh_password_authentication true` before removing
 it. Offline admin recovery restores password authentication for all retained
 accounts and clears their keys.
 
-Restart Smithproxy with the updated configuration, then connect interactively:
+When SSH password login is enabled, connect interactively with:
 
 ```sh
 ssh -tt -p 2200 -o PreferredAuthentications=password \

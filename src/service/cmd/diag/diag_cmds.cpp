@@ -1552,8 +1552,8 @@ int cli_diag_admin_list(DiagCli* cli, const char* command,
     for(const auto& administrator : administrators) {
         output << "  name=" << administrator.name
                << " enabled=" << yes_no(administrator.enabled)
-               << " password=" << yes_no(administrator.password_authentication)
-               << " authorized-keys=" << administrator.authorized_keys.size() << "\n";
+               << " ssh_password_authentication=" << yes_no(administrator.password_authentication)
+               << " ssh_authorized_keys=" << administrator.authorized_keys.size() << "\n";
     }
     if(administrators.empty()) output << "  none (PAM access may still be available)\n";
 

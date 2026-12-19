@@ -66,8 +66,9 @@ Admins ConfigStore::read() const {
 }
 
 AuthenticationStatus ConfigStore::authenticate_password(
-    std::string_view name, std::string_view password) const {
-    return read().authenticate_password(name, password);
+    std::string_view name, std::string_view password,
+    PasswordTransport transport) const {
+    return read().authenticate_password(name, password, transport);
 }
 
 bool ConfigStore::authorize_public_key(
@@ -305,11 +306,26 @@ ChangeResult ConfigStore::set_authorized_keys(
         };
     }
 
-    return apply_change(
+    // Compare identities inside the guarded update. Labels and order have
+    // no effect on access, and adding a key cannot invalidate an existing one.
+    bool removed = false;
+    auto result = apply_change(
         std::move(expected_revision), std::move(expected_archive_hash),
-        [name = std::string(name), keys = std::move(authorized_keys)](Admins& admins) mutable {
-            return replace_authorized_keys(admins, name, std::move(keys));
+        [&](Admins& admins) {
+            const auto* current = admins.find(name);
+            if(!current) return ChangeStatus::not_found;
+            for(const auto& key : current->authorized_keys) {
+                const auto identity = authorized_key_identity(key);
+                const bool retained = identity && unique_keys.count(std::string(*identity)) != 0;
+                if(!retained) {
+                    removed = true;
+                    break;
+                }
+            }
+            return replace_authorized_keys(admins, name, std::move(authorized_keys));
         });
+    result.key_removed = result.ok() && result.changed && removed;
+    return result;
 }
 
 ChangeResult ConfigStore::set_password_authentication(

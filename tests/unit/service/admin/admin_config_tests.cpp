@@ -121,7 +121,7 @@ TEST(AdminConfig, ValidatesAuthorizedKeyInputMatrix) {
     }
 }
 
-TEST(AdminConfig, KeyOnlyAdministratorRejectsPasswordAuthentication) {
+TEST(AdminConfig, SshKeyOnlyAdministratorRetainsLocalAndWebPasswordLogin) {
     sx::admin::Admins config;
     config.upsert({
         "alice", true, verifier("alice password"),
@@ -136,6 +136,26 @@ TEST(AdminConfig, KeyOnlyAdministratorRejectsPasswordAuthentication) {
     const auto parsed = sx::admin::Admins::parse(config.serialize());
     ASSERT_NE(parsed.find("alice"), nullptr);
     EXPECT_FALSE(parsed.find("alice")->password_authentication);
+    using Transport = sx::admin::PasswordTransport;
+    using Status = sx::admin::AuthenticationStatus;
+    for(const auto transport : {Transport::local, Transport::http}) {
+        EXPECT_EQ(parsed.authenticate_password("alice", "alice password", transport),
+                  Status::authenticated);
+        EXPECT_EQ(parsed.authenticate_password("alice", "wrong", transport), Status::denied);
+    }
+
+    auto legacy = parsed.serialize();
+    for(const auto field : {"ssh_password_authentication", "ssh_authorized_keys"}) {
+        const auto offset = legacy.find(field);
+        ASSERT_NE(offset, std::string::npos);
+        legacy.erase(offset, 4);
+    }
+    const auto migrated = sx::admin::Admins::parse(legacy);
+    EXPECT_EQ(migrated.serialize(), parsed.serialize());
+    EXPECT_EQ(migrated.authenticate_password("alice", "alice password", Transport::ssh),
+              Status::denied);
+    legacy.insert(legacy.find("password_authentication"), "ssh_password_authentication = true; ");
+    EXPECT_THROW(sx::admin::Admins::parse(legacy), std::invalid_argument);
 }
 
 TEST(AdminConfig, MissingPasswordAuthenticationFieldDefaultsToEnabled) {

@@ -50,7 +50,7 @@ protected:
 TEST_F(AuthSocketClientTest, ReportsRequiredPasswordChangeWithoutTicket) {
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view username, std::string_view) {
+        [](auto, std::string_view, std::string_view username, std::string_view) {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::password_change_required,
                 std::string(username),
@@ -73,7 +73,7 @@ TEST_F(AuthSocketClientTest, InitializesPasswordWithoutAcceptingSession) {
     std::string observed_password;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{};
         },
         [&](const std::string_view username, const std::string_view password) {
@@ -96,7 +96,7 @@ TEST_F(AuthSocketClientTest, InitializesPasswordWithoutAcceptingSession) {
 TEST_F(AuthSocketClientTest, ReportsMissingInitializationBackendAsUnavailable) {
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view username, std::string_view) {
+        [](auto, std::string_view, std::string_view username, std::string_view) {
             return sx::admin::LoginResult{
                 sx::admin::LoginStatus::password_change_required,
                 std::string(username),
@@ -118,7 +118,7 @@ TEST_F(AuthSocketClientTest, PublicKeyAuthorizationUsesDedicatedCoreBackend) {
     std::string observed_key;
     sx::admin::AuthSocket server(
         socket_path_,
-        [](std::string_view, std::string_view, std::string_view) {
+        [](auto, std::string_view, std::string_view, std::string_view) {
             return sx::admin::LoginResult{};
         },
         {},

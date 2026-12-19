@@ -7,6 +7,8 @@
 
 namespace sx::admin {
 
+enum class PasswordTransport;
+
 enum class LoginStatus {
     accepted,
     // The managed identity exists, but policy requires its first password
@@ -44,6 +46,7 @@ struct LoginResult {
 // also carries throttle timing and the identity metadata needed to create a
 // management session.
 LoginResult authenticate_password(
+    PasswordTransport transport,
     std::string_view source,
     std::string_view username,
     std::string_view password);

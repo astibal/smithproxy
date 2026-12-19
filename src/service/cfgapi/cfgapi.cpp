@@ -357,7 +357,8 @@ bool CfgFactory::ensure_admin_config() {
 }
 
 sx::admin::AuthenticationStatus CfgFactory::authenticate_admin_password(
-    std::string_view name, std::string_view password) {
+    std::string_view name, std::string_view password,
+    sx::admin::PasswordTransport transport) {
     auto factory = get();
     // Administrator authentication is available only after startup has
     // activated the native archive and prepared admin.cfg. ConfigStore fails
@@ -365,7 +366,7 @@ sx::admin::AuthenticationStatus CfgFactory::authenticate_admin_password(
     sx::admin::ConfigStore store({
         *board(), *write_gate(), lock(), factory->archive_storage_,
     });
-    return store.authenticate_password(name, password);
+    return store.authenticate_password(name, password, transport);
 }
 
 bool CfgFactory::authorize_admin_public_key(

@@ -6,7 +6,9 @@ import pwd
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 
 from admin_ssh_identity_startup import configure_archive, free_port, stop, tcp_ready, wait_until
 from authenticated_cli import AuthenticatedCli
@@ -17,6 +19,28 @@ def check_path(path, owner, mode, kind):
     assert (info.st_uid, info.st_gid) == (owner.pw_uid, owner.pw_gid), path
     assert stat.S_IMODE(info.st_mode) == mode, path
     assert kind(info.st_mode), path
+
+
+def check_ssh_policy(console, archive):
+    # A pure addition must leave the issuing CLI alive for the next command.
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/"
+    console.command_ok("configure admin")
+    console.command_ok("edit administrators admin")
+    console.command_ok(f"toggle ssh_authorized_keys {key}")
+    output = console.command_ok("show")
+    assert key in output, output
+
+    # A policy change can revoke this session. Verify the committed state
+    # directly, then exercise a fresh local login after restarting the service.
+    console._write_line("set ssh_password_authentication false")
+    for _ in range(100):
+        with tarfile.open(archive) as current:
+            admin = current.extractfile("admin.cfg").read()
+        if b"ssh_password_authentication = false" in admin.lower():
+            assert b"ssh_authorized_keys" in admin and key.encode() in admin
+            return
+        time.sleep(0.05)
+    raise AssertionError("SSH password policy was not persisted")
 
 
 def run(binary, source):
@@ -55,6 +79,8 @@ def run(binary, source):
                     assert "provider running: yes" in console.command_ok("diag sys admin-auth status")
                     assert "host key valid: yes" in console.command_ok("diag sys ssh status")
                     assert "config saved successfully." in console.command_ok("save config")
+                    if not restart:
+                        check_ssh_policy(console, archive)
             finally:
                 output = stop(process)
             assert process.returncode == 0, output
