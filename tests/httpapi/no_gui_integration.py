@@ -73,7 +73,7 @@ def run(args):
 
         output = ""
         try:
-            wait_for_api(process, api_port)
+            wait_for_api(process, api_port, headers={"X-API-Key": api_key})
 
             status, _, payload = api_request(
                 api_port,
