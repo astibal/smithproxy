@@ -68,6 +68,22 @@ jobs:
               exit 1
           fi
 
+      - name: Require CLI startup after privilege drop
+        run: |
+          report="${RUNNER_TEMP}/smithproxy-native-report/cli-run-as.xml"
+          sudo ctest --test-dir "${RUNNER_TEMP}/smithproxy-native-build" \
+              -R '^integration[.]cli_run_as$' --no-tests=error \
+              --output-on-failure --output-junit "$report"
+          # CTest returns success for skipped tests too.
+          python3 - "$report" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 1 or cases[0].get("status") != "run" or cases[0].find("skipped") is not None:
+              sys.exit("integration.cli_run_as must run and pass")
+          PYTHON
+
       - name: Upload native test report
         if: always()
         uses: actions/upload-artifact@v7
