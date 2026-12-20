@@ -23,7 +23,7 @@ def free_port():
         return listener.getsockname()[1]
 
 
-def configure_archive(cftar, source, destination, ssh_port, data_dir=None):
+def configure_archive(cftar, source, destination, ssh_port, data_dir=None, *, enable_gre=False):
     with tarfile.open(source) as archive:
         entries = [(entry, archive.extractfile(entry).read()) for entry in archive]
 
@@ -33,6 +33,10 @@ def configure_archive(cftar, source, destination, ssh_port, data_dir=None):
             continue
         if entry.name == "smithproxy.cfg":
             text = content.decode()
+            if enable_gre:
+                text, count = re.subn(
+                    r"(remote\s*=\s*\{\s*enabled\s*=\s*)false\b", r"\1true", text, count=1, flags=re.I)
+                assert count == 1, "missing remote capture configuration"
             if data_dir is not None:
                 text = text.replace("/var/smithproxy/data", str(data_dir))
             text = text.replace("accept_tproxy = TRUE;", "accept_tproxy = FALSE;", 1)

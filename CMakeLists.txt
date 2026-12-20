@@ -1418,6 +1418,13 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 set_tests_properties(integration.cli_run_as PROPERTIES
                         LABELS "native;integration;security;cli" TIMEOUT 90
                         SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                add_test(NAME integration.systemd_shutdown
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/cli/systemd_shutdown.py
+                        $<TARGET_FILE:smithproxy> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.systemd_shutdown PROPERTIES
+                        LABELS "native;integration;systemd" TIMEOUT 90
+                        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
                 add_test(NAME integration.admin_ssh_identity
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/cli/admin_ssh_identity_startup.py
