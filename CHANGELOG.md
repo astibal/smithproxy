@@ -10,6 +10,34 @@ Older release notes remain available in the historical document.
 
 ## [Unreleased]
 
+## [0.9.52.0] - 2026-12-20
+
+### Added
+- Core administrator management, session revocation, login throttling and SSH
+  public key authentication. The CLI can manage keys and show SSH admission
+  diagnostics.
+- Source exports can include a build identity snapshot so that `show version`
+  reports the release and commit IDs even when building without Git metadata.
+
+### Fixed
+- CFtar upgrades preserve the exact input bytes for backups and concurrent
+  change detection. Valid archives with different member order, timestamps or
+  padding no longer fail to save during startup.
+- The CLI socket now lives in the tenant runtime directory so the broker can
+  start when Smithproxy runs as an unprivileged user.
+- Adding SSH keys preserves active sessions. Rejected key offers count once
+  per unsuccessful connection.
+
+### Upgrade notes
+- Install the matching `smithproxy-cli` client and update scripts using the
+  retired Telnet CLI or legacy enable password. Verify administrator access
+  before switching over.
+- Legacy `authorized_keys` and `password_authentication` settings are read
+  and saved as `ssh_authorized_keys` and `ssh_password_authentication`.
+  **Review local CLI and GUI access.** A migrated false value disables only
+  SSH password login. Local CLI and GUI password login remain available.
+- Source builds require PCRE2 development files for signature matching.
+
 ## [0.9.51.0] - 2026-12-05
 
 ### Added
@@ -95,7 +123,8 @@ Retrospective highlights since 0.9.32.
   captive portal identity backend, smithdog supervisor, and smithd backend are
   removed. Review deployments relying on those components before upgrading.
 
-[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.51.0...master
+[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.52.0...master
+[0.9.52.0]: https://github.com/astibal/smithproxy/compare/0.9.51.0...0.9.52.0
 [0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...0.9.51.0
 [0.9.50.0]: https://github.com/astibal/smithproxy/compare/0.9.49.9...0.9.50.0
 [0.9.49.9]: https://github.com/astibal/smithproxy/compare/0.9.32...0.9.49.9
