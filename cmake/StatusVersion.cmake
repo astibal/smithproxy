@@ -44,6 +44,15 @@ function(status_git_identity directory prefix)
     set(${prefix}_COMMIT "${commit}" PARENT_SCOPE)
 endfunction()
 
+# For a source export, run this script in the checkout with OUTPUT_FILE
+# pointing to <export>/cmake/status_build_info.snapshot.hpp. Keep that
+# snapshot with the exported sources, never in the original checkout.
+set(status_snapshot "${SOURCE_DIR}/cmake/status_build_info.snapshot.hpp")
+if(NOT EXISTS "${SOURCE_DIR}/.git" AND EXISTS "${status_snapshot}")
+    configure_file("${status_snapshot}" "${OUTPUT_FILE}" COPYONLY)
+    return()
+endif()
+
 status_git_identity("${SOURCE_DIR}" SX_STATUS)
 status_git_identity("${SOURCE_DIR}/socle" SOCLE_STATUS)
 status_git_identity("${SOURCE_DIR}/src/ext/lmhpp" LMHPP_STATUS)

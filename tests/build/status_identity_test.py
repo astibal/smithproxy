@@ -87,6 +87,20 @@ class IdentityTests(unittest.TestCase):
         run('git', 'worktree', 'add', '--detach', str(worktree), 'HEAD', cwd=self.repo)
         self.assertEqual(self.identity(worktree)['smithproxy_version'], '1.2.3')
 
+    def test_export_preserves_identity_but_checkout_ignores_snapshot(self):
+        run('git', 'tag', '0.9.52.0', cwd=self.repo)
+        expected = self.identity()
+        snapshot = self.repo / 'cmake/status_build_info.snapshot.hpp'
+        snapshot.parent.mkdir()
+        shutil.copy(self.root / 'generated.hpp', snapshot)
+
+        archive = self.root / 'export'
+        shutil.copytree(self.repo, archive, ignore=shutil.ignore_patterns('.git'))
+        self.commit()
+        self.assertNotEqual(self.identity()['smithproxy_commit'], expected['smithproxy_commit'])
+        self.assertEqual(self.identity(archive), expected)
+        self.assertEqual(self.identity(archive, 'Debug'), expected)
+
     def test_archive_does_not_inherit_parent_identity(self):
         run('git', 'tag', '1.2.3', cwd=self.repo)
         archive = self.repo / 'archive'
