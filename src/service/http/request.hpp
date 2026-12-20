@@ -44,6 +44,7 @@
 #include <iostream>
 #include <string>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <thread>
@@ -107,9 +108,13 @@ namespace sx::http {
 
         unsigned int max_attempts = 2;
         unsigned int attempts = 0;
-        std::stringstream* debug_log = nullptr;
+        struct debug_context_t {
+            std::stringstream *log = nullptr;
+            std::array<std::size_t, CURLINFO_END> dumped{};
+        } debug;
         static inline bool DEBUG = false;
         static inline bool DEBUG_DUMP_OK = false;
+        static inline std::size_t DEBUG_DUMP_MAX_SZ = 512;
 
         struct progress {
 
@@ -196,40 +201,68 @@ namespace sx::http {
 
 
         static int curl_debug_callback(CURL *handle, curl_infotype type, char *data, size_t size, void *userptr) {
-            // userptr points to your string or any other type of container
-            auto& debug_info = *reinterpret_cast<std::stringstream*>(userptr);
-            std::string timestamp = make_ts();
+            if (!size)
+                return 0;
+
+            auto &ctx = *static_cast<debug_context_t *>(userptr);
+            auto &log = *ctx.log;
 
             switch (type) {
                 case CURLINFO_TEXT:
-                    debug_info << timestamp << ": ";
-                    debug_info << std::string(data, size);
+                    log << make_ts() << ": ";
+                    log.write(data, size);
                     break;
 
                 case CURLINFO_HEADER_IN:
-                case CURLINFO_HEADER_OUT:
+                case CURLINFO_HEADER_OUT: {
+                    if (!DEBUG_DUMP_OK)
+                        break;
+                    const auto shown = std::min(size, DEBUG_DUMP_MAX_SZ);
+                    log << make_ts() << ": ";
+                    log.write(data, shown);
+                    if (shown < size)
+                        log << "...(trimmed)\n";
+                    break;
+                }
+
                 case CURLINFO_DATA_IN:
                 case CURLINFO_DATA_OUT:
                 case CURLINFO_SSL_DATA_IN:
-                case CURLINFO_SSL_DATA_OUT:
-                {
-                    if(DEBUG_DUMP_OK) {
-                        debug_info << timestamp << ": ";
-                        debug_info << std::string(data, size);
+                case CURLINFO_SSL_DATA_OUT: {
+                    if (!DEBUG_DUMP_OK)
+                        break;
+                    // Curl may split one body across many callbacks. Keep separate budgets per direction and layer.
+                    auto &used = ctx.dumped[type];
+                    if (used > DEBUG_DUMP_MAX_SZ)
+                        break;
+
+                    const auto shown = std::min(size, DEBUG_DUMP_MAX_SZ - used);
+                    log << make_ts() << ": ";
+                    const bool tls = type == CURLINFO_SSL_DATA_IN || type == CURLINFO_SSL_DATA_OUT;
+                    for (std::size_t i = 0; i < shown; ++i) {
+                        const auto byte = static_cast<unsigned char>(data[i]);
+                        const bool binary = byte < 0x20 || byte == 0x7f || (tls && byte >= 0x80);
+                        log.put(binary ? '.' : data[i]);
                     }
+                    used += shown;
+                    if (shown < size) {
+                        log << "...(trimmed)";
+                        ++used; // Count the marker so later chunks are skipped.
+                    }
+                    log << '\n';
                     break;
                 }
                 case CURLINFO_END:
                     break;
             }
-            return 0;  // returning any other value than 0 will abort the operation!
+            return 0;
         }
 
         void setup_curl_debug(std::stringstream& curl_log) {
             if(DEBUG and curl) {
-                debug_log = &curl_log;
+                debug = {&curl_log, {}};
                 curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, curl_debug_callback);
-                curl_easy_setopt(curl, CURLOPT_DEBUGDATA, &curl_log);
+                curl_easy_setopt(curl, CURLOPT_DEBUGDATA, &debug);
                 curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
             }
         }
@@ -355,21 +388,21 @@ namespace sx::http {
                 res = curl_easy_perform(curl);
                 trace_attempt("attempt-result", res);
 
-                auto do_log = (DEBUG and debug_log);
+                auto do_log = (DEBUG and debug.log);
 
                 if (res == CURLE_OK) {
                     if (do_log) {
                         auto ts = make_ts();
                         auto s = string_format("%s: attempt #%d OK.\r\n", ts.c_str(), attempts);
 
-                        *debug_log << s;
+                        *debug.log << s;
                     }
                     break;
                 } else if (do_log) {
                     auto ts = make_ts();
                     auto s = string_format("%s: attempt #%d failed.\r\n", ts.c_str(), attempts);
 
-                    *debug_log << s;
+                    *debug.log << s;
                 }
 
                 const bool safe_to_retry = res == CURLE_COULDNT_RESOLVE_PROXY ||

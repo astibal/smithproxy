@@ -78,6 +78,8 @@ class AsyncRequest {
         std::string unix_socket_path;
         helper_debug::Service service = helper_debug::Service::webhook;
         std::uint64_t exchange_id = 0;
+
+        static constexpr std::size_t max_dump_size = 128;
     };
 
     static inline std::atomic_size_t pending_requests = 0;
@@ -126,15 +128,19 @@ class AsyncRequest {
         };
         std::string info_detailed() const override {
             std::stringstream ss;
-            ss << string_format("web request details: POST %s with %dB of data\n",
-                                settings.url.c_str(), payload.length());
-            if (!settings.sensitive)
-                ss << "Payload: \n"
-                   << hex_dump((unsigned char *)payload.data(), payload.length()) << "\n";
+            const auto len = payload.size();
+            ss << "web request details: POST " << settings.url << " with " << len << "B of data\n";
+            if (settings.sensitive)
+                ss << "Payload: redacted\n";
+            else if (len > settings.max_dump_size)
+                ss << "Payload: too large to dump\n";
+            else
+                ss << "Payload:\n"
+                   << hex_dump(reinterpret_cast<const unsigned char *>(payload.data()), len) << "\n";
             ss << "-- \n";
 
             return ss.str();
-        };
+        }
 
         void set_log_buffer(std::stringstream &ss) override {
             log_stream = ss;
@@ -305,8 +311,12 @@ class AsyncRequest {
             if (not reply or reply.value().response.first >= 300) {
                 long code = reply.has_value() ? reply->response.first : -1;
                 std::string msg = "request failed";
-                if (reply.has_value() && !settings.sensitive)
-                    msg = reply->response.second;
+                if (reply.has_value() && !settings.sensitive) {
+                    const auto &body = reply->response.second;
+                    msg = body.substr(0, Request::DEBUG_DUMP_MAX_SZ);
+                    if (body.size() > msg.size())
+                        msg += "...(trimmed)";
+                }
 
                 Log::get()->events().insert(ERR, "error in request '%s' (attempts: %d): %d:%s",
                                             settings.url.c_str(), request.attempts, code,
@@ -315,7 +325,6 @@ class AsyncRequest {
                     << msg << "'\n";
 
                 if (Request::DEBUG && !settings.sensitive) {
-                    Log::get()->events().insert(ERR, "error payload:\n >>>%s<<<", pay.c_str());
                     Log::get()->events().insert(ERR, "error trace:\n %s", log.str().c_str());
                 }
             } else if (Request::DEBUG and Request::DEBUG_DUMP_OK) {
