@@ -397,6 +397,7 @@ struct handshake_result {
     std::string sni;
     std::string alpn;
     bool application_data_ok = false;
+    socle::ossl::ssl_ptr negotiated{nullptr, SSL_free};
 };
 
 handshake_result memory_handshake(X509* certificate, EVP_PKEY* key, int version,
@@ -493,7 +494,196 @@ handshake_result memory_handshake(X509* certificate, EVP_PKEY* key, int version,
         client_done && server_done,
         requested_sni ? requested_sni : "",
         std::string(reinterpret_cast<const char*>(selected_alpn), selected_alpn_length),
-        application_data_ok};
+        application_data_ok, std::move(client)};
+}
+
+TEST(ClientOffer, RestrictsOneSSLWithoutChangingTheDefaultContext) {
+    using namespace socle;
+    ossl::ssl_ctx_ptr ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(ctx);
+    const auto local = dupe::local_offer(ctx.get());
+    const auto baseline = local.ciphers;
+
+    dupe::Profile peer;
+    peer.versions = {TLS1_3_VERSION};
+    peer.ciphers = {0x0a0a, 0x1303, 0x1301};
+    peer.groups = {23};
+    peer.signatures = {0x0804};
+    peer.shares = {23};
+
+    ossl::ssl_ptr client(SSL_new(ctx.get()), SSL_free);
+    ASSERT_TRUE(client);
+    ASSERT_EQ(SSL_set_ciphersuites(client.get(), "TLS_AES_128_GCM_SHA256"), 1);
+    ASSERT_NO_THROW(dupe::apply_profiles(client.get(), peer, local));
+
+    // Inspect the actual first flight, including the final SSL policy.
+    SSL_set_bio(client.get(), BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+    ERR_clear_error();
+    const int rc = SSL_connect(client.get());
+    ASSERT_EQ(SSL_get_error(client.get(), rc), SSL_ERROR_WANT_READ);
+    unsigned char* data = nullptr;
+    const auto size = BIO_get_mem_data(SSL_get_wbio(client.get()), &data);
+    ASSERT_GT(size, 0);
+
+    const buffer record(data, size, size, false);
+    const auto sent = dupe::parse_client_hello(record);
+    EXPECT_EQ(sent.versions, peer.versions);
+    EXPECT_EQ(sent.signatures, peer.signatures);
+    EXPECT_EQ(sent.groups, peer.groups);
+    EXPECT_EQ(sent.shares, peer.shares);
+    EXPECT_EQ(sent.ciphers.front(), 0x1301U);
+
+    for(auto id : sent.ciphers) {
+        EXPECT_TRUE(id == 0x1301 || id == 0xff);
+    }
+
+    EXPECT_EQ(dupe::local_offer(ctx.get()).ciphers, baseline);
+    EXPECT_THROW(dupe::parse_client_hello(record.view(0, record.size() - 1)), std::runtime_error);
+    EXPECT_THROW(dupe::parse_client_hello(buffer{}), std::runtime_error);
+}
+
+TEST(ClientOffer, ReadsBoundedViewsWithoutChangingTheRecord) {
+    // A final empty key_share list ends exactly at the record boundary.
+    const unsigned char header[] = {22, 3, 1, 0, 53, 1, 0, 0, 49, 3, 3};
+    const unsigned char random[32] = {};
+    const unsigned char fields[] = {
+        0, 0, 2, 0x13, 1, 1, 0,  // session ID, ciphers, compression
+        0, 6, 0, 51, 0, 2, 0, 0  // extensions, key_share and its empty list
+    };
+
+    buffer record;
+    record.append(header, sizeof(header));
+    record.append(random, sizeof(random));
+    record.append(fields, sizeof(fields));
+    const buffer original(record);
+
+    const auto parsed = socle::dupe::parse_client_hello(record);
+    EXPECT_EQ(parsed.ciphers, std::vector<unsigned>{0x1301});
+    EXPECT_TRUE(parsed.shares.empty());
+    EXPECT_EQ(record, original);
+
+    // A declared length past the enclosing field must never be clipped.
+    record[record.size() - 3] = 3;
+    EXPECT_THROW(socle::dupe::parse_client_hello(record), std::runtime_error);
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+TEST(ClientOffer, PreservesProviderGroupsAndSignatures) {
+    using namespace socle;
+    ossl::ssl_ctx_ptr ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(ctx);
+
+    // Explicitly opt in for this fixture. Some of these are not OpenSSL defaults.
+    ASSERT_EQ(SSL_CTX_set1_groups_list(ctx.get(),
+        "brainpoolP256r1tls13:brainpoolP384r1tls13:brainpoolP512r1tls13:"
+        "MLKEM512:MLKEM768:MLKEM1024:SecP256r1MLKEM768:X25519MLKEM768:SecP384r1MLKEM1024"), 1);
+    ASSERT_EQ(SSL_CTX_set1_sigalgs_list(ctx.get(),
+        "ecdsa_brainpoolP256r1tls13_sha256:ecdsa_brainpoolP384r1tls13_sha384:"
+        "ecdsa_brainpoolP512r1tls13_sha512:mldsa44:mldsa65:mldsa87"), 1);
+
+    const auto local = dupe::local_offer(ctx.get());
+    ASSERT_EQ(local.groups.size(), 9U);
+    ASSERT_EQ(local.signatures.size(), 6U);
+
+    ossl::ssl_ptr client(SSL_new(ctx.get()), SSL_free);
+    ASSERT_TRUE(client);
+    ASSERT_NO_THROW(dupe::apply_profiles(client.get(), local, local));
+
+    SSL_set_bio(client.get(), BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+    ERR_clear_error();
+    const int rc = SSL_connect(client.get());
+    ASSERT_EQ(SSL_get_error(client.get(), rc), SSL_ERROR_WANT_READ);
+
+    unsigned char* data = nullptr;
+    const auto size = BIO_get_mem_data(SSL_get_wbio(client.get()), &data);
+    ASSERT_GT(size, 0);
+    const buffer record(data, size, size, false);
+    const auto sent = dupe::parse_client_hello(record);
+    EXPECT_EQ(sent.groups, local.groups);
+    EXPECT_EQ(sent.signatures, local.signatures);
+}
+#endif
+
+TEST(ClientOffer, TicketKeyTracksTheEffectiveUpstreamOffer) {
+    using namespace socle;
+    ossl::ssl_ctx_ptr ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(ctx);
+    const auto local = dupe::local_offer(ctx.get());
+
+    dupe::Profile peer;
+    peer.versions = {TLS1_2_VERSION, TLS1_3_VERSION};
+    peer.ciphers = {0xc02f, 0x1301, 0x1302};
+    peer.signatures = {0x0804, 0x0805};
+    peer.groups = {29, 23};
+    peer.shares = {29};
+
+    auto fingerprint = [&](const dupe::Profile& offer, std::string_view alpn = {}) {
+        ossl::ssl_ptr client(SSL_new(ctx.get()), SSL_free);
+        return dupe::apply_profiles(client.get(), offer, local, alpn);
+    };
+
+    const auto key = fingerprint(peer);
+    ASSERT_EQ(key.size(), 64U);
+    EXPECT_NE(key, fingerprint(peer, std::string_view("\x02h2", 3)));
+
+    // IDs filtered out by the local stack cannot split the cache.
+    auto changed = peer;
+    changed.groups.push_back(0x0a0a);
+    changed.ciphers.push_back(0x1a1a);
+    changed.signatures.push_back(0x2a2a);
+    EXPECT_EQ(key, fingerprint(changed));
+
+    changed = peer;
+    changed.versions = {TLS1_3_VERSION};
+    EXPECT_NE(key, fingerprint(changed));
+
+    // A hook can narrow the cipher list before the profile is applied.
+    // The fingerprint must reflect this change for an identical input.
+    ossl::ssl_ptr filtered(SSL_new(ctx.get()), SSL_free);
+    ASSERT_TRUE(filtered);
+    ASSERT_EQ(SSL_set_ciphersuites(filtered.get(), "TLS_AES_128_GCM_SHA256"), 1);
+    EXPECT_NE(key, dupe::apply_profiles(filtered.get(), peer, local));
+
+    changed = peer;
+    std::swap(changed.ciphers[1], changed.ciphers[2]);
+    EXPECT_NE(key, fingerprint(changed));
+
+    changed = peer;
+    std::swap(changed.signatures[0], changed.signatures[1]);
+    EXPECT_NE(key, fingerprint(changed));
+
+    changed = peer;
+    changed.groups.pop_back();
+    EXPECT_NE(key, fingerprint(changed));
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    changed = peer;
+    changed.shares = {23};
+    EXPECT_NE(key, fingerprint(changed));
+#endif
+}
+
+TEST(ClientOffer, CannotReopenAForbiddenFamilyOrGroup) {
+    using namespace socle;
+    ossl::ssl_ctx_ptr ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(ctx);
+    ASSERT_EQ(SSL_CTX_set1_groups_list(ctx.get(), "P-256"), 1);
+    const auto local = dupe::local_offer(ctx.get());
+    auto peer = local;
+    peer.versions = {TLS1_3_VERSION};
+
+    ossl::ssl_ptr client(SSL_new(ctx.get()), SSL_free);
+    ASSERT_EQ(SSL_set_max_proto_version(client.get(), TLS1_2_VERSION), 1);
+    EXPECT_THROW(dupe::apply_profiles(client.get(), peer, local), std::runtime_error);
+
+    client.reset(SSL_new(ctx.get()));
+    peer.groups = {29};
+    EXPECT_THROW(dupe::apply_profiles(client.get(), peer, local), std::runtime_error);
+
+    client.reset(SSL_new(ctx.get()));
+    peer.groups = local.groups;
+    peer.signatures = {0x0a0a};
+    EXPECT_THROW(dupe::apply_profiles(client.get(), peer, local), std::runtime_error);
 }
 
 class TLSIntegration : public ::testing::Test {
@@ -512,7 +702,21 @@ protected:
         factory.certs_path() = fixture_path_.string() + "/";
         factory.ca_file() = (fixture_path_ / "ca-cert.pem").string();
         factory.ca_path().clear();
+
+        // Simulate an interrupted directory install in the temporary fixture.
+        // Leave the source PKI intact, including any locally provisioned pair.
+        const auto optional_cert = fixture_path_ / "srv-cert-ec256.pem";
+        const bool incomplete = !std::filesystem::exists(optional_cert) &&
+                                !std::filesystem::exists(fixture_path_ / "srv-key-ec256.pem");
+
+        if(incomplete) std::filesystem::copy_file(fixture_path_ / "srv-cert.pem", optional_cert);
+
         factory.init();
+
+        if(incomplete) {
+            EXPECT_FALSE(factory.has_server_key(SSLFactory::ServerKey::ec256));
+            std::filesystem::remove(optional_cert);
+        }
     }
 
     static void TearDownTestSuite() {
@@ -527,6 +731,78 @@ protected:
 };
 
 std::filesystem::path TLSIntegration::fixture_path_;
+
+TEST_F(TLSIntegration, MatchSelectionHonorsClientFacingPolicy) {
+    using namespace socle;
+    auto cert = upstream_certificate();
+    auto key = load_private_key(fixture_path_ / "srv-key.pem");
+    ASSERT_TRUE(cert && key);
+
+    ossl::ssl_ctx_ptr ctx(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+    ASSERT_TRUE(ctx);
+
+    for(int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
+        const auto result = memory_handshake(cert.get(), key.get(), version, true, 1, 1);
+        ASSERT_TRUE(result.complete);
+        auto* upstream = result.negotiated.get();
+
+        ossl::ssl_ptr server(SSL_new(ctx.get()), SSL_free);
+        ASSERT_TRUE(server);
+        EXPECT_FALSE(dupe::apply_upstream_selection(server.get(), nullptr));
+        ASSERT_TRUE(dupe::apply_upstream_selection(server.get(), upstream));
+        EXPECT_EQ(SSL_get_min_proto_version(server.get()), version);
+        EXPECT_EQ(SSL_get_max_proto_version(server.get()), version);
+
+        // A stricter local version or cipher policy must survive the match.
+        server.reset(SSL_new(ctx.get()));
+        const bool modern = version == TLS1_3_VERSION;
+        const int other = modern ? TLS1_2_VERSION : TLS1_3_VERSION;
+        ASSERT_EQ(SSL_set_min_proto_version(server.get(), other), 1);
+        ASSERT_EQ(SSL_set_max_proto_version(server.get(), other), 1);
+        EXPECT_FALSE(dupe::apply_upstream_selection(server.get(), upstream));
+
+        server.reset(SSL_new(ctx.get()));
+        const auto id = SSL_CIPHER_get_protocol_id(SSL_get_current_cipher(upstream));
+
+        if(modern) {
+            const char* alternative = id == 0x1301 ? "TLS_AES_256_GCM_SHA384" : "TLS_AES_128_GCM_SHA256";
+            ASSERT_EQ(SSL_set_ciphersuites(server.get(), alternative), 1);
+        } else {
+            const char* alternative = id == 0xc02f ? "ECDHE-RSA-AES256-GCM-SHA384" : "ECDHE-RSA-AES128-GCM-SHA256";
+            ASSERT_EQ(SSL_set_cipher_list(server.get(), alternative), 1);
+        }
+
+        EXPECT_FALSE(dupe::apply_upstream_selection(server.get(), upstream));
+    }
+}
+
+TEST_F(TLSIntegration, ServerIdentitiesHaveIndependentCacheKeys) {
+    using Key = SSLFactory::ServerKey;
+    auto cert = upstream_certificate();
+    ASSERT_TRUE(cert);
+
+    SpoofOptions hints;
+    const auto original = SSLFactory::make_store_key(cert.get(), hints);
+    hints.server_key = Key::ec256;
+    const auto p256 = SSLFactory::make_store_key(cert.get(), hints);
+    hints.server_key = Key::ec384;
+    const auto p384 = SSLFactory::make_store_key(cert.get(), hints);
+
+    EXPECT_NE(original, p256);
+    EXPECT_NE(original, p384);
+    EXPECT_NE(p256, p384);
+
+    auto& factory = SSLFactory::factory();
+    EXPECT_TRUE(factory.has_server_key(Key::standard));
+
+    // The original test fixture contains only the default RSA identity.
+    // An explicit EC request must never populate an EC slot with an RSA key.
+    for(auto key : {Key::ec256, Key::ec384}) {
+        if(!factory.has_server_key(key)) {
+            EXPECT_FALSE(factory.spoof(cert.get(), false, nullptr, key).has_value());
+        }
+    }
+}
 
 class SocketPair {
 public:

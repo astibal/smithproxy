@@ -1324,6 +1324,19 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR}
                         --connections 32 --concurrency 8 --failures 16)
+                # Each path gets a private network namespace and its own ticket cache.
+                if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    foreach(path socks5 connect redirect tproxy identities)
+                        add_test(NAME integration.align_crypto_params.${path}
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/tls/align_crypto_params.py
+                                $<TARGET_FILE:smithproxy> --path ${path})
+                        set_tests_properties(integration.align_crypto_params.${path}
+                                PROPERTIES LABELS "native;integration;tls;align_crypto_params"
+                                TIMEOUT 300)
+                    endforeach()
+                endif()
+
                 add_test(NAME integration.starttls_socks
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/tls/starttls_socks_integration.py
