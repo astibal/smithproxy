@@ -6,6 +6,8 @@ After=network.target remote-fs.target nss-lookup.target sx-network@%i.service
 [Service]
 #User=_sxy
 Type=simple
+# Let Core drain and reap its brokers before systemd cleans up stragglers.
+KillMode=mixed
 PIDFile=/var/run/smithproxy.%i.pid
 ExecStart=/usr/bin/smithproxy --tenant-name %i
 Restart=always
