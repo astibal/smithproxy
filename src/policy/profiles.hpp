@@ -267,6 +267,7 @@ public:
 
     bool opt_ct_enable = true;
     bool opt_alpn_block = false;
+    bool opt_dupe = false;
 
     std::shared_ptr<std::vector<std::string>> sni_filter_bypass;
     std::shared_ptr<std::vector<FqdnAddress>> sni_filter_bypass_addrobj;

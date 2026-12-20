@@ -1213,6 +1213,13 @@ void CfgValueHelp::init() {
             .value_filter(CfgValue::VALUE_BOOL)
             .suggestion_generator(CfgValue::SUGGESTION_BOOL);
 
+    add("tls_profiles.[x].align_crypto_params",
+        "mirror the upstream TLS version, cipher suite and certificate key type when possible")
+            .help_quick(CfgValue::HELP_BOOL)
+            .may_be_empty(false)
+            .value_filter(CfgValue::VALUE_BOOL)
+            .suggestion_generator(CfgValue::SUGGESTION_BOOL);
+
     add("tls_profiles.[x].alpn_block",
         "reject ALPN negotiation instead of accepting the offered application protocol")
             .help_quick(CfgValue::HELP_BOOL)

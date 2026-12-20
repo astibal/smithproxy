@@ -3745,6 +3745,7 @@ int CfgFactory::load_db_prof_tls () {
                 }
                 load_checked("ct_enable", new_profile->opt_ct_enable);
                 load_checked("alpn_block", new_profile->opt_alpn_block);
+                load_checked("align_crypto_params", new_profile->opt_dupe);
                 load_checked("failed_certcheck_replacement", new_profile->failed_certcheck_replacement);
                 load_checked("failed_certcheck_override", new_profile->failed_certcheck_override);
                 load_checked("failed_certcheck_override_timeout", new_profile->failed_certcheck_override_timeout);
@@ -5339,6 +5340,7 @@ bool CfgFactory::policy_apply_tls (const std::shared_ptr<ProfileTls> &pt, baseCo
 
         // alpn alpn
         sslcom->opt.alpn_block = pt->opt_alpn_block;
+        sslcom->opt.dupe = pt->opt_dupe;
 
         cfgapi_detail::replace_sni_bypass_filter(
             sslcom->sni_filter_to_bypass(), pt->sni_filter_bypass);
@@ -5975,6 +5977,7 @@ bool CfgFactory::new_tls_profile(Setting& ex, std::string const& name) const {
 
         item.add("ct_enable", Setting::TypeBoolean) = true;
         item.add("alpn_block", Setting::TypeBoolean) = false;
+        item.add("align_crypto_params", Setting::TypeBoolean) = false;
 
         // add sni bypass list
         item.add("sni_filter_bypass", Setting::TypeArray);
@@ -6040,6 +6043,7 @@ int CfgFactory::save_tls_profiles(Config& ex) const {
         item.add("ct_enable", Setting::TypeBoolean) = obj->opt_ct_enable;
 
         item.add("alpn_block", Setting::TypeBoolean) = obj->opt_alpn_block;
+        item.add("align_crypto_params", Setting::TypeBoolean) = obj->opt_dupe;
 
         // add sni bypass list
         if(obj->sni_filter_bypass && ! obj->sni_filter_bypass->empty() ) {

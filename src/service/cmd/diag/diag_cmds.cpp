@@ -772,6 +772,32 @@ int cli_diag_ssl_verify_stats(DiagCli *cli, const char *command, char *argv[], i
 }
 
 
+static std::string ticket_label(const std::string& key, bool verbose) {
+    constexpr std::string_view marker = "|align:";
+    constexpr std::size_t digest_length = 64;
+    const auto align = key.rfind(marker);
+    const bool has_digest = align != std::string::npos && key.size() - align == marker.size() + digest_length;
+
+    const bool shorten = has_digest && !verbose;
+    auto label = key.substr(0, shorten ? align : std::string::npos);
+
+    // SOCle's "policy" describes TLS options, not a Smithproxy rule number.
+    constexpr std::string_view policy_marker = "|policy:";
+    const auto options = label.rfind(policy_marker);
+
+    if(options != std::string::npos) {
+        label.replace(options, policy_marker.size(), "|tls_opts:");
+
+        // Account for the four-space indent when wrapping the compact listing.
+        if(shorten && label.size() > 76) label.replace(options, 1, "\n        ");
+    }
+
+    if(!shorten) return label;
+
+    const auto fingerprint = key.substr(align + marker.size());
+    return label + "\n        align: " + string_shorten(fingerprint, 15);
+}
+
 
 int cli_diag_ssl_ticket_list(DiagCli *cli, const char *command, char *argv[], int argc) {
 
@@ -848,14 +874,12 @@ int cli_diag_ssl_ticket_list(DiagCli *cli, const char *command, char *argv[], in
 
         if (session_keys && session_keys->ptr() && session_keys->ptr()->ptr) {
 
-            bool printed = false;
-
-
-            ticket = printed = print_session_ticket(session_keys->ptr()->ptr, key, out, lev);
-
+            const auto label = ticket_label(key, show_all);
+            ticket = print_session_ticket(session_keys->ptr()->ptr, label, out, lev);
+            bool printed = ticket;
 
             if (!ticket || show_all) {
-                printed = print_session_id(session_keys->ptr()->ptr, key, out, lev);
+                printed = print_session_id(session_keys->ptr()->ptr, label, out, lev);
             }
 
             if(printed) {

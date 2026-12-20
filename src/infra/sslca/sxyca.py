@@ -159,8 +159,8 @@ def load_key(fnm, pwd=None):
         return serialization.load_pem_private_key(key_file.read(), password=pwd, backend=default_backend())
 
 
-def generate_ec_key(curve=ec.SECP256R1):
-    return ec.generate_private_key(curve=curve, backend=default_backend())
+def generate_ec_key(curve=None):
+    return ec.generate_private_key(curve=curve or ec.SECP256R1(), backend=default_backend())
 
 
 def save_key(key, keyfile, passphrase=None):
@@ -262,7 +262,8 @@ def generate_csr(key, profile, sans_dns=None, sans_ip=None, isca=False, custom_s
     else:
         builder = builder.add_extension(x509.KeyUsage(crl_sign=False, key_cert_sign=False,
                                                       digital_signature=True, content_commitment=False,
-                                                      key_encipherment=True, data_encipherment=False,
+                                                      key_encipherment=isinstance(key, rsa.RSAPrivateKey),
+                                                      data_encipherment=False,
                                                       key_agreement=False, encipher_only=False,
                                                       decipher_only=False),
                                         critical=True)
