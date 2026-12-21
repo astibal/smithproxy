@@ -1326,7 +1326,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         --connections 32 --concurrency 8 --failures 16)
                 # Each path gets a private network namespace and its own ticket cache.
                 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-                    foreach(path socks5 connect redirect tproxy identities)
+                    foreach(path socks5 connect redirect tproxy identities mixed reload)
                         add_test(NAME integration.align_crypto_params.${path}
                                 COMMAND ${Python3_EXECUTABLE}
                                 ${PROJECT_SOURCE_DIR}/tests/tls/align_crypto_params.py

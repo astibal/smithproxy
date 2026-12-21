@@ -53,7 +53,7 @@ It permits the stable test origin certificate regardless of expiry or trust.
 
 ## TLS parameter alignment
 
-The Linux native CTest gate includes five `align_crypto_params` tests.
+The Linux native CTest gate includes seven `align_crypto_params` tests.
 Run them independently with the existing Debug test build.
 
 ```sh
@@ -82,3 +82,10 @@ one origin. Separate cases exercise an origin restart, disjoint offers, two
 versions on a shared endpoint and address changes with a shared SSL context.
 The identity suite uses SOCKS5 for generated, custom and incomplete key pairs,
 certificate policy rejection and missing OCSP staples.
+
+Two HTTP CONNECT cases keep a single daemon and origin context per TLS version.
+`mixed` selects ON and OFF by source address, checks reuse on both legs with
+identical client settings, then holds both requests open at the same origin.
+`reload` publishes ON → OFF → ON via CFtar and runs `execute reload` through
+the CLI. OFF starts cold, then resumes. Restoring ON reuses its previous ticket
+and once again rejects a client offering only the other TLS version.
