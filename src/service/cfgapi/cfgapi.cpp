@@ -1379,6 +1379,9 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1058) {
         return upgrade_to_1058();
     }
+    else if(upgrade_to_num == 1059) {
+        return upgrade_to_1059();
+    }
 
 
     return false;
@@ -1497,6 +1500,27 @@ bool CfgFactory::upgrade_to_1058() {
         }
     }
     log.event(INF, "added optional automatic CT log-list source");
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1059() {
+    auto& root = cfgapi.getRoot();
+
+    if(!root.exists("tls_profiles")) return true;
+
+    // The CLI discovers editable fields from the loaded configuration.
+    // Keep explicit values from installations already running the align branch.
+    auto& profiles = root["tls_profiles"];
+
+    for(int i = 0; i < profiles.getLength(); ++i) {
+        auto& profile = profiles[i];
+
+        if(profile.getType() == Setting::TypeGroup && !profile.exists("align_crypto_params")) {
+            profile.add("align_crypto_params", Setting::TypeBoolean) = false;
+        }
+    }
+
+    log.event(INF, "added tls_profiles.[x].align_crypto_params (disabled by default)");
     return true;
 }
 

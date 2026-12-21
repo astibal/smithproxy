@@ -41,7 +41,8 @@ def proxy(binary, root, certs, block_tls13, dupe=True, ticket_mode=None, listene
     text = text.replace('ca_bundle_path = "/etc/ssl/certs/";',
                         f'ca_bundle_file = "{certs}/ca-cert.pem";')
     enabled = "TRUE" if dupe else "FALSE"
-    text = text.replace("inspect = TRUE;", f"inspect = TRUE; align_crypto_params = {enabled}; ct_enable = FALSE; "
+    text = text.replace("align_crypto_params = FALSE;", f"align_crypto_params = {enabled};", 1)
+    text = text.replace("inspect = TRUE;", "inspect = TRUE; ct_enable = FALSE; "
                         "sni_based_cert = TRUE; ip_based_cert = TRUE;", 1)
     text = text.replace("settings = {", 'settings = { certs_ctlog = ""; certs_ctlog_url = "";', 1)
 
