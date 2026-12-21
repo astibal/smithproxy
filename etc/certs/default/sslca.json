@@ -33,6 +33,5 @@
         "l": null,
         "c": "CZ",
         "cn": "Smithproxy Portal Certificate"
-    },
-    "path": "/etc/smithproxy/certs/default/"
+    }
 }

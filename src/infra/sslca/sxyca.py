@@ -127,11 +127,11 @@ def init_settings(cn, c, ou=None, o=None, l=None, s=None, def_subj_ca=None, def_
         "grant_ca": "false"
     }
 
-    # print("config to be written: %s" % (r,))
-
+    # The workspace belongs to this invocation and disappears after publication.
+    persisted = {name: value for name, value in r.items() if name != "path"}
     try:
         with open(os.path.join(SETTINGS["path"], "sslca.json"), "w") as f:
-            json.dump(r, f, indent=4)
+            json.dump(persisted, f, indent=4)
 
     except Exception as e:
         print(Options.indent*" " + "write_default_settings: exception caught: " + str(e))
@@ -144,6 +144,9 @@ def load_settings():
             r = json.load(f)
             if(Options.debug): print(Options.indent*" " + "load_settings: loaded settings: {}", str(r))
 
+            # Older archives can carry a directory from a previous installation.
+            # Always keep the workspace selected by init_directories().
+            r["path"] = SETTINGS["path"]
             SETTINGS = r
 
     except Exception as e:

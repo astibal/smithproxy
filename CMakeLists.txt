@@ -1493,6 +1493,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/sslca/private_key_permissions.py
                         --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.sslca_cftar
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/sslca/cftar_workspace.py
+                        $<TARGET_FILE:smithproxy-cftar> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.sslca_cftar PROPERTIES
+                        LABELS "native;integration;config" TIMEOUT 30)
                 add_test(NAME unit.patch_runner_cpu_faults
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/patch-runner/test-cpu-monitor-faults.py)
