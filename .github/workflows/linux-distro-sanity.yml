@@ -11,6 +11,8 @@ on:
       - 'socle'
       - '.gitmodules'
       - 'tools/linux-*.sh'
+      - 'tools/test-linux-distros.sh'
+
   push:
     branches:
       - master
@@ -23,6 +25,10 @@ on:
       - 'socle'
       - '.gitmodules'
       - 'tools/linux-*.sh'
+      - 'tools/test-linux-distros.sh'
+
+permissions:
+  contents: read
 
 jobs:
   sanity:
@@ -50,9 +56,11 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Build and smoke-test
         run: SMITHPROXY_ENABLE_NGTCP2=${{ matrix.ngtcp2 }} BUILD_JOBS=2 tools/test-linux-distros.sh ${{ matrix.slug }}
@@ -72,9 +80,11 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify native ARM64 runner
         run: test "$(uname -m)" = aarch64

@@ -1,6 +1,7 @@
 if(UNIX)
     SET(CMAKE_INSTALL_PREFIX /usr)
-    install(TARGETS smithproxy smithproxy-cftar DESTINATION bin)
+    install(TARGETS smithproxy smithproxy-cftar smithproxy-cli DESTINATION bin)
+    install(FILES etc/fwmark-policy-rule.py DESTINATION libexec/smithproxy)
     if(TARGET smithproxy-networkd)
         install(TARGETS smithproxy-networkd DESTINATION bin COMPONENT networkd)
         install(FILES etc/service/systemd/sx-networkd-host.service
@@ -12,6 +13,7 @@ if(UNIX)
     endif()
     install(FILES man/smithproxy.1 DESTINATION share/man/man1)
     install(FILES man/smithproxy-cftar.1 DESTINATION share/man/man1)
+    install(FILES man/smithproxy-cli.1 DESTINATION share/man/man1)
     install(FILES man/smithproxy.cfg.5 DESTINATION share/man/man5)
     install(FILES man/smithproxy-mitm.7 DESTINATION share/man/man7)
     install(FILES

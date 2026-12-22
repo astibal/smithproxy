@@ -41,58 +41,112 @@ inline void parse_interface_address(const std::string& value, InterfaceRoleRule&
     rule.if_address = value;
 }
 
-inline void parse_interface_selectors(const libconfig::Setting& match, InterfaceRoleRule& rule) {
-    if(match.getLength() == 0) {
-        throw std::invalid_argument("interface match cannot be empty");
-    }
+// Add an explicitly empty rule. It remains inert while an administrator fills
+// its fields through the ordinary ordered-list CLI workflow.
+inline bool add_interface_role_template(libconfig::Setting& list) {
+    using Setting = libconfig::Setting;
+    if(list.getType() != Setting::TypeList) return false;
 
-    for(int i = 0; i < match.getLength(); ++i) {
-        const auto& field = match[i];
-        const std::string name = field.getName();
-        if(field.getType() != libconfig::Setting::TypeString) {
-            throw std::invalid_argument("interface selector must be a string");
-        }
-
-        const std::string value = static_cast<const char*>(field);
-        if(value.empty()) {
-            throw std::invalid_argument("interface selector cannot be empty");
-        }
-
-        if(name == "if_name") {
-            rule.if_name = value;
-        }
-        else if(name == "if_address") {
-            parse_interface_address(value, rule);
-        }
-        else {
-            throw std::invalid_argument("unknown interface selector: " + name);
-        }
-    }
+    auto& item = list.add(Setting::TypeGroup);
+    item.add("description", Setting::TypeString) = "";
+    item.add("match_type", Setting::TypeString) = "";
+    item.add("match", Setting::TypeString) = "";
+    item.add("role", Setting::TypeString) = "";
+    return true;
 }
 
 inline InterfaceRoleRule parse_interface_role(const libconfig::Setting& item) {
     using Setting = libconfig::Setting;
-    if(item.getType() != Setting::TypeGroup ||
-       !item.exists("match") || !item.exists("role") ||
-       item["match"].getType() != Setting::TypeGroup ||
-       item["role"].getType() != Setting::TypeString) {
-        throw std::invalid_argument("interface rule requires match group and role string");
+    if(item.getType() != Setting::TypeGroup) {
+        throw std::invalid_argument("interface rule must be a group");
+    }
+
+    const bool legacy_format = item.exists("match") &&
+                               item["match"].getType() == Setting::TypeGroup;
+
+    if(legacy_format) {
+        for(int i = 0; i < item.getLength(); ++i) {
+            const std::string name = item[i].getName();
+            if(name != "match" && name != "role") {
+                throw std::invalid_argument("unknown legacy interface rule field: " + name);
+            }
+        }
+
+        InterfaceRoleRule rule;
+        item.lookupValue("role", rule.role);
+
+        const auto& match = item["match"];
+        for(int i = 0; i < match.getLength(); ++i) {
+            const std::string name = match[i].getName();
+            if(name != "if_name" && name != "if_address") {
+                throw std::invalid_argument("unknown legacy interface selector: " + name);
+            }
+            if(match[i].getType() != Setting::TypeString) {
+                throw std::invalid_argument("legacy interface selectors must be strings");
+            }
+        }
+
+        match.lookupValue("if_name", rule.if_name);
+        std::string address;
+        match.lookupValue("if_address", address);
+        if(!address.empty()) {
+            detail::parse_interface_address(address, rule);
+        }
+
+        const bool has_name = !rule.if_name.empty();
+        const bool has_address = !rule.if_address.empty();
+        if(rule.role.empty() || (!has_name && !has_address)) {
+            throw std::invalid_argument("legacy interface rule requires a selector and role");
+        }
+        rule.legacy_combined_match = has_name && has_address;
+        rule.active = true;
+
+        if(!rule.legacy_combined_match) {
+            rule.match_type = has_name ? "if_name" : has_address ? "if_address" : "";
+            rule.match = has_name ? rule.if_name : rule.if_address;
+        }
+        return rule;
     }
 
     for(int i = 0; i < item.getLength(); ++i) {
         const std::string name = item[i].getName();
-        if(name != "match" && name != "role") {
+        const bool known_field = name == "description" ||
+                                 name == "match_type" ||
+                                 name == "match" ||
+                                 name == "role";
+        if(!known_field) {
             throw std::invalid_argument("unknown interface rule field: " + name);
+        }
+        if(item[i].getType() != Setting::TypeString) {
+            throw std::invalid_argument("interface rule fields must be strings");
         }
     }
 
     InterfaceRoleRule rule;
-    rule.role = static_cast<const char*>(item["role"]);
-    if(rule.role.empty()) {
-        throw std::invalid_argument("interface role cannot be empty");
+    item.lookupValue("description", rule.description);
+    item.lookupValue("match_type", rule.match_type);
+    item.lookupValue("match", rule.match);
+    item.lookupValue("role", rule.role);
+
+    const bool known_match_type = rule.match_type.empty() ||
+                                  rule.match_type == "if_name" ||
+                                  rule.match_type == "if_address";
+    if(!known_match_type) {
+        throw std::invalid_argument("unknown interface match type: " + rule.match_type);
     }
 
-    parse_interface_selectors(item["match"], rule);
+    const bool incomplete = rule.match_type.empty() ||
+                            rule.match.empty() ||
+                            rule.role.empty();
+    if(incomplete) return rule;
+
+    if(rule.match_type == "if_name") {
+        rule.if_name = rule.match;
+    }
+    else if(rule.match_type == "if_address") {
+        parse_interface_address(rule.match, rule);
+    }
+    rule.active = true;
     return rule;
 }
 
@@ -122,13 +176,16 @@ inline void save_interface_roles(libconfig::Setting& settings, const std::vector
     auto& list = settings.add("interfaces", Setting::TypeList);
     for(const auto& rule : rules) {
         auto& item = list.add(Setting::TypeGroup);
-        auto& match = item.add("match", Setting::TypeGroup);
-        if(!rule.if_name.empty()) {
+        if(rule.legacy_combined_match) {
+            auto& match = item.add("match", Setting::TypeGroup);
             match.add("if_name", Setting::TypeString) = rule.if_name;
-        }
-        if(!rule.if_address.empty()) {
             match.add("if_address", Setting::TypeString) = rule.if_address;
+            item.add("role", Setting::TypeString) = rule.role;
+            continue;
         }
+        item.add("description", Setting::TypeString) = rule.description;
+        item.add("match_type", Setting::TypeString) = rule.match_type;
+        item.add("match", Setting::TypeString) = rule.match;
         item.add("role", Setting::TypeString) = rule.role;
     }
 }

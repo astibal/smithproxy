@@ -904,6 +904,7 @@ bool sx::net::InterfaceSnapshot::all_interfaces_have_roles() const noexcept {
 void sx::net::InterfaceSnapshot::assign_roles(const std::vector<InterfaceRoleRule>& rules) {
     for(auto& interface : interfaces) {
         for(const auto& rule : rules) {
+            if(!rule.active) continue;
             if(!rule.if_name.empty() && rule.if_name != interface.name) continue;
             if(!rule.if_address.empty()) {
                 bool found = false;

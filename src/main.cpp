@@ -58,6 +58,7 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <ostream>
@@ -77,17 +78,22 @@
 #include <display.hpp>
 
 #include <main.hpp>
+#include <status_build_info.hpp>
 
 #include <libconfig.h++>
 
-#include <service/cfgapi/cfgapi.hpp>
+#include <service/auth/external_authentication.hpp>
+#include <service/admin/admin_recovery_command.hpp>
+#include <service/cli/local_console.hpp>
 #include <service/cfgapi/cfg_pack.hpp>
+#include <service/cfgapi/cfgapi.hpp>
 #include <utils/tenants.hpp>
 #include <service/daemon.hpp>
 #include <service/privileged_file.hpp>
 #include <service/network_context.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
+#include <service/cli/ssh_identity.hpp>
 #include <service/api/api_broker.hpp>
 #include <service/auth/broker_client.hpp>
 #include <service/webhook/webhook_broker.hpp>
@@ -107,31 +113,58 @@ std::atomic<bool> gre_broker_failed{false};
 std::atomic<bool> cli_broker_failed{false};
 std::atomic<bool> api_broker_failed{false};
 
+struct ProcessIdentity {
+    uid_t uid{};
+    gid_t gid{};
+};
+
+// Resolve the account that will own and be allowed to use local runtime sockets.
+std::optional<ProcessIdentity> lookup_process_identity(const std::string& user) {
+    long buffer_size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if(buffer_size < 0) buffer_size = 16384;
+
+    std::vector<char> buffer(static_cast<size_t>(buffer_size));
+    passwd entry {};
+    passwd* result = nullptr;
+    const int lookup_result = getpwnam_r(
+        user.c_str(), &entry, buffer.data(), buffer.size(), &result);
+    if(lookup_result != 0 || result == nullptr) {
+        errno = lookup_result != 0 ? lookup_result : ENOENT;
+        return std::nullopt;
+    }
+    return ProcessIdentity{entry.pw_uid, entry.pw_gid};
+}
+
+// Prepare the local authentication endpoint before Core drops privileges.
+// The runtime owner must be able to create and later replace its Unix socket.
+bool prepare_admin_auth_directory(
+    const std::optional<std::string>& run_as,
+    const std::filesystem::path& socket_path) {
+    ProcessIdentity owner{::geteuid(), ::getegid()};
+    if(run_as) {
+        const auto identity = lookup_process_identity(*run_as);
+        if(!identity) return false;
+        owner = *identity;
+    }
+    return sx::auth::prepare_admin_auth_socket_directory(
+        socket_path, owner.uid, owner.gid);
+}
+
 int drop_process_identity(const std::string& run_as) {
     if(geteuid() != 0) {
         errno = EPERM;
         return -1;
     }
 
-    long buffer_size = sysconf(_SC_GETPW_R_SIZE_MAX);
-    if(buffer_size < 0) {
-        buffer_size = 16384;
-    }
-    std::vector<char> buffer(static_cast<size_t>(buffer_size));
-    passwd entry{};
-    passwd* result = nullptr;
-    const int lookup_rc = getpwnam_r(run_as.c_str(), &entry, buffer.data(), buffer.size(), &result);
-    if(lookup_rc != 0 || result == nullptr) {
-        errno = lookup_rc != 0 ? lookup_rc : ENOENT;
-        return -1;
-    }
-    if(entry.pw_uid == 0) {
+    const auto identity = lookup_process_identity(run_as);
+    if(!identity) return -1;
+    if(identity->uid == 0) {
         errno = EINVAL;
         return -1;
     }
 
     try {
-        CfgFactory::get()->transfer_runtime_owner(entry.pw_uid, entry.pw_gid);
+        CfgFactory::get()->transfer_runtime_owner(identity->uid, identity->gid);
     }
     catch(const std::exception& error) {
         DaemonFactory::instance()->get_log().fat(
@@ -140,17 +173,37 @@ int drop_process_identity(const std::string& run_as) {
         return -1;
     }
 
-    if(initgroups(entry.pw_name, entry.pw_gid) != 0 ||
-       setgid(entry.pw_gid) != 0 ||
-       setuid(entry.pw_uid) != 0) {
+    if(initgroups(run_as.c_str(), identity->gid) != 0 ||
+       setgid(identity->gid) != 0 ||
+       setuid(identity->uid) != 0) {
         return -1;
     }
-    if(geteuid() != entry.pw_uid || getegid() != entry.pw_gid) {
+    if(geteuid() != identity->uid || getegid() != identity->gid) {
         errno = EPERM;
         return -1;
     }
 
     return 0;
+}
+
+std::string cli_socket_path(const unsigned int tenant_index) {
+    if(::geteuid() == 0) {
+        return sx::comm::cli::local_console_paths(tenant_index).cli_socket.string();
+    }
+
+    // Preserve the per-user fallback for directly unprivileged launches.
+    const std::string prefix = "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
+    if(tenant_index != 0U) {
+        return prefix + "-tenant-" + std::to_string(tenant_index) + ".sock";
+    }
+    return prefix + ".sock";
+}
+
+// Reject paths that cannot be represented safely by a filesystem Unix socket.
+bool valid_unix_socket_path(const std::string& path) {
+    return !path.empty() && path.front() == '/' &&
+        path.size() < sizeof(sockaddr_un::sun_path) &&
+        path.find_first_of("\r\n") == std::string::npos;
 }
 
 std::optional<std::string> resolve_run_as(const std::optional<std::string>& command_line_user) {
@@ -162,14 +215,158 @@ std::optional<std::string> resolve_run_as(const std::optional<std::string>& comm
     return std::nullopt;
 }
 
+struct AdminHostKeyResult {
+    std::optional<std::string> content;
+    std::string error;
+    bool created = false;
+};
+
+// Load the stable SSH server identity or publish it once through the same
+// Core-owned CFtar transaction boundary as every other managed resource.
+AdminHostKeyResult load_or_create_admin_host_key(const std::shared_ptr<CfgFactory>& config) {
+    try {
+        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
+        if(resource.is_native()) return {resource.content(), {}, false};
+    }
+    catch(const std::exception&) {
+        // A missing key is the expected first-start condition.
+    }
+
+    auto generated = sx::comm::cli::generate_admin_host_key();
+    if(!generated) {
+        return {{}, "Ed25519 key generation failed", false};
+    }
+
+    const auto write = CfgFactory::create_archive_resource_if_missing(
+        sx::comm::cli::admin_host_key, std::move(*generated));
+    if(!write.ok()) {
+        const auto detail = write.detail.empty()
+            ? "native configuration archive publication failed"
+            : write.detail;
+        return {{}, detail, false};
+    }
+
+    try {
+        const auto resource = config->resolve_resource(sx::comm::cli::admin_host_key, "");
+        if(resource.is_native()) return {resource.content(), {}, true};
+    }
+    catch(const std::exception& error) {
+        return {{}, error.what(), false};
+    }
+    return {{}, "published host key is not a native resource", false};
+}
+
+// Optional administrative SSH must never prevent the proxy data plane from
+// starting. Keep both the persistent event and foreground startup output clear.
+int start_cli_without_ssh(sx::comm::cli::BrokerConfig local,
+                          const std::string& reason) {
+    DaemonFactory::instance()->get_log().err(
+        "administrative SSH disabled: %s", reason.c_str());
+    Log::get()->events().insert(
+        WAR,
+        "Administrative SSH did not start: %s; the proxy continues without SSH administration",
+        reason.c_str());
+    std::cerr << "Warning: proxy started without administrative SSH: "
+              << reason << '.' << std::endl;
+    return sx::comm::cli::start_internal_broker(std::move(local));
+}
+
+int prepare_cli_transport(const std::optional<std::string>& external_path,
+                          const std::optional<std::string>& run_as,
+                          const std::optional<std::string>& public_socket,
+                          const std::filesystem::path& admin_auth_socket) {
+    if(external_path) {
+        return sx::comm::cli::prepare_external_ingress(*external_path);
+    }
+
+    const auto config = CfgFactory::get();
+
+    sx::comm::cli::BrokerConfig local;
+
+    const auto identity = run_as
+        ? lookup_process_identity(*run_as)
+        : std::optional<ProcessIdentity>{ProcessIdentity{::geteuid(), ::getegid()}};
+    if(!identity) {
+        DaemonFactory::instance()->get_log().fat(
+            "cannot resolve CLI broker identity: %s", string_error().c_str());
+        return -1;
+    }
+
+    local.unix_socket_path = public_socket.value_or(
+        cli_socket_path(config->tenant_index));
+    local.allowed_unix_uids = {0, identity->uid};
+    local.unix_socket_owner = identity->uid;
+    local.unix_socket_group = identity->gid;
+    local.tcp_enabled = false;
+    local.filesystem_admitted_unix_peers = true;
+
+    if(!config->cli_ssh_enabled) {
+        return sx::comm::cli::start_internal_broker(std::move(local));
+    }
+
+    // SSH has its own base port and tenant offset.
+    auto ssh = config->cli_ssh;
+    ssh.tenant_index = config->tenant_index;
+    ssh.cli_socket_path = local.unix_socket_path;
+    ssh.auth_socket_uid = identity->uid;
+    ssh.auth_socket_path = admin_auth_socket.string();
+
+    const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
+    const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;
+    if(!port_valid) {
+        DaemonFactory::instance()->get_log().fat("invalid SSH CLI base port plus tenant offset");
+        errno = EINVAL;
+        return -1;
+    }
+
+    auto host_key = load_or_create_admin_host_key(config);
+    if(!host_key.content) {
+        return start_cli_without_ssh(std::move(local), host_key.error);
+    }
+    if(!sx::comm::cli::valid_admin_host_key(*host_key.content)) {
+        return start_cli_without_ssh(
+            std::move(local),
+            "the configured host key is not a valid Ed25519 private key");
+    }
+    if(host_key.created) {
+        DaemonFactory::instance()->get_log().noti(
+            "generated and stored the administrative SSH Ed25519 host key");
+        Log::get()->events().insert(
+            NOT, "Administrative SSH host key generated on first SSH startup");
+    }
+
+    ssh.host_key_pem = std::move(*host_key.content);
+
+    return sx::comm::cli::start_internal_broker(std::move(local), &ssh);
+}
+
 int prepare_privilege_separation(DaemonFactory& daemon, const std::string& config_file,
                                  const std::optional<std::string>& run_as,
                                  const std::optional<std::string>& comm_gre,
                                  const std::optional<std::string>& comm_cli,
                                  const std::optional<std::string>& comm_api,
                                  const std::optional<std::string>& comm_webhook,
-                                 const std::optional<std::string>& comm_sift) {
+                                 const std::optional<std::string>& comm_sift,
+                                 const std::optional<std::string>& public_cli_socket,
+                                 const std::filesystem::path& admin_auth_socket) {
     auto const& log = DaemonFactory::instance()->get_log();
+
+    // An override of only the auth endpoint must not leave the default
+    // CLI directory missing. Never change permissions on a custom CLI parent.
+    const auto defaults = sx::comm::cli::local_console_paths(CfgFactory::get()->tenant_index);
+    const bool uses_default_cli = ::geteuid() == 0 && !comm_cli && !public_cli_socket;
+    const bool separate_directory = admin_auth_socket.parent_path() != defaults.cli_socket.parent_path();
+    if(uses_default_cli && separate_directory &&
+       !prepare_admin_auth_directory(run_as, defaults.cli_socket)) {
+        log.err("cannot prepare CLI socket directory: %s", string_error().c_str());
+        return -1;
+    }
+
+    if(!prepare_admin_auth_directory(run_as, admin_auth_socket)) {
+        log.war(
+            "cannot prepare administrator authentication socket directory: %s",
+            string_error().c_str());
+    }
 
     if(sx::privsep::files::start_local_helper({config_file, daemon.pid_file}) != 0) {
         _fat("cannot start privileged file helper: %s", string_error().c_str());
@@ -196,19 +393,19 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    const int cli_result = comm_cli
-        ? sx::comm::cli::prepare_external_ingress(*comm_cli)
-        : sx::comm::cli::start_internal_broker(
-            static_cast<std::uint16_t>(CfgFactory::get()->cli_port
-                                       + CfgFactory::get()->tenant_index));
+    const int cli_result = prepare_cli_transport(
+        comm_cli, run_as, public_cli_socket, admin_auth_socket);
     if(cli_result != 0) {
-        _fat("cannot initialize CLI broker: %s", string_error().c_str());
+        _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
         sx::privsep::files::stop_local_helper();
         return -1;
     }
 
-    if(CfgFactory::get()->accept_api && sx::webserver::HttpSessions::has_api_keys()) {
+    // The broker must remain available for a credential that Core creates or
+    // rotates after startup. Until a key is published every request still
+    // fails authentication in HttpSessions.
+    if(CfgFactory::get()->http_api_enabled()) {
         const std::string api_address = sx::webserver::HttpSessions::loopback_only
             ? "127.0.0.1"
             : (sx::webserver::HttpSessions::bind_address.empty()
@@ -299,7 +496,7 @@ void prepare_queue_logger(loglevel const& lev) {
     }
 
     Log::get()->level(lev);
-    CfgFactory::get()->log_version(false);  // don't delay, but display warning
+    CfgFactory::get()->log_version();
 }
 
 
@@ -436,6 +633,8 @@ void print_stats() {
 
 void do_cleanup() {
 
+    sx::auth::stop_external_authentication();
+
     // this proven to be better idea than cleanup after exit() call
     CfgFactory::get()->cleanup();
 
@@ -472,12 +671,6 @@ std::optional<sx::cfg::vec_tenants> load_tenant_config() {
 bool prepare_tenanting(bool is_custom_file) {
 
     auto const& log = DaemonFactory::instance()->get_log();
-
-    std::string config_file_tenant = "/etc/smithproxy/smithproxy.%s.cfg";
-    if(is_custom_file) {
-        // if user supplied config file, we will obey instructions (it's already set in factory)
-        config_file_tenant = CfgFactory::get()->config_file;
-    }
 
     auto revert = [] {
         CfgFactory::get()->tenant_name = "default";
@@ -521,14 +714,27 @@ bool prepare_tenanting(bool is_custom_file) {
              CfgFactory::get()->tenant_index);
 
 
-        std::string tenant_cfg = string_format(config_file_tenant.c_str(), CfgFactory::get()->tenant_name.c_str());
-
-        struct stat s{};
-        if (stat(tenant_cfg.c_str(),&s) == 0) {
-            _war("Tenant config: %s",tenant_cfg.c_str());
-            CfgFactory::get()->config_file = tenant_cfg;
-        } else {
-            _war("Tenant config: using default",tenant_cfg.c_str());
+        // Explicit -c is authoritative, including names containing '%' and
+        // archives with no legacy sibling. Otherwise select the tenant before
+        // the common archive-first loader runs.
+        if(!is_custom_file) {
+            const auto tenant_cfg = "/etc/smithproxy/smithproxy." +
+                                    CfgFactory::get()->tenant_name + ".cfg";
+            const auto present = [](const std::string& path) {
+                struct stat state {};
+                // Dangling symlinks and inspection errors must not revive the
+                // default configuration instead of the selected tenant.
+                return ::lstat(path.c_str(), &state) == 0 || errno != ENOENT;
+            };
+            const bool tenant_source = present(tenant_cfg) ||
+                present(sx::cfg::CfgArchive::native_path_for(tenant_cfg));
+            const bool previously_migrated = present(tenant_cfg + ".old");
+            if(tenant_source || previously_migrated) {
+                CfgFactory::get()->config_file = tenant_cfg;
+                _war("Tenant config: %s", tenant_cfg.c_str());
+            } else {
+                _war("Tenant config: using shared default");
+            }
         }
 
         this_daemon->set_tenant("smithproxy", CfgFactory::get()->tenant_name);
@@ -572,7 +778,7 @@ bool raise_limits() {
 void print_help() {
 
     std::cerr << std::endl;
-    std::cerr << "Smithproxy " << SMITH_VERSION << " - copyleft astib@mag0.net" << std::endl;
+    std::cerr << "Smithproxy " << sx::status_build::smithproxy_version << " - copyleft astib@mag0.net" << std::endl;
     std::cerr << std::endl;
     std::cerr << "  Tenant settings (optional):" << std::endl;
     std::cerr << std::endl;
@@ -590,7 +796,18 @@ void print_help() {
     std::cerr << "    --config-file, -c <filename> :  specify/override configuration file" << std::endl;
     std::cerr << "    --config-check-only, -o      :  perform configuration file check" << std::endl;
     std::cerr << "    --no-pidfile                 :  disable PID file management (for service managers)" << std::endl;
+    std::cerr << "    --no-gui                     :  disable GUI credentials and administrator entry points" << std::endl;
+    std::cerr << "    --no-api                     :  disable the complete HTTP API listener" << std::endl;
+    std::cerr << "    --admin-recovery            :  interactively recover local administrator access (root only)" << std::endl;
     std::cerr << "    --run-as <user>              :  drop core identity after starting privileged helper" << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "  Advanced deployment overrides:" << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "    You normally do not need these options." << std::endl;
+    std::cerr << "    They are intended only for highly customized installations." << std::endl;
+    std::cerr << std::endl;
+    std::cerr << "    --admin-auth-socket <path>   :  override the administrator authentication socket path" << std::endl;
+    std::cerr << "    --cli-socket <path>          :  override the public CLI Unix socket path" << std::endl;
     std::cerr << "    --comm-gre <path>            :  use an external GRE comm broker" << std::endl;
     std::cerr << "    --comm-cli <path>            :  use an external CLI comm broker" << std::endl;
     std::cerr << "    --comm-api <path>            :  use an external API comm broker" << std::endl;
@@ -649,6 +866,11 @@ int main(int argc, char *argv[]) {
     constexpr int option_comm_sift = 1005;
     constexpr int option_no_pidfile = 1006;
     constexpr int option_comm_auth = 1007;
+    constexpr int option_no_gui = 1008;
+    constexpr int option_no_api = 1009;
+    constexpr int option_cli_socket = 1012;
+    constexpr int option_admin_auth_socket = 1013;
+    constexpr int option_admin_recovery = 1014;
     static struct option long_options[] =
             {
                     /* These options set a flag. */
@@ -669,6 +891,11 @@ int main(int argc, char *argv[]) {
                     {"comm-webhook", required_argument, nullptr, option_comm_webhook},
                     {"comm-sift", required_argument, nullptr, option_comm_sift},
                     {"comm-auth", required_argument, nullptr, option_comm_auth},
+                    {"no-gui", no_argument, nullptr, option_no_gui},
+                    {"no-api", no_argument, nullptr, option_no_api},
+                    {"admin-auth-socket", required_argument, nullptr, option_admin_auth_socket},
+                    {"cli-socket", required_argument, nullptr, option_cli_socket},
+                    {"admin-recovery", no_argument, nullptr, option_admin_recovery},
 
                     // multi-tenancy support: listening ports will be shifted by number 'i', while 't' controls logging, pidfile, etc.
                     // both, or none of them have to be set
@@ -693,6 +920,11 @@ int main(int argc, char *argv[]) {
     std::optional<std::string> command_line_comm_api;
     std::optional<std::string> command_line_comm_webhook;
     std::optional<std::string> command_line_comm_sift;
+    std::optional<std::string> command_line_admin_auth_socket;
+    std::optional<std::string> command_line_cli_socket;
+    bool admin_recovery_requested = false;
+    std::size_t parsed_option_count = 0;
+    std::size_t admin_recovery_option_count = 0;
 
     while(true) {
     /* getopt_long stores the option index here. */
@@ -701,6 +933,7 @@ int main(int argc, char *argv[]) {
         int c = getopt_long (argc, argv, "hvoc:t:D",
                         long_options, &option_index);
         if (c < 0) break;
+        ++parsed_option_count;
 
 
         switch(c) {
@@ -708,6 +941,7 @@ int main(int argc, char *argv[]) {
                 break;
                 
             case 'c':
+                ++admin_recovery_option_count;
                 CfgFactory::get()->config_file = std::string(optarg);
                 is_custom_config_file = true;
                 break;      
@@ -730,7 +964,7 @@ int main(int argc, char *argv[]) {
                 return EXIT_SUCCESS;
                 
             case 'v':
-                std::cout << SMITH_VERSION << "+" << SOCLE_VERSION << std::endl;
+                std::cout << sx::status_build::smithproxy_version << " (socle " << sx::status_build::socle_commit << ")" << std::endl;
                 return EXIT_SUCCESS;
 
             case option_run_as:
@@ -743,6 +977,32 @@ int main(int argc, char *argv[]) {
 
             case option_no_pidfile:
                 this_daemon->pid_file_enabled = false;
+                break;
+
+            case option_no_gui:
+                CfgFactory::get()->gui_enabled = false;
+                break;
+
+            case option_no_api:
+                CfgFactory::get()->api_enabled = false;
+                break;
+
+            case option_cli_socket:
+                if(optarg == nullptr || !valid_unix_socket_path(optarg)) {
+                    std::cerr << "--cli-socket requires a bounded absolute Unix socket path"
+                              << std::endl;
+                    return EXIT_FAILURE;
+                }
+                command_line_cli_socket = optarg;
+                break;
+
+            case option_admin_auth_socket:
+                if(optarg == nullptr || !valid_unix_socket_path(optarg)) {
+                    std::cerr << "--admin-auth-socket requires a bounded absolute Unix socket path"
+                              << std::endl;
+                    return EXIT_FAILURE;
+                }
+                command_line_admin_auth_socket = optarg;
                 break;
 
             case option_comm_gre:
@@ -793,12 +1053,36 @@ int main(int argc, char *argv[]) {
                 }
                 command_line_comm_sift = optarg;
                 break;
+
+            case option_admin_recovery:
+                ++admin_recovery_option_count;
+                admin_recovery_requested = true;
+                break;
                 
                 
             default:
                 std::cerr << "unknown option: '" << (char)c << "'"<< std::endl;
                 return EXIT_FAILURE;
         }
+    }
+
+    if(admin_recovery_requested) {
+        const bool trailing_arguments = optind != argc;
+        const bool only_recovery_options =
+            parsed_option_count == admin_recovery_option_count;
+        if(!only_recovery_options || trailing_arguments) {
+            std::cerr << "--admin-recovery may be combined only with --config-file"
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+        const auto selected_path = CfgFactory::get()->config_file;
+        const bool native_path =
+            std::filesystem::path(selected_path).extension() == ".cftar";
+        std::string archive_path = selected_path;
+        if(!native_path) {
+            archive_path = sx::cfg::CfgArchive::native_path_for(selected_path);
+        }
+        return sx::admin::run_admin_recovery_command(archive_path);
     }
 
     // set synchronous logger for the beginning
@@ -858,7 +1142,7 @@ int main(int argc, char *argv[]) {
         if(selected_archive) {
             archive_paths.explicit_archive = selected_config;
         }
-        auto source = sx::cfg::CfgArchive::open(std::move(archive_paths));
+        auto source = sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths));
         migrate_legacy = !source.is_cftar();
         CONFIG_LOADED = SmithProxy::instance().load_config(std::move(source));
     }
@@ -886,11 +1170,24 @@ int main(int argc, char *argv[]) {
         bool migrated_to_cftar = false;
         if(migrate_legacy && !CfgFactory::get()->config_file_check_only) {
             try {
+                auto migration_startup = sx::cfg::CfgArchive::startup_path_for(
+                    CfgFactory::get()->config_file);
+                const auto conventional_tenant_config = "/etc/smithproxy/smithproxy." +
+                    CfgFactory::get()->tenant_name + ".cfg";
+                if(CfgFactory::get()->config_file == conventional_tenant_config) {
+                    struct stat state {};
+                    const bool missing_tenant_startup =
+                        ::lstat(migration_startup.c_str(), &state) != 0 && errno == ENOENT;
+                    // Legacy sx_network used the shared startup script for
+                    // tenants. Carry it into their archive instead of an empty entry.
+                    if(missing_tenant_startup) {
+                        migration_startup = "/etc/smithproxy/smithproxy.startup.cfg";
+                    }
+                }
                 sx::cfg::CfgPack::Migration migration {
                     {
                         CfgFactory::get()->config_file,
-                        sx::cfg::CfgArchive::startup_path_for(
-                            CfgFactory::get()->config_file),
+                        migration_startup,
                         legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
                         {},
                         true,
@@ -939,7 +1236,7 @@ int main(int argc, char *argv[]) {
                         "pki/trust/directory", trust_path, false});
                 }
 
-                const bool created = sx::cfg::CfgPack::migrate(migration);
+                const bool created = sx::cfg::CfgPack::migrate(sx::cfg::smithproxy_schema(), migration);
                 _not("native configuration archive %s",
                      created ? "created" : "accepted after concurrent creation");
 
@@ -949,7 +1246,7 @@ int main(int argc, char *argv[]) {
                     std::nullopt,
                 };
                 CONFIG_LOADED = SmithProxy::instance().load_config(
-                    sx::cfg::CfgArchive::open(std::move(archive_paths)), true);
+                    sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths)), true);
                 migrated_to_cftar = CONFIG_LOADED;
                 if(!CONFIG_LOADED) {
                     _cri("new native configuration archive FAILED to load");
@@ -981,7 +1278,6 @@ int main(int argc, char *argv[]) {
         log.event(ERR,
             "Privileged configuration archive API key rejected: expected 32-256 bytes");
     }
-
     // Prove that required native runtime resources load before retiring any
     // legacy input. Check-only mode performs the same validation without writes.
     if(CONFIG_LOADED && CfgFactory::get()->using_native_archive()) {
@@ -1024,8 +1320,7 @@ int main(int argc, char *argv[]) {
        CfgFactory::get()->using_native_archive() &&
        CfgFactory::get()->config_file == "/etc/smithproxy/smithproxy.cftar") {
         try {
-            const auto retired = sx::cfg::CfgPack::retire_legacy_tree(
-                "/etc/smithproxy", "smithproxy.cftar",
+            const auto retired = sx::cfg::CfgPack::retire_smithproxy_legacy_tree(sx::cfg::smithproxy_schema(), "/etc/smithproxy", "smithproxy.cftar",
                 "smithproxy.pre-cftar.tar");
             if(retired.backup_created || retired.files_removed != 0) {
                 _not("legacy configuration retired: backup=%s files=%zu",
@@ -1092,6 +1387,23 @@ int main(int argc, char *argv[]) {
     }
     catch(std::exception const& error) {
         _fat("Failed to initialize configuration history: %s", error.what());
+        CfgFactory::get()->cleanup();
+        return EXIT_FAILURE;
+    }
+
+    try {
+        const bool admin_created = CfgFactory::ensure_admin_config();
+        if(admin_created) {
+            _not("created initial admin configuration");
+            log.event(
+                NOT,
+                "Initial admin account created; set its password at first login");
+        }
+    }
+    catch(const std::exception& error) {
+        _fat("Failed to prepare admin configuration: %s", error.what());
+        std::cerr << "Failed to prepare admin configuration: "
+                  << error.what() << std::endl;
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
     }
@@ -1168,6 +1480,13 @@ int main(int argc, char *argv[]) {
             CRI, "internal CLI broker terminated unexpectedly; shutting down Smithproxy");
         SmithProxy::instance().terminate_flag = true;
     });
+    sx::comm::cli::set_ssh_ban_event_handler(
+        [](const sx::comm::stream::SshBanEvent& event) {
+            Log::get()->events().insert(
+                WAR,
+                "administrative SSH source %s banned for 180 seconds: %s",
+                event.address.c_str(), event.reason.c_str());
+        });
     sx::comm::api::set_internal_failure_handler([] {
         api_broker_failed.store(true, std::memory_order_relaxed);
         Log::get()->events().insert(
@@ -1176,6 +1495,10 @@ int main(int argc, char *argv[]) {
     });
 
     const auto run_as = resolve_run_as(command_line_run_as);
+    const auto admin_auth_socket = std::filesystem::path(
+        command_line_admin_auth_socket.value_or(
+            sx::auth::admin_auth_socket_path(
+                CfgFactory::get()->tenant_index).string()));
     if(command_line_comm_webhook
        && CfgFactory::get()->settings_webhook.sift
        && !command_line_comm_sift) {
@@ -1188,7 +1511,8 @@ int main(int argc, char *argv[]) {
     if(prepare_privilege_separation(*this_daemon, CfgFactory::get()->config_file, run_as,
                                     command_line_comm_gre, command_line_comm_cli,
                                     command_line_comm_api, command_line_comm_webhook,
-                                    command_line_comm_sift) != 0) {
+                                    command_line_comm_sift, command_line_cli_socket,
+                                    admin_auth_socket) != 0) {
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
     }
@@ -1220,10 +1544,14 @@ int main(int argc, char *argv[]) {
         return std::string(hostname.data());
     }();
 
+    sx::auth::manage_external_authentication(
+        CfgFactory::get()->gui_enabled && CfgFactory::get()->api_enabled,
+        admin_auth_socket);
+
     // create utility threads
     SmithProxy::instance().create_log_writer_thread();
 
-    Log::get()->events().insert(INF, "Smithproxy %s%s starting", SMITH_VERSION, SMITH_DEVEL > 0 ? "-dev" : "");
+    Log::get()->events().insert(INF, "Smithproxy %s starting", sx::status_build::smithproxy_version);
 
     auto& network_context = sx::net::NetworkCtx::instance();
     network_context.set_event_sink([](bool warning, const std::string& message) {
@@ -1243,13 +1571,11 @@ int main(int argc, char *argv[]) {
     SmithProxy::instance().create_dns_thread();
 
     auto start_api = [&]() {
-        if (CfgFactory::get()->accept_api) {
-
-            if (sx::webserver::HttpSessions::has_api_keys()) {
-                SmithProxy::instance().create_api_thread();
-            } else {
-                Log::get()->events().insert(ERR, "cannot start API server: key not set");
-            }
+        if(CfgFactory::get()->http_api_enabled()) {
+            // The listener may safely precede its runtime credential. Until
+            // Core publishes one, every authenticated endpoint rejects the
+            // request; a later credential file therefore needs no restart.
+            SmithProxy::instance().create_api_thread();
         }
     };
 
@@ -1262,7 +1588,7 @@ int main(int argc, char *argv[]) {
         SSLFactory::factory().init();
         start_api();
 
-        _dia("Smithproxy %s (socle %s) starting...", SMITH_VERSION, SOCLE_VERSION);
+        _dia("Smithproxy %s (socle %s) starting...", sx::status_build::smithproxy_version, sx::status_build::socle_commit);
         SmithProxy::instance().run();
         print_stats();
     } else {

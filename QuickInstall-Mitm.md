@@ -89,7 +89,7 @@ Please don't forget to read also final **Notes** section!
 We don't want to be intrusive. Allow connecting to everything, and don't replace content if there is a problem.   
 Also, log `SSLKEYLOG` to `/var/log/smithproxy/sslkeylog.default.log` (optional).
 ```
-configure terminal 
+configure engine
     edit tls_profiles 
         edit default 
             set allow_untrusted_issuers true
@@ -110,7 +110,7 @@ Enable and customize *global* capturing options.
 Most convenient is to use GRE and send traffic from `sx-host` to your workstation (ie. running wireshark).
 There is also an option to save files locally, but once you try remote GRE, you will not use it :) 
 ```
-configure terminal
+configure engine
     edit captures
         edit remote
             set tun_dst <replace with your workstation IP>
@@ -126,7 +126,7 @@ Content profile `default` is used in pre-installed policies.
 > >**Important note**: only policies using this content_profile will capture traffic.
 
 ```
-configure terminal
+configure engine
     edit content_profiles
         edit default
             set write_payload true

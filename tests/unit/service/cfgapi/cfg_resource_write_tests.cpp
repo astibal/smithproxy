@@ -55,11 +55,11 @@ protected:
         board.init_revision("snapshot", "startup");
         sx::cfg::CfgTar tar;
         tar.add(std::string(sx::cfg::CfgManifest::path),
-                sx::cfg::CfgManifest::canonical());
+                sx::cfg::CfgManifest::canonical(sx::cfg::smithproxy_schema()));
         tar.add("smithproxy.cfg", "settings : {};\n");
         tar.add("smithproxy.startup.cfg", "START=1\n");
         archive.source = std::make_optional(
-            sx::cfg::CfgArchive::read_archive("smithproxy.cftar", tar.write()));
+            sx::cfg::CfgArchive::read_archive(sx::cfg::smithproxy_schema(), "smithproxy.cftar", tar.write()));
     }
 
     sx::cfg::ResourceWriteResult write(
@@ -88,6 +88,255 @@ TEST_F(ResourceWriteTest, WritesAndAdoptsAResource) {
     EXPECT_TRUE(archive.restart_needed);
     EXPECT_EQ(archive.installs, 1);
     EXPECT_EQ(archive.source->resolve("templates/replacement/en/page.html", "legacy").content(), "page");
+}
+
+TEST_F(ResourceWriteTest, WritesAndAdoptsAnAuxiliaryConfiguration) {
+    const auto result = write(board.revision_current(), hash(),
+                              "gui.cfg", std::string("gui = { schema_version = 1; };\n"));
+    EXPECT_TRUE(result.ok());
+    EXPECT_TRUE(archive.restart_needed);
+    EXPECT_EQ(archive.installs, 1);
+    ASSERT_TRUE(archive.source->archive().contains("gui.cfg"));
+    EXPECT_EQ(archive.source->archive().at("gui.cfg").data,
+              "gui = { schema_version = 1; };\n");
+}
+
+TEST_F(ResourceWriteTest, TransformsTheCurrentResourceUnderTheWriteGate) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("generation=1"))
+                    .ok());
+    archive.restart_needed = false;
+
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>& current) {
+            EXPECT_EQ(current, "generation=1");
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                "generation=2",
+                {},
+            };
+        },
+        false);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.source->archive().at("gui.cfg").data, "generation=2");
+    EXPECT_EQ(archive.installs, 2);
+}
+
+TEST_F(ResourceWriteTest, RejectedTransformDoesNotPublishOrChangeTheArchive) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("unchanged"))
+                    .ok());
+    archive.restart_needed = false;
+    const auto before = archive.source->archive_payload();
+
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::reject,
+                {},
+                "invalid typed content",
+            };
+        },
+        false);
+
+    EXPECT_EQ(result.status, sx::cfg::ResourceWriteStatus::invalid_resource);
+    EXPECT_EQ(result.detail, "invalid typed content");
+    EXPECT_EQ(archive.source->archive_payload(), before);
+    EXPECT_EQ(archive.installs, 1);
+}
+
+TEST_F(ResourceWriteTest, UnchangedTransformSucceedsWithoutPublicationOrRestart) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("unchanged"))
+                    .ok());
+    archive.restart_needed = false;
+
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::unchanged,
+                {},
+                {},
+            };
+        },
+        false);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.installs, 1);
+    EXPECT_FALSE(archive.restart_needed);
+}
+
+TEST_F(ResourceWriteTest, EmptyReplacementPreservesAZeroLengthResource) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("content"))
+                    .ok());
+    archive.restart_needed = false;
+
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                std::string {},
+                {},
+            };
+        },
+        false);
+
+    EXPECT_TRUE(result.ok());
+    ASSERT_TRUE(archive.source->archive().contains("gui.cfg"));
+    EXPECT_TRUE(archive.source->archive().at("gui.cfg").data.empty());
+    EXPECT_EQ(archive.installs, 2);
+    EXPECT_TRUE(archive.restart_needed);
+}
+
+TEST_F(ResourceWriteTest, RemoveTransformRemovesTheCurrentResource) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("content"))
+                    .ok());
+    archive.restart_needed = false;
+
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::remove,
+                {},
+                {},
+            };
+        },
+        false);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_FALSE(archive.source->archive().contains("gui.cfg"));
+    EXPECT_EQ(archive.installs, 2);
+    EXPECT_TRUE(archive.restart_needed);
+}
+
+TEST_F(ResourceWriteTest, RemoveTransformOfMissingResourceIsANoOp) {
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::remove,
+                {},
+                {},
+            };
+        },
+        false);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_FALSE(archive.source->archive().contains("gui.cfg"));
+    EXPECT_EQ(archive.installs, 0);
+    EXPECT_FALSE(archive.restart_needed);
+}
+
+TEST_F(ResourceWriteTest, ReplaceTransformWithoutContentIsRejected) {
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                {},
+                {},
+            };
+        },
+        false);
+
+    EXPECT_EQ(result.status, sx::cfg::ResourceWriteStatus::invalid_resource);
+    EXPECT_EQ(archive.installs, 0);
+}
+
+TEST_F(ResourceWriteTest, RemoveTransformWithContentIsRejected) {
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::remove,
+                "unexpected",
+                {},
+            };
+        },
+        false);
+
+    EXPECT_EQ(result.status, sx::cfg::ResourceWriteStatus::invalid_resource);
+    EXPECT_EQ(archive.installs, 0);
+}
+
+TEST_F(ResourceWriteTest, UnchangedTransformWithContentIsRejected) {
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "gui.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::unchanged,
+                "unexpected",
+                {},
+            };
+        },
+        false);
+
+    EXPECT_EQ(result.status, sx::cfg::ResourceWriteStatus::invalid_resource);
+    EXPECT_EQ(archive.installs, 0);
+}
+
+TEST_F(ResourceWriteTest, DirectNullContentStillRemovesAResource) {
+    ASSERT_TRUE(write(board.revision_current(), hash(), "gui.cfg", std::string("content"))
+                    .ok());
+    archive.restart_needed = false;
+
+    const auto result = write(
+        board.revision_current(), hash(), "gui.cfg", std::nullopt);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_FALSE(archive.source->archive().contains("gui.cfg"));
+    EXPECT_EQ(archive.installs, 2);
+}
+
+TEST_F(ResourceWriteTest, ImmediateTransformPublishesWithoutRequiringRestart) {
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "admin.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                "admin = { schema_version = 1; administrators = (); };\n",
+                {},
+            };
+        },
+        false,
+        sx::cfg::ResourceActivation::immediate);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.installs, 1);
+    EXPECT_FALSE(archive.restart_needed);
+}
+
+TEST_F(ResourceWriteTest, ImmediateTransformCanComposeWithPendingStartupChange) {
+    archive.restart_needed = true;
+    sx::cfg::CfgResourceWriter writer({board, gate, mutex, archive});
+    const auto result = writer.transform(
+        board.revision_current(), hash(), "admin.cfg",
+        [](const std::optional<std::string>&) {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                "admin = { schema_version = 1; administrators = (); };\n",
+                {},
+            };
+        },
+        false,
+        sx::cfg::ResourceActivation::immediate);
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.installs, 1);
+    EXPECT_TRUE(archive.restart_needed);
 }
 
 TEST_F(ResourceWriteTest, RejectsAStaleArchiveHash) {
@@ -135,6 +384,19 @@ TEST_F(ResourceWriteTest, RejectsWriteAfterExternalArchiveReplacement) {
     EXPECT_EQ(result.status, sx::cfg::ResourceWriteStatus::write_failed);
     EXPECT_EQ(result.detail, "startup archive changed and requires restart");
     EXPECT_EQ(archive.installs, 0);
+}
+
+TEST_F(ResourceWriteTest, AcceptsUnchangedResourceWhileRestartIsPending) {
+    ASSERT_TRUE(write(board.revision_current(), hash(),
+                      "templates/replacement/en/page.html", std::string("page")).ok());
+    ASSERT_TRUE(archive.restart_needed);
+
+    const auto result = write(board.revision_current(), hash(),
+                              "templates/replacement/en/page.html", std::string("page"));
+
+    EXPECT_TRUE(result.ok());
+    EXPECT_EQ(archive.installs, 1);
+    EXPECT_TRUE(archive.restart_needed);
 }
 
 TEST_F(ResourceWriteTest, DoesNotAdoptFailedStorageWrite) {

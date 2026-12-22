@@ -39,9 +39,14 @@ struct InterfaceAddress {
 };
 
 struct InterfaceRoleRule {
+    std::string description;
+    std::string match_type;
+    std::string match;
     std::string if_name;
     std::string if_address;
     std::string role{};
+    bool legacy_combined_match = false;
+    bool active = false;
     int family = 0;
     int prefix = 0;
     std::array<std::uint8_t, 16> network{};

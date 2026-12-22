@@ -63,14 +63,21 @@
 
 #include <service/core/smithproxy.hpp>
 #include <service/core/sessionlist.hpp>
+#include <service/core/ja4_groups.hpp>
+#include <service/core/fp_reports.hpp>
 #include <service/network_context.hpp>
 #include <service/cmd/diag/diag_cmds.hpp>
+#include <service/cmd/cmdserver.hpp>
+#include <service/admin/access_revocation.hpp>
+#include <service/admin/cli_session_registry.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/tpool.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
 #include <service/api/api_broker.hpp>
+#include <service/auth/external_authentication.hpp>
+#include <service/cli/ssh_identity.hpp>
 #include <service/webhook/webhook_broker.hpp>
 #include <service/http/async_request.hpp>
 #include <service/http/webhooks.hpp>
@@ -954,7 +961,7 @@ int cli_diag_dns_cache_list(DiagCli *cli, const char *command, char *argv[], int
         auto lc_ = std::scoped_lock(DNS::get_dns_lock());
 
 
-        out << "\nDNS cache populated from traffic: \n";
+        out << "\nDNS cache for reporting (not routing): \n";
 
         for (auto const& [ key, resp ]: DNS::get_dns_cache().cache()) {
 
@@ -978,18 +985,21 @@ int cli_diag_dns_cache_stats(DiagCli *cli, const char *command, char *argv[], in
 
     std::stringstream out;
     std::size_t cache_size = 0;
+    std::size_t routing_size = 0;
     int max_size = 0;
 
     {
-        auto lc_ = std::scoped_lock(DNS::get_dns_lock());
+        auto lc_ = std::scoped_lock(DNS::get_dns_lock(), DNS::get_routing_cache().getlock());
 
         out << "\nDNS cache statistics: \n";
         cache_size = DNS::get_dns_cache().cache().size();
+        routing_size = DNS::get_routing_cache().cache().size();
         max_size = DNS::get_dns_cache().max_size();
     }
 
     out << string_format("  Current size: %5d\n", cache_size);
     out << string_format("  Maximum size: %5d\n", max_size);
+    out << string_format("  Routing size: %5d (maximum %d)\n", routing_size, max_size);
 
     cli_print(cli, "%s", out.str().c_str());
     return CLI_OK;
@@ -1002,6 +1012,7 @@ int cli_diag_dns_cache_clear(DiagCli *cli, const char *command, char *argv[], in
     {
         auto lc_ = std::scoped_lock(DNS::get_dns_lock());
         DNS::get_dns_cache().clear();
+        DNS::get_routing_cache().clear();
     }
 
     cli_print(cli,"\nDNS cache cleared.");
@@ -1322,7 +1333,17 @@ void append_stream_broker_stats(std::ostringstream& output,
            << "  completed: " << stats.completed << "\n"
            << "  relay errors: " << stats.relay_errors << "\n"
            << "  bytes to core: " << stats.bytes_to_core << "\n"
-           << "  bytes from core: " << stats.bytes_from_core;
+           << "  bytes from core: " << stats.bytes_from_core << "\n"
+           << "  exceptions.session_storage_failed: " << stats.exceptions.session_storage_failed << "\n"
+           << "  exceptions.session_worker_failed: " << stats.exceptions.session_worker_failed << "\n"
+           << "  exceptions.session_relay_failed: " << stats.exceptions.session_relay_failed << "\n"
+           << "  exceptions.ssh_worker_start_failed: " << stats.exceptions.ssh_worker_start_failed << "\n"
+           << "  exceptions.ssh_listener_failed: " << stats.exceptions.ssh_listener_failed << "\n"
+           << "  exceptions.plain_listener_failed: " << stats.exceptions.plain_listener_failed << "\n"
+           << "  exceptions.broker_monitor_failed: " << stats.exceptions.broker_monitor_failed << "\n"
+           << "  exceptions.stats_snapshot_failed: " << stats.exceptions.stats_snapshot_failed << "\n"
+           << "  exceptions.ssh_authentication_failed: " << stats.exceptions.ssh_authentication_failed << "\n"
+           << "  exceptions.ssh_session_failed: " << stats.exceptions.ssh_session_failed;
 }
 
 int cli_diag_sys_cli_stats(DiagCli* cli, const char* command,
@@ -1340,6 +1361,269 @@ int cli_diag_sys_cli_stats(DiagCli* cli, const char* command,
         append_stream_broker_stats(output, sx::comm::cli::stats());
     }
     cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+const char* yes_no(const bool value) {
+    return value ? "yes" : "no";
+}
+
+// Render one credential worker without exposing either accepted generation.
+void append_runtime_credential_diagnostics(
+    std::ostringstream& output,
+    const char* name,
+    const sx::auth::RuntimeCredentialDiagnostics& diagnostics) {
+    output << name << ":\n"
+           << "  enabled: " << yes_no(diagnostics.enabled) << "\n"
+           << "  worker running: " << yes_no(diagnostics.worker_running) << "\n"
+           << "  current path: " << diagnostics.current_path.string() << "\n"
+           << "  current generation present: "
+           << yes_no(diagnostics.current_present) << "\n"
+           << "  previous path: " << diagnostics.previous_path.string() << "\n"
+           << "  previous generation present: "
+           << yes_no(diagnostics.previous_present) << "\n";
+}
+
+int cli_diag_sys_admin_auth_status(DiagCli* cli, const char* command,
+                                   char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto diagnostics = sx::auth::external_authentication_diagnostics();
+
+    std::ostringstream output;
+    output << "Administrator authentication listener:\n"
+           << "  provider running: " << yes_no(diagnostics.provider_running) << "\n"
+           << "  socket path: " << diagnostics.socket_path.string() << "\n"
+           << "  socket listening: " << yes_no(diagnostics.socket_running) << "\n"
+           << "  invalid requests: " << diagnostics.invalid_socket_requests;
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_runtime_credentials_status(DiagCli* cli, const char* command,
+                                            char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto diagnostics = sx::auth::external_authentication_diagnostics();
+
+    std::ostringstream output;
+    output << "Runtime credential workers:\n"
+           << "  provider running: " << yes_no(diagnostics.provider_running) << "\n";
+    append_runtime_credential_diagnostics(
+        output, "Management API credential", diagnostics.management_api);
+    append_runtime_credential_diagnostics(
+        output, "Gateway credential", diagnostics.gateway);
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_ssh_status(DiagCli* cli, const char* command,
+                            char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto config = CfgFactory::get();
+    const auto broker_pid = sx::comm::cli::internal_broker_pid();
+    const auto broker_stats = sx::comm::cli::stats();
+    const auto effective_port = config->cli_ssh.port_base + config->tenant_index;
+
+    bool host_key_present = false;
+    bool host_key_valid = false;
+    std::string host_key_error;
+    try {
+        const auto resource = config->resolve_resource(
+            sx::comm::cli::admin_host_key, "");
+        host_key_present = resource.is_native();
+        host_key_valid = host_key_present &&
+            sx::comm::cli::valid_admin_host_key(resource.content());
+    }
+    catch(const std::exception& error) {
+        host_key_error = error.what();
+    }
+
+    std::ostringstream output;
+    output << "Administrative SSH listener:\n"
+           << "  configured: " << yes_no(config->cli_ssh_enabled) << "\n"
+           << "  broker mode: "
+           << (sx::comm::cli::uses_external_broker() ? "external" : "internal") << "\n"
+           << "  broker pid: " << broker_pid << "\n"
+           << "  listen address: " << config->cli_ssh.listen_address << "\n"
+           << "  effective port: " << effective_port << "\n"
+           << "  bind interface: "
+           << (config->cli_ssh.bind_interface.empty()
+               ? "any" : config->cli_ssh.bind_interface) << "\n"
+           << "  host key resource: " << sx::comm::cli::admin_host_key << "\n"
+           << "  host key present: " << yes_no(host_key_present) << "\n"
+           << "  host key valid: " << yes_no(host_key_valid) << "\n"
+           << "  maximum sessions: " << config->cli_ssh.max_sessions << "\n"
+           << "  maximum sessions per IP: "
+           << config->cli_ssh.max_sessions_per_ip << "\n"
+           << "  authentication failures: "
+           << broker_stats.exceptions.ssh_authentication_failed << "\n"
+           << "  session failures: "
+           << broker_stats.exceptions.ssh_session_failed << "\n"
+           << "  listener failures: "
+           << broker_stats.exceptions.ssh_listener_failed << "\n"
+           << "  worker start failures: "
+           << broker_stats.exceptions.ssh_worker_start_failed;
+    if(!host_key_error.empty()) {
+        output << "\n  host key detail: " << host_key_error;
+    }
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_ssh_admission(DiagCli* cli, const char* command,
+                               char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto admission = sx::comm::cli::stats().ssh_admission;
+
+    std::ostringstream output;
+    output << "Administrative SSH admission:\n"
+           << "  tracked addresses: " << admission.tracked_addresses << "\n"
+           << "  active sessions: " << admission.active_sessions << "\n"
+           << "  recent authentication failures: " << admission.recent_failures << "\n"
+           << "  total authentication failures: " << admission.total_failures << "\n"
+           << "  bans started: " << admission.bans_started << "\n"
+           << "  connections rejected by ban: " << admission.banned_rejections << "\n"
+           << "  terminal input violations: " << admission.terminal_violations << "\n"
+           << "  active bans: " << admission.bans.size();
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_sys_ssh_ban_list(DiagCli* cli, const char* command,
+                              char* argv[], int argc) {
+    debug_cli_params(cli, command, argv, argc);
+    const auto bans = sx::comm::cli::stats().ssh_admission.bans;
+
+    std::ostringstream output;
+    output << "Administrative SSH bans:\n";
+    for(const auto& ban : bans) {
+        output << "  address=" << ban.address
+               << " remaining=" << ban.remaining_seconds << "s\n";
+    }
+    if(bans.empty()) output << "  none\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_status(DiagCli* cli, const char* command,
+                          char* argv[], int argc) {
+    // Summarize identities and live access without exposing any credential.
+    debug_cli_params(cli, command, argv, argc);
+    const auto administrators = CfgFactory::administrator_config().administrators();
+    const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
+    const auto cli_sessions = sx::admin::administrator_cli_sessions();
+
+    const auto config = CfgFactory::get();
+    const bool pam_group_configured = !config->admin_group.empty();
+    const bool http_pam_enabled = sx::webserver::HttpSessions::pam_login_enabled();
+
+    const auto enabled = std::count_if(
+        administrators.begin(), administrators.end(),
+        [](const auto& administrator) { return administrator.enabled; });
+
+    std::ostringstream output;
+    output << "Administrator subsystem:\n";
+    output << "  configured administrators: " << administrators.size() << "\n";
+    output << "  enabled administrators: " << enabled << "\n";
+    output << "  PAM administrator group configured: "
+           << yes_no(pam_group_configured) << "\n";
+    output << "  HTTP PAM login enabled: "
+           << yes_no(http_pam_enabled) << "\n";
+    output << "  HTTP sessions: " << http_sessions.size() << "\n";
+    output << "  CLI/SSH sessions: " << cli_sessions.size();
+
+    cli_print(cli, "%s", output.str().c_str());
+    return CLI_OK;
+}
+
+int cli_diag_admin_list(DiagCli* cli, const char* command,
+                        char* argv[], int argc) {
+    // List durable accounts only. PAM membership remains OS-owned and cannot
+    // be enumerated reliably by the proxy.
+    debug_cli_params(cli, command, argv, argc);
+    const auto administrators = CfgFactory::administrator_config().administrators();
+
+    std::ostringstream output;
+    output << "Configured administrators:\n";
+    for(const auto& administrator : administrators) {
+        output << "  name=" << administrator.name
+               << " enabled=" << yes_no(administrator.enabled)
+               << " ssh_password_authentication=" << yes_no(administrator.password_authentication)
+               << " ssh_authorized_keys=" << administrator.authorized_keys.size() << "\n";
+    }
+    if(administrators.empty()) output << "  none (PAM access may still be available)\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
+    return CLI_OK;
+}
+
+// Render the closed transport enum used by administrator session diagnostics.
+const char* administrator_cli_transport_name(
+    const sx::comm::cli::Transport transport) {
+    if(transport == sx::comm::cli::Transport::ssh) return "ssh";
+    if(transport == sx::comm::cli::Transport::gui) return "gui";
+    if(transport == sx::comm::cli::Transport::local) return "local";
+    return "console";
+}
+
+// Return diagnostic fallback text without allocating a replacement string.
+std::string_view diagnostic_value_or(
+    const std::string& value,
+    const std::string_view fallback) {
+    if(value.empty()) return fallback;
+    return value;
+}
+
+int cli_diag_admin_session_list(DiagCli* cli, const char* command,
+                                char* argv[], int argc) {
+    // Merge HTTP and command-line views into one administrator-oriented list.
+    debug_cli_params(cli, command, argv, argc);
+    const auto now = std::chrono::system_clock::now();
+    const auto now_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        now.time_since_epoch()).count();
+    const auto http_sessions = sx::webserver::HttpSessions::administrator_sessions();
+    const auto cli_sessions = sx::admin::administrator_cli_sessions();
+
+    std::ostringstream output;
+    output << "Administrator sessions:\n";
+    for(const auto& session : http_sessions) {
+        const auto expires_in = std::max<std::int64_t>(
+            0,
+            session.expires_at_unix_seconds - now_seconds);
+
+        output << "  HTTP  administrator=" << session.administrator;
+        output << " principal=" << session.principal;
+        output << " method=" << session.authentication_method;
+        output << " managed=" << yes_no(session.managed);
+        output << " expires-in=" << expires_in << "s\n";
+    }
+
+    for(const auto& session : cli_sessions) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+            now - session.connected_at).count();
+        const auto transport = administrator_cli_transport_name(session.transport);
+        const auto broker = diagnostic_value_or(session.broker, "unknown");
+        const auto source = diagnostic_value_or(session.source, "local");
+        const auto nonnegative_age = std::max<std::int64_t>(0, age);
+
+        output << "  CLI   administrator=" << session.administrator;
+        output << " transport=" << transport;
+        output << " broker=" << broker;
+        output << " source=" << source;
+        output << " age=" << nonnegative_age << "s\n";
+    }
+
+    if(http_sessions.empty() && cli_sessions.empty()) output << "  none\n";
+
+    auto rendered = output.str();
+    if(!rendered.empty() && rendered.back() == '\n') rendered.pop_back();
+    cli_print(cli, "%s", rendered.c_str());
     return CLI_OK;
 }
 
@@ -2296,9 +2580,9 @@ auto get_tls_info(MitmHostCX const* lf, MitmHostCX const* rg, int sl_flags, int 
                     tls_ss << "\n    sct: " << scts_len << " entries";
 
                     if (scts_len > 0 and verbosity > iDIA) {
-                        auto* default_context = SSLFactory::factory().default_tls_client_cx();
-                        const CTLOG_STORE *log_store = default_context
-                                                           ? SSL_CTX_get0_ctlog_store(default_context)
+                        auto* connection_context = SSL_get_SSL_CTX(ssl);
+                        const CTLOG_STORE *log_store = connection_context
+                                                           ? SSL_CTX_get0_ctlog_store(connection_context)
                                                            : nullptr;
 
                         for (int i = 0; i < scts_len; i++) {
@@ -2612,20 +2896,6 @@ auto get_more_info(MitmProxy const* curr_proxy, MitmHostCX* lf, MitmHostCX* rg, 
                 info_ss << "\n    L7_params: none\n";
             }
 
-            if(curr_proxy) {
-                bool pr = false;
-                if(! curr_proxy->ja4.ClientHello.empty()) {
-                    info_ss << "\n    JA4 standard: " << curr_proxy->ja4.ClientHelloStandard << "\n";
-                    info_ss << "    JA4 no-SNI  : " << curr_proxy->ja4.ClientHelloNoSNI << "\n";
-                    pr = true;
-                }
-                if(! curr_proxy->ja4.ServerHello.empty()) {
-                    info_ss << "    JA4S: " << curr_proxy->ja4.ServerHello << "\n";
-                    pr = true;
-                }
-                if(pr)
-                    info_ss << "\n";
-            }
 
 
             if (verbosity > INF) {
@@ -2650,6 +2920,104 @@ auto get_more_info(MitmProxy const* curr_proxy, MitmHostCX* lf, MitmHostCX* rg, 
     return info_ss.str();
 }
 
+
+// Collect on each session's owning worker. The shared state also survives a
+// timeout, so late workers cannot access a destroyed CLI command stack.
+int cli_diag_proxy_session_ja4_clients(DiagCli* cli, const char*, char*[], int) {
+    const auto decor = cli->context.decor();
+    std::vector<sx::diagnostics::ja4_client> clients;
+    try { clients = sx::diagnostics::collect_ja4_clients(); }
+    catch (std::exception const& error) {
+        cli->context.print(decor.error(error.what()));
+        return CLI_OK;
+    }
+    auto groups = sx::diagnostics::group_ja4_clients(clients);
+    cli->context.print(decor.heading("JA4 client matches") + " (" + std::to_string(clients.size())
+        + " fingerprinted sessions; overlapping groups, not proof of client identity)");
+    if (groups.empty()) cli->context.print("  No shared fingerprints among active sessions.");
+    for (auto const& group : groups) {
+        const auto label = group.strength == 3 ? "JA4 no-SNI + JA4H"
+                         : group.strength == 2 ? "JA4 no-SNI match" : "JA4H match";
+        cli->context.print("+-- " + decor.heading(label) + " (" + std::to_string(group.members.size()) + " sessions)");
+        if (!group.no_sni.empty()) cli->context.print("|   JA4 no-SNI: " + decor.success(group.no_sni));
+        if (!group.http.empty()) cli->context.print("|   JA4H: " + decor.success(group.http));
+        for (auto member : group.members) cli->context.print("|   +-- " + clients[member].connection);
+    }
+    return CLI_OK;
+}
+
+// Presentation only: selection, counting and ordering are shared with the API.
+static int cli_session_fp_report(DiagCli* cli, std::string const& view, char* argv[], int argc) {
+    const auto decor = cli->context.decor();
+    const bool accepts_source = view == "client-profile";
+    if (argc > (accepts_source ? 2 : 1)) {
+        cli->context.print(decor.error("Usage: diag proxy session fp " + view + (accepts_source ? " [source IP|all] [active|neighbor|both]" : " [active|neighbor|both]")));
+        return CLI_OK;
+    }
+    try {
+        const std::string source = accepts_source && argc && std::string(argv[0]) != "all" ? argv[0] : "";
+        const std::string scope = accepts_source ? (argc > 1 ? argv[1] : "active") : (argc ? argv[0] : "active");
+        const auto report = sx::diagnostics::collect_fingerprint_report(view, source, scope);
+        cli->context.print(decor.heading("Fingerprint " + view) + " (" +
+            (scope == "neighbor" ? "Neighbor history" : std::to_string(report.at("sessions_considered").get<std::size_t>()) + " active sessions") + ")");
+        cli->context.print(decor.muted(report.at("note").get<std::string>()));
+        if (report.at("groups").empty() && report.at("neighbor_profiles").empty() && !report.contains("neighbor_report")) cli->context.print("  No matching retained data.");
+        for (auto const& group : report.at("groups")) {
+            const auto label = group.at("kind").get<std::string>() + ": " + group.at("value").get<std::string>();
+            cli->context.print("+-- " + decor.heading(label) + " (" +
+                std::to_string(group.at("session_count").get<std::size_t>()) + " sessions)");
+            for (auto const& fp : group.at("fingerprints")) {
+                cli->context.print("|   " + decor.muted(fp.at("type").get<std::string>() + ": ") +
+                    decor.success(fp.at("value").get<std::string>()) + " (" +
+                    std::to_string(fp.at("session_count").get<std::size_t>()) + " sessions)");
+            }
+            for (auto const& session : group.at("sessions")) {
+                cli->context.print("|   +-- " + session.at("connection").get<std::string>());
+            }
+        }
+        if (report.contains("neighbor_report")) {
+            auto const& history = report.at("neighbor_report");
+            cli->context.print(decor.heading("Neighbor history") + " (" +
+                std::to_string(history.at("neighbors_scanned").get<std::size_t>()) + " neighbors scanned)");
+            for (auto const& group : history.at("groups")) {
+                cli->context.print("+-- " + decor.heading(group.at("kind").get<std::string>() + ": " + group.at("value").get<std::string>()) +
+                    " (" + std::to_string(group.at("completed_sessions").get<std::uint64_t>()) + " completed sessions; " +
+                    std::to_string(group.at("source_count").get<std::size_t>()) + " source IPs)");
+                for (auto const& ip : group.at("source_examples")) cli->context.print("|   +-- " + ip.get<std::string>());
+                if (group.at("sources_truncated").get<bool>()) cli->context.print("|   ... first 10 source IPs shown");
+            }
+            cli->context.print(decor.muted("Showing " + std::to_string(history.at("groups").size()) + " of " +
+                std::to_string(history.at("groups_total").get<std::size_t>()) + " groups; evicted observations: " +
+                std::to_string(history.at("evicted_observations").get<std::uint64_t>())));
+        }
+        for (auto const& profile : report.at("neighbor_profiles")) {
+            cli->context.print("+-- " + decor.heading(profile.at("source").get<std::string>() + " [Neighbor history]"));
+            auto const& history = profile.at("fingerprints");
+            for (auto const& fp : history.at("entries")) {
+                cli->context.print("|   " + decor.muted(fp.at("type").get<std::string>() + ": ") +
+                    decor.success(fp.at("value").get<std::string>()) + " (" +
+                    std::to_string(fp.at("sessions").get<std::uint64_t>()) + " completed sessions; first=" +
+                    std::to_string(fp.at("first_seen").get<std::time_t>()) + "; last=" +
+                    std::to_string(fp.at("last_seen").get<std::time_t>()) + ")");
+            }
+            const auto evicted = history.at("evicted_observations").get<std::uint64_t>();
+            if (evicted) cli->context.print("|   " + decor.muted("Evicted fingerprint observations: " + std::to_string(evicted)));
+        }
+    } catch (std::exception const& error) {
+        cli->context.print(decor.error(error.what()));
+    }
+    return CLI_OK;
+}
+
+static int cli_session_fp_profile(DiagCli* cli, const char*, char* argv[], int argc) {
+    return cli_session_fp_report(cli, "client-profile", argv, argc);
+}
+static int cli_session_fp_rare(DiagCli* cli, const char*, char* argv[], int argc) {
+    return cli_session_fp_report(cli, "rare", argv, argc);
+}
+static int cli_session_fp_signatures(DiagCli* cli, const char*, char* argv[], int argc) {
+    return cli_session_fp_report(cli, "signature-matches", argv, argc);
+}
 
 int cli_diag_proxy_session_list_extra (DiagCli *cli, const char *command, std::vector<std::string> const &args,
                                        int sl_flags) {
@@ -2738,9 +3106,40 @@ int cli_diag_proxy_session_list_extra (DiagCli *cli, const char *command, std::v
         cur_obj_ss << prefix << decor.command(get_proxy_title(curr_proxy, sl_flags, verbosity)) << suffix;
 
         if (verbosity >= iDIA) {
-            cur_obj_ss << "\r\n" << sx::net::session_interfaces_text(
+            cur_obj_ss << "\r\n    " << sx::net::session_interfaces_text(
                 lf && lf->com() ? lf->com()->ingress_ifindex() : 0,
                 rg && rg->com() ? rg->com()->egress_ifindex() : 0) << "\r\n";
+        }
+        if (verbosity >= iDIA) {
+            // Use retained application fingerprints for every transport, including
+            // HTTP/2 and HTTP/3 streams; never trigger parsing from diagnostics.
+            std::vector<std::string> http_fingerprints;
+            if (lf && lf->engine().application_data) {
+                auto const& app = lf->engine().application_data;
+                if (app->custom_list_name() == "ja4h") http_fingerprints = app->custom_list();
+            }
+            auto const& fingerprints = curr_proxy->ja4;
+            const bool has_fingerprints = !fingerprints.ClientHelloStandard.empty()
+                || !fingerprints.ClientHelloNoSNI.empty() || !fingerprints.ClientHello.empty()
+                || !fingerprints.ServerHello.empty() || !http_fingerprints.empty();
+            if (has_fingerprints) {
+                cur_obj_ss << "    " << decor.heading("JA4:") << "\n";
+                auto print_fingerprint = [&](std::string const& label, std::string const& value) {
+                    if (!value.empty()) {
+                        cur_obj_ss << "        " << decor.muted(label + ": ")
+                                   << decor.success(value) << "\n";
+                    }
+                };
+                print_fingerprint("JA4", fingerprints.ClientHelloStandard);
+                print_fingerprint("JA4 no-SNI", fingerprints.ClientHelloNoSNI);
+                const bool legacy_client = fingerprints.ClientHelloStandard.empty()
+                    && fingerprints.ClientHelloNoSNI.empty();
+                if (legacy_client) print_fingerprint("JA4 (legacy)", fingerprints.ClientHello);
+                print_fingerprint("JA4S", fingerprints.ServerHello);
+                for (auto const& fingerprint : http_fingerprints) {
+                    print_fingerprint("JA4H", fingerprint);
+                }
+            }
         }
         cur_obj_ss << get_more_info(curr_proxy, lf, rg, verbosity);
         return cur_obj_ss.str();
@@ -2833,50 +3232,132 @@ int cli_diag_proxy_policy_list(DiagCli *cli, const char *command, char *argv[], 
 }
 
 
-int cli_diag_sig_list(DiagCli *cli, const char *command, char *argv[], int argc) {
+// Format timestamps without relying on process-global localtime storage.
+static std::string signature_timestamp(std::time_t value) {
 
-    debug_cli_params(cli, command, argv, argc);
+    if(value == 0) return "never";
+    std::tm utc {};
+    if(!gmtime_r(&value, &utc)) return "unavailable";
+    std::ostringstream text;
+    text << std::put_time(&utc, "%Y-%m-%d %H:%M:%S UTC");
+    return text.str();
+}
 
-    std::stringstream ss;
+// Snapshot the current generation under the configuration lock, then format
+// outside it. Old connections may still own signatures from earlier loads.
+static int signature_report(DiagCli* cli, bool brief) {
 
+    std::vector<std::shared_ptr<duplexFlowMatch>> signatures;
+    {
+        std::scoped_lock guard(CfgFactory::lock());
 
-    ss << "\nSignatures:\n\n";
+        for(auto const& sensor : SigFactory::get().signature_tree().sensors_) {
+            if(!sensor) continue;
 
-    // explicitly make shared_ptr from the list
-
-    std::vector< std::shared_ptr<SignatureTree::sensorType> > lists;
-    for(auto next: SigFactory::get().signature_tree().sensors_) {
-        if(next) lists.push_back(next);
+            for(auto const& entry : *sensor) {
+                if(entry.second) signatures.push_back(entry.second);
+            }
+        }
     }
 
-    for(auto const& list: lists)
-        for(auto const& [ _, sig]: *list) {
-            if (!sig) {
-                ss << "<empty signature entry>\n\n";
-                continue;
-            }
+    std::size_t name_width = 9;
 
-            // print refcnt one less, due to this shared_ptr serving only printing purposes
-            ss << "Name: '" << sig->name() << "' refcnt: " << sig.use_count() - 1 << "\n";
-            ss << "  chain size: " << sig->sig_chain().size() << "\n";
+    for(auto const& signature : signatures) {
+        name_width = std::max(name_width, signature->name().size());
+    }
 
-            auto sx_ptr = std::dynamic_pointer_cast<MyDuplexFlowMatch>(sig);
-            if(sx_ptr) {
-                ss << "  category: " << sx_ptr->sig_category << "\n";
-                ss << "  severity: " << sx_ptr->sig_severity << "\n";
-                ss << "  side: " << sx_ptr->sig_side << "\n";
-                ss << "  group: " << sx_ptr->sig_group << "\n";
-                ss << "  enables: " << sx_ptr->sig_enables << "\n";
-                ss << "  engine: " << sx_ptr->sig_engine << "\n";
-            }
+    std::ostringstream out;
+    out << "Signatures: " << signatures.size() << "\n"
+        << "Completed detections for current loaded instances; reload resets counters.\n"
+        << "Counts are detections, not requests. Older flows may retain older instances.\n"
+        << "Errors count failed regex calls; Limits and No memory are subsets.\n\n";
 
-            ss << "\n";
+    if(brief) {
+        out << std::left << std::setw(name_width + 2) << "Signature"
+            << std::right << std::setw(12) << "Matches"
+            << std::setw(10) << "Errors"
+            << std::setw(10) << "Limits"
+            << std::setw(10) << "No memory"
+            << std::setw(16) << "Last hit ago"
+            << std::setw(16) << "Loaded ago" << "\n";
+    }
+
+    for(auto const& signature : signatures) {
+        const auto sx = std::dynamic_pointer_cast<MyDuplexFlowMatch>(signature);
+
+        if(!sx) {
+            out << signature->name() << "  statistics unavailable\n";
+            continue;
         }
 
+        const auto stats = sx->match_stats();
+        const auto errors = sx->regex_error_stats();
+        std::string last_ago = "never";
 
-    cli_print(cli, "%s", ss.str().c_str());
+        if(stats.matches > 0) {
+            last_ago = std::to_string(stats.last_match_seconds_ago) + "s";
+        }
 
+        if(brief) {
+            out << std::left << std::setw(name_width + 2) << sx->name()
+                << std::right << std::setw(12) << stats.matches
+                << std::setw(10) << errors.errors
+                << std::setw(10) << errors.limit_hits
+                << std::setw(10) << errors.allocation_failures
+                << std::setw(16) << last_ago
+                << std::setw(16) << (std::to_string(stats.age_seconds) + "s") << "\n";
+            continue;
+        }
+
+        out << "Name: " << sx->name() << "\n"
+            << "  category:   " << sx->sig_category << "\n"
+            << "  severity:   " << sx->sig_severity << "\n"
+            << "  side:       " << sx->sig_side << "\n"
+            << "  group:      " << sx->sig_group << "\n"
+            << "  enables:    " << sx->sig_enables << "\n"
+            << "  engine:     " << sx->sig_engine << "\n"
+            << "  components: " << sx->sig_chain().size() << "\n"
+            << "  matches:    " << stats.matches << "\n"
+            << "  on error:   " << sx->match_error_action_name() << "\n"
+            << "  errors:     " << errors.errors << "\n"
+            << "  limit hits: " << errors.limit_hits << "\n"
+            << "  no memory:  " << errors.allocation_failures << "\n"
+            << "  last error: " << sx::inspect::Pcre2Match::error_name(errors.last_code)
+            << " (code " << errors.last_code << ", "
+            << signature_timestamp(errors.last_at) << ")\n"
+            << "  last match: " << signature_timestamp(stats.last_match)
+            << " (" << last_ago << ")\n"
+            << "  loaded:     " << signature_timestamp(stats.loaded_at)
+            << " (" << stats.age_seconds << "s ago)\n\n";
+    }
+
+    cli_print(cli, "%s", out.str().c_str());
     return CLI_OK;
+}
+
+// Preserve the detailed list and offer the same compact view as stats.
+int cli_diag_sig_list(DiagCli* cli, const char*, char* argv[], int argc) {
+
+    const bool brief = argc == 1 && std::string(argv[0]) == "brief";
+    const bool invalid_arguments = argc > 0 && !brief;
+
+    if(invalid_arguments) {
+        cli_print(cli, "Usage: diag signature list [brief]");
+        return CLI_ERROR;
+    }
+
+    return signature_report(cli, brief);
+}
+
+// Show counters without repeating the signature configuration fields.
+static int cli_diag_sig_stats(DiagCli* cli, const char*, char*[], int argc) {
+
+    if(argc != 0) {
+        cli_print(cli, "Usage: diag signature stats");
+        return CLI_ERROR;
+    }
+
+    return signature_report(cli, true);
 }
 
 
@@ -3142,19 +3623,39 @@ int cli_diag_api_info(DiagCli *cli, const char *command, char *argv[], int argc)
         using namespace sx::webserver;
         auto lc_ = std::scoped_lock(HttpSessions::lock);
 
-        ss << "API keys (local API):\r\n";
-        for (auto const& ak: HttpSessions::access_keys) {
-            for(auto const& to: ak.second) {
-                ss << "    access_token: " << ak.first << " csrf_token: ";
+        const auto now = time(nullptr);
+        ss << "Local API credentials:\r\n";
+        ss << "    configured API keys: " << HttpSessions::api_keys.size() << "\r\n";
+        ss << "    GUI runtime keys: " << HttpSessions::gui_runtime_keys.size()
+           << "\r\n";
+        ss << "    archive keys: " << HttpSessions::archive_keys.size() << "\r\n";
+        ss << "Active API sessions: " << HttpSessions::access_keys.size() << "\r\n";
+        std::size_t session_index = 0;
+        for(const auto& session : HttpSessions::access_keys) {
+            const auto& attributes = session.second;
+            const auto attribute = [&attributes](std::string_view name) {
+                const auto found = attributes.find(std::string(name));
+                return found == attributes.end()
+                    ? std::optional<std::string>{}
+                    : found->second.stored_optional();
+            };
+            const auto csrf = attributes.find("csrf_token");
+            const auto expires_in = csrf == attributes.end()
+                ? 0
+                : csrf->second.expired_at() - now;
+            const auto principal = attribute(HttpSessions::ATT_PRINCIPAL);
+            const auto method = attribute(HttpSessions::ATT_AUTHENTICATION_METHOD);
+            const bool administrator =
+                attribute("administrator_access").value_or("") == "1";
+            const bool archive = attribute("archive_access").value_or("") == "1";
 
-                auto const& csrf = to.second.stored_optional();
-                if(csrf.has_value()) {
-                    auto exp = to.second.expired_at() - time(nullptr);
-                    ss << csrf.value() << "     expiring: " << exp << ( exp < 0 ? " *expired*" : "" );
-                }
-                ss << "\r\n";
-            }
-
+            ss << "    #" << ++session_index
+               << " principal: " << principal.value_or("<service>")
+               << " method: " << method.value_or("unknown")
+               << " administrator: " << (administrator ? "yes" : "no")
+               << " archive: " << (archive ? "yes" : "no")
+               << " expires in: " << expires_in << "s"
+               << (expires_in < 0 ? " *expired*" : "") << "\r\n";
         }
         ss << "\r\n";
     }
@@ -3351,6 +3852,15 @@ void register_diags(libcli2::Cli& native) {
             diag_register_command(cli, diag_sys_gre, "stats", cli_diag_sys_gre_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display GRE transport and broker statistics");
         auto diag_sys_cli = diag_register_command(cli, diag_sys, "cli", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "CLI communication broker diagnostics");
             diag_register_command(cli, diag_sys_cli, "stats", cli_diag_sys_cli_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display CLI broker statistics");
+        auto diag_sys_admin_auth = diag_register_command(cli, diag_sys, "admin-auth", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrator authentication listener diagnostics");
+            diag_register_command(cli, diag_sys_admin_auth, "status", cli_diag_sys_admin_auth_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display administrator authentication socket status");
+        auto diag_sys_runtime_credentials = diag_register_command(cli, diag_sys, "runtime-credentials", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "runtime credential worker diagnostics");
+            diag_register_command(cli, diag_sys_runtime_credentials, "status", cli_diag_sys_runtime_credentials_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display runtime credential worker and generation status");
+        auto diag_sys_ssh = diag_register_command(cli, diag_sys, "ssh", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrative SSH listener diagnostics");
+            diag_register_command(cli, diag_sys_ssh, "status", cli_diag_sys_ssh_status, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display administrative SSH configuration and listener failures");
+            diag_register_command(cli, diag_sys_ssh, "admission", cli_diag_sys_ssh_admission, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display SSH admission counters and active ban count");
+            auto diag_sys_ssh_ban = diag_register_command(cli, diag_sys_ssh, "ban", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "administrative SSH source bans");
+                diag_register_command(cli, diag_sys_ssh_ban, "list", cli_diag_sys_ssh_ban_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list currently banned SSH source addresses");
         auto diag_sys_api = diag_register_command(cli, diag_sys, "api", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "API communication broker diagnostics");
             diag_register_command(cli, diag_sys_api, "stats", cli_diag_sys_api_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display API broker statistics");
         auto diag_sys_webhook = diag_register_command(cli, diag_sys, "webhook", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "webhook communication broker diagnostics");
@@ -3359,6 +3869,39 @@ void register_diags(libcli2::Cli& native) {
             diag_register_command(cli, diag_sys_sift, "stats", cli_diag_sys_sift_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display Sift transport and service statistics");
         auto diag_sys_sift_lored = diag_register_command(cli, diag_sys, "sift-lored", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "LoreD enrichment through Sift");
             diag_register_command(cli, diag_sys_sift_lored, "stats", cli_diag_sys_sift_lored_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "display LoreD policy and service statistics through Sift");
+    auto diag_admin = diag_register_command(cli, diag, "admin", nullptr,
+                                             PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                             "administrator accounts and active sessions");
+        diag_register_command(cli, diag_admin, "status", cli_diag_admin_status,
+                              PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                              "summarize administrator accounts and sessions");
+        diag_register_command(cli, diag_admin, "list", cli_diag_admin_list,
+                              PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                              "list configured managed administrators");
+        auto diag_admin_session = diag_register_command(
+            cli, diag_admin, "session", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC,
+            "active administrator sessions");
+            diag_register_command(cli, diag_admin_session, "list",
+                                  cli_diag_admin_session_list,
+                                  PRIVILEGE_PRIVILEGED, MODE_EXEC,
+                                  "list active HTTP, CLI and SSH administrator sessions");
+    native.command("execute admin session logout")
+        .reset_definition()
+        .help("Logout all active and pending sessions for an administrator")
+        .available_if([](const libcli2::Context& context) {
+            return context.privilege >= PRIVILEGE_PRIVILEGED && context.mode == "0";
+        })
+        .argument({"administrator", "Administrator identity", true, false, {},
+                   [](const std::string_view value) {
+                       return sx::admin::valid_name(value);
+                   }})
+        .handler([](libcli2::Context& context, const libcli2::Invocation& invocation) {
+            const auto& administrator = invocation.arguments.front();
+            sx::admin::revoke_administrator_access(administrator);
+            context.print("Administrator " + administrator +
+                          " logged out from all active and pending sessions");
+            return 0;
+        });
     auto diag_ssl = diag_register_command(cli, diag, "tls", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "ssl related troubleshooting commands");
     auto diag_ssl_cache = diag_register_command(cli, diag_ssl, "cache", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "diagnose ssl certificate cache");
     diag_register_command(cli, diag_ssl_cache, "stats", cli_diag_ssl_cache_stats, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "display ssl cert cache statistics");
@@ -3390,8 +3933,13 @@ void register_diags(libcli2::Cli& native) {
     auto diag_ssl_ca     = diag_register_command(cli, diag_ssl, "ca", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "diagnose SSL signing CA");
     diag_register_command(cli, diag_ssl_ca, "reload", cli_diag_ssl_ca_reload, PRIVILEGE_PRIVILEGED, MODE_EXEC, "reload signing CA key and certificate");
 
-    auto diag_sig = diag_register_command(cli, diag, "sig", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "signature engine diagnostics");
-    diag_register_command(cli, diag_sig, "list", cli_diag_sig_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list engine signatures");
+    // Keep the existing short spelling alongside the explicit command name.
+    for(auto const* name : {"sig", "signature"}) {
+        auto diag_sig = diag_register_command(cli, diag, name, nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "signature engine diagnostics");
+        auto diag_sig_list = diag_register_command(cli, diag_sig, "list", cli_diag_sig_list, PRIVILEGE_PRIVILEGED, MODE_EXEC, "list signatures and statistics");
+        diag_register_command(cli, diag_sig_list, "brief", cli_diag_sig_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "tabulate completed signature detections");
+        diag_register_command(cli, diag_sig, "stats", cli_diag_sig_stats, PRIVILEGE_PRIVILEGED, MODE_EXEC, "tabulate completed signature detections");
+    }
 
     auto diag_workers = diag_register_command(cli, diag, "workers", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "worker and threads diagnostics");
         auto diag_workers_proxy = diag_register_command(cli, diag_workers, "proxy", nullptr, PRIVILEGE_UNPRIVILEGED, MODE_EXEC, "proxy worker and threads diagnostics");
@@ -3430,6 +3978,11 @@ void register_diags(libcli2::Cli& native) {
     diag_register_command(cli, diag_proxy_policy,"list",cli_diag_proxy_policy_list, PRIVILEGE_PRIVILEGED, MODE_EXEC,"proxy policy list");
 
     auto diag_proxy_session = diag_register_command(cli,diag_proxy,"session",nullptr,PRIVILEGE_PRIVILEGED, MODE_EXEC,"proxy session commands");
+    auto diag_proxy_session_fp = diag_register_command(cli, diag_proxy_session, "fp", nullptr, PRIVILEGE_PRIVILEGED, MODE_EXEC, "session fingerprint analysis");
+    diag_register_command(cli, diag_proxy_session_fp, "client-profile", cli_session_fp_profile, PRIVILEGE_PRIVILEGED, MODE_EXEC, "fingerprints by source IP; optional source filter");
+    diag_register_command(cli, diag_proxy_session_fp, "rare", cli_session_fp_rare, PRIVILEGE_PRIVILEGED, MODE_EXEC, "least frequent retained fingerprints first");
+    diag_register_command(cli, diag_proxy_session_fp, "signature-matches", cli_session_fp_signatures, PRIVILEGE_PRIVILEGED, MODE_EXEC, "sessions sharing an L7 signature");
+    diag_register_command(cli, diag_proxy_session_fp,"ja4-clients", cli_diag_proxy_session_ja4_clients, PRIVILEGE_PRIVILEGED, MODE_EXEC,"group active sessions by shared JA4 client fingerprints");
     diag_register_command(cli, diag_proxy_session,"list", cli_diag_proxy_session_list, PRIVILEGE_PRIVILEGED, MODE_EXEC,"proxy session list");
     diag_register_command(cli, diag_proxy_session,"list-nonames", cli_diag_proxy_list_nonames, PRIVILEGE_PRIVILEGED, MODE_EXEC,"list sessions without resolved destination names");
     diag_register_command(cli, diag_proxy_session,"clear", cli_diag_proxy_session_clear, PRIVILEGE_PRIVILEGED, MODE_EXEC,"proxy session clear");

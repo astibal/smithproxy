@@ -1,14 +1,18 @@
 #include "cmdserver.hpp"
 #include "cli_client_tasks.hpp"
+#include "cli_handoff.hpp"
 
 #include "cli_debug_state.hpp"
 #include "cli_socket_io.hpp"
 #include "config_cli2_smithproxy.hpp"
+#include "config_cli2_admin.hpp"
+#include "config_cli2_gui.hpp"
 #include "libcli2_socket.hpp"
 #include "smith_cli2_commands.hpp"
 
+#include <service/admin/cli_session_registry.hpp>
+
 #include <service/cfgapi/cfgapi.hpp>
-#include <service/core/authpam.hpp>
 #include <service/core/smithproxy.hpp>
 #include <service/cli/cli_broker.hpp>
 
@@ -22,10 +26,10 @@
 #include <utils/str.hpp>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <chrono>
 #include <cerrno>
-#include <cstring>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <sys/socket.h>
 #include <thread>
@@ -118,13 +122,30 @@ int regular(libcli2::Context& context) {
         const auto d = context.decor();
         context.print(d.warning(std::string("Warning: ") +
                       CfgFactory::CT_UNAVAILABLE_WARNING.data()) +
-                      "\n    - download it using " +
-                      d.command("sx_download_ctlog") + " and restart service");
+                      "\n    - verify settings.certs_ctlog and settings.certs_ctlog_url; "
+                      "the maintenance task will retry automatically");
         CliGlobals::ct_warning_next = now + ct_warning_interval;
     } else if(!ct_unavailable) {
         CliGlobals::ct_warning_next = {};
     }
     return 0;
+}
+
+struct CliTransportContext {
+    const char* broker;
+};
+
+std::optional<CliTransportContext> cli_transport_context(
+    const sx::comm::cli::Transport transport) {
+    switch(transport) {
+        case sx::comm::cli::Transport::gui:
+            return CliTransportContext{"GUI broker"};
+        case sx::comm::cli::Transport::ssh:
+            return CliTransportContext{"SSH broker"};
+        case sx::comm::cli::Transport::local:
+            return CliTransportContext{"local broker"};
+    }
+    return std::nullopt;
 }
 
 void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
@@ -134,17 +155,20 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
                                     string_error().c_str());
         return;
     }
-    std::string admin_group;
-    std::string enable_password;
-    {
-        const auto lock = std::scoped_lock(CfgFactory::get()->lock());
-        admin_group = CfgFactory::get()->admin_group;
-        enable_password = CfgFactory::get()->cli_enable_password;
+    const bool authenticated_admin =
+        cli_session_is_authenticated_administrator(metadata);
+    if(!authenticated_admin) {
+        Log::get()->events().insert(
+            ERR, "rejected CLI session without an authenticated admin identity");
+        return;
     }
+    sx::admin::AdministratorCliSessionRegistration active_session(
+        metadata.authenticated_user, metadata.source, metadata.broker,
+        metadata.transport, client_socket);
     UpdateBoardSubscriber subscriber(cli_id(), CfgFactory::board());
-    Log::get()->events().insert(NOT, "admin CLI access via %s",
-                                metadata.broker.empty() ? "unknown transport"
-                                                        : metadata.broker.c_str());
+    Log::get()->events().insert(NOT, "admin CLI access via %s user=%s",
+                                metadata.broker.c_str(),
+                                metadata.authenticated_user.c_str());
     auto profile = std::make_shared<logger_profile>();
     profile->level_ = CfgFactory::get()->cli_init_level;
     if(!Log::get()->add_remote_target(string_format("cli-%d", client_socket), client_socket, profile)) {
@@ -156,23 +180,17 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
 
     Libcli2SocketOptions options;
     options.banner = "--==[ Smithproxy command line utility ]==--";
-    options.enable_password = std::move(enable_password);
     options.config_access = make_smithproxy_config_access(cli_id());
+    if(CfgFactory::get()->using_native_archive()) {
+        options.config_documents.push_back(make_admin_config_document());
+        options.config_documents.push_back(
+            make_gui_config_document());
+    }
     options.prompt = prompt;
     options.regular = regular;
     options.register_commands = [](libcli2::Cli& cli) {
         register_smithproxy_cli2_commands(cli, cli_id());
     };
-#ifdef USE_PAM
-    if (!admin_group.empty()) {
-        options.authenticate = [admin_group](std::string_view username, std::string_view password) {
-            const std::string user(username), pass(password);
-            if (!sx::auth::pam_auth_user_pass(user.c_str(), pass.c_str())) return -2;
-            return sx::auth::unix_is_group_member(user.c_str(), admin_group.c_str()) ? 0 : -1;
-        };
-        options.privilege_after_auth = options.enable_password.empty();
-    }
-#endif
     libcli2_socket_loop(transport, std::move(options));
 
     Log::get()->remove_remote_target(client_socket);
@@ -207,12 +225,32 @@ void cli_loop(int server) {
         if (poller.wait(1000) <= 0) continue;
         const int client = accept4(server, nullptr, nullptr, SOCK_CLOEXEC);
         if (client >= 0) {
+            if(!sx::comm::cli::ingress_peer_allowed(client)) {
+                _war("rejected CLI ingress from a process other than the active broker");
+                ::close(client);
+                continue;
+            }
+
             auto finished = std::make_shared<std::atomic_bool>(false);
             clients.push_back({
                 std::thread([client, finished] {
                     try {
-                        if(sx::comm::cli::receive_handshake(client))
-                            CliSession(client, CliSessionMetadata{{}, {}, "comm broker"}).run();
+                        sx::comm::cli::Transport transport;
+                        if(sx::comm::cli::receive_handshake(client, transport, 5000)) {
+                            const auto context = cli_transport_context(transport);
+                            if(!context) {
+                                ::close(client);
+                                finished->store(true, std::memory_order_release);
+                                return;
+                            }
+                            CliSessionMetadata metadata{{}, {}, context->broker, transport};
+                            if(!accept_cli_handoff(client, metadata)) {
+                                ::close(client);
+                                finished->store(true, std::memory_order_release);
+                                return;
+                            }
+                            CliSession(client, std::move(metadata)).run();
+                        }
                         else
                             ::close(client);
                     } catch(std::exception const& error) {

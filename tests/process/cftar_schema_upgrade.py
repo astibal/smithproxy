@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tarfile
@@ -14,9 +13,17 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SOURCE / 'tests/cli'))
-from libcli2_process_e2e import Cli, require, replace_or_add_setting
+from authenticated_cli import AuthenticatedCli
+from process_test_support import replace_or_add_setting
 
 PREFIX = 'templates/replacement/en/'
+
+
+def current_schema():
+    header = (SOURCE / 'src/service/cfgapi/cfgapi.hpp').read_text()
+    match = re.search(r'SCHEMA_VERSION\s*=\s*(\d+)', header)
+    assert match, 'cannot determine current configuration schema'
+    return int(match[1])
 
 
 def contents(archive):
@@ -32,24 +39,24 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     tool = binary.with_name('smithproxy-cftar')
+    provenance = subprocess.check_output([str(binary), '--version'], text=True).split()[0]
     with tempfile.TemporaryDirectory(prefix='cftar-schema-upgrade-') as temporary:
         root = Path(temporary)
         archive = root / 'old.cftar'
         payload = contents(args.native_archive)
         defaults = {name[len(PREFIX):]: value for name, value in payload.items() if name.startswith(PREFIX)}
         NEW = set(defaults)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
+        auth_socket = root / 'admin-auth.sock'
+        cli_socket = root / 'cli.sock'
         config = payload['smithproxy.cfg'].decode()
         config = re.sub(r'\*_internal_\*\s*[:=]\s*\{[^}]*\}\s*;?', '', config)
-        config += '\n*_internal_* : { schema = %d; version = "schema-upgrade-test"; };\n' % args.schema
+        # Equal product identity must not suppress a required schema backup.
+        config += f'\n*_internal_* : {{ schema = {args.schema}; version = "{provenance}"; }};\n'
         for name, value in {
             'accept_tproxy': 'FALSE;', 'accept_redirect': 'FALSE;',
             'accept_socks': 'FALSE;', 'accept_http_connect': 'FALSE;', 'accept_api': 'FALSE;',
             'custom_cert_fallback_dir': f'"{root}/external";',
-            'enable_password': '"template-test-password";',
-            'port': f'{port};', 'log_file': '"";', 'log_console': 'TRUE;',
+            'log_file': '"";', 'log_console': 'TRUE;',
             'sslkeylog_file': f'"{root}/sslkeylog.%s.log";',
             'write_payload_dir': f'"{root}/payload";',
         }.items():
@@ -87,25 +94,39 @@ def main():
         result = subprocess.run(check, cwd=root, env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
         assert archive.read_bytes() == before, 'check-only wrote schema/resources'
+        assert not list(root.glob('*.bak.cftar')), 'check-only created a backup'
+        # A failed durable backup must prevent schema mutation/publication.
+        blocked_backup = Path(str(archive) + f'.{provenance}.bak.cftar')
+        blocked_backup.mkdir()
+        failed = subprocess.run([str(binary), '--no-pidfile', '-c', str(archive)],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=30)
+        assert failed.returncode != 0, 'startup continued after backup failure'
+        assert 'cannot back up configuration' in failed.stdout + failed.stderr
+        assert archive.read_bytes() == before, 'backup failure rewrote the archive'
+        blocked_backup.rmdir()
 
         def boot(label, action=None):
             with (root / f'{label}.log').open('w+') as log:
-                process = subprocess.Popen([str(binary), '--no-pidfile', '-c', str(archive)],
+                process = subprocess.Popen([
+                    str(binary), '--no-pidfile', '-c', str(archive),
+                    '--admin-auth-socket', str(auth_socket),
+                    '--cli-socket', str(cli_socket),
+                ],
                                            cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
                                            start_new_session=True)
                 try:
                     deadline = time.monotonic() + 20
                     while process.poll() is None and time.monotonic() < deadline:
                         try:
-                            with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                                pass
+                            if not auth_socket.is_socket() or not cli_socket.is_socket():
+                                raise FileNotFoundError
                             if action:
                                 action()
                             return
                         except OSError:
                             time.sleep(.1)
                     log.seek(0)
-                    raise AssertionError('daemon did not reach CLI readiness:\n' + log.read())
+                    raise AssertionError('daemon did not reach admin socket readiness:\n' + log.read())
                 finally:
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGTERM)
@@ -116,8 +137,21 @@ def main():
                             process.wait()
 
         boot('upgrade')
+        migration_backup = Path(str(archive) + f'.{provenance}.bak.cftar')
+        assert migration_backup.is_file(), 'schema migration backup is missing'
+        assert migration_backup.read_bytes() == before, 'backup does not preserve original archive'
         upgraded = contents(archive)
-        assert re.search(rb'schema\s*=\s*1054', upgraded['smithproxy.cfg'])
+        assert 'admin.cfg' in upgraded, 'startup did not create admin.cfg'
+        initial_admin = upgraded['admin.cfg']
+        assert re.search(rb'name\s*=\s*"admin"', initial_admin)
+        assert re.search(rb'enabled\s*=\s*true', initial_admin, re.I)
+        assert b'password_verifier' not in initial_admin
+        expected_schema = str(current_schema()).encode()
+        assert re.search(
+            rb'schema\s*=\s*' + expected_schema + rb'\b',
+            upgraded['smithproxy.cfg'])
+        assert b'enable_password' not in upgraded['smithproxy.cfg']
+        assert b'certs_ctlog_url' in upgraded['smithproxy.cfg']
         options = re.search(rb'captures\s*[:=]\s*\{.*?options\s*[:=]\s*\{([^}]*)',
                             upgraded['smithproxy.cfg'], re.S)
         assert options, 'capture options were not saved'
@@ -134,33 +168,54 @@ def main():
         for name, value in previous.items():
             if name != 'smithproxy.cfg':
                 assert upgraded[name] == value, f'overwritten existing resource: {name}'
+        # Changing product provenance at a current schema must not migrate or save.
+        changed_version, replacements = re.subn(
+            rb'(\*_internal_\*\s*[:=]\s*\{[^}]*?version\s*=\s*)"[^"]*"',
+            rb'\1"different-product-build"', upgraded['smithproxy.cfg'], count=1)
+        assert replacements == 1, 'fixture provenance was not changed'
+        (root / 'version-only.cfg').write_bytes(changed_version)
+        # Main configuration is not a resource-import path. Build a new valid
+        # fixture with the public create command, preserving the resource bytes.
+        version_archive = root / 'version-only.cftar'
+        (root / 'version-startup.cfg').write_bytes(upgraded['smithproxy.startup.cfg'])
+        command = [str(tool), 'create', '--config', str(root / 'version-only.cfg'),
+                   '--startup', str(root / 'version-startup.cfg'), '--output', str(version_archive)]
+        for index, (name, value) in enumerate(upgraded.items()):
+            if name in {'manifest.json', 'smithproxy.cfg', 'smithproxy.startup.cfg'}:
+                continue
+
+            resource = root / f'version-resource-{index}'
+            resource.write_bytes(value)
+            command += ['--file', f'{name}={resource}']
+
+        subprocess.run(command, check=True, capture_output=True)
+        version_archive.replace(archive)
         saved = archive.read_bytes()
+        backups = {path.name: path.read_bytes() for path in root.glob('*.bak.cftar')}
         boot('restart')
-        assert archive.read_bytes() == saved, 'second boot rewrote the archive'
+        assert archive.read_bytes() == saved, 'version-only change rewrote the archive'
+        after_backups = {path.name: path.read_bytes() for path in root.glob('*.bak.cftar')}
+        assert after_backups == backups, 'version-only change created or rewrote a backup'
 
         def maintenance():
-            cli = Cli(port)
-            try:
+            with AuthenticatedCli(
+                    binary.with_name('smithproxy-cli'), auth_socket, cli_socket) as cli:
                 original = archive.read_bytes()
-                cli.command("maintenance template fix-missing")
-                assert archive.read_bytes() == original, 'unprivileged command wrote archive'
-                require(cli.command("enable"), "Password:")
-                require(cli.command("template-test-password"), "#")
-                require(cli.command_ok("maintenance template fix-missing"), "archive unchanged")
-                require(cli.command("maintenance template rollback"), "including custom edits")
-                require(cli.command("n"), "Command cancelled")
+                assert "archive unchanged" in cli.command_ok("maintenance template fix-missing")
+                assert "including custom edits" in cli.command_until(
+                    "maintenance template rollback", "[y/N]")
+                assert "Command cancelled" in cli.command("n")
                 assert archive.read_bytes() == original, 'cancelled rollback wrote archive'
-                require(cli.command("maintenance template rollback"), "including custom edits")
-                require(cli.command_ok("y"), "Restart to activate")
+                assert "including custom edits" in cli.command_until(
+                    "maintenance template rollback", "[y/N]")
+                assert "Restart to activate" in cli.command_ok("y")
                 restored = contents(archive)
                 for name in NEW:
                     assert restored[PREFIX + name] == defaults[name]
                 for name, value in contents_before_maintenance.items():
-                    if not name.startswith(PREFIX):
+                    if not name.startswith(PREFIX) and name != 'admin.cfg':
                         assert restored[name] == value, name
-                require(cli.command_failed("maintenance template fix-missing"), "restart first")
-            finally:
-                cli.sock.close()
+                assert "restart first" in cli.command_failed("maintenance template fix-missing")
 
         contents_before_maintenance = contents(archive)
         boot('maintenance', maintenance)
@@ -169,25 +224,27 @@ def main():
         assert archive.read_bytes() == restored_bytes, 'rollback did not survive restart'
 
         def transfer():
-            cli = Cli(port)
             directory = root / 'exported-templates'
-            try:
-                require(cli.command("enable"), "Password:")
-                require(cli.command("template-test-password"), "#")
-                require(cli.command_ok(f"maintenance template export {directory}"), "Templates exported")
-                require(cli.command_failed(f"maintenance template export {directory}"), "cannot create")
+            with AuthenticatedCli(
+                    binary.with_name('smithproxy-cli'), auth_socket, cli_socket,
+                    password_is_set=True) as cli:
+                assert "Templates exported" in cli.command_ok(
+                    f"maintenance template export {directory}")
+                assert "cannot create" in cli.command_failed(
+                    f"maintenance template export {directory}")
                 assert {p.name for p in (directory / 'en').iterdir()} == NEW
                 original = archive.read_bytes()
-                require(cli.command_ok(f"maintenance template import {directory}"), "archive unchanged")
+                assert "archive unchanged" in cli.command_ok(
+                    f"maintenance template import {directory}")
                 reason = directory / 'en/tls_reason.txt'
                 reason.unlink()
-                require(cli.command_failed(f"maintenance template import {directory}"), "complete exported English set")
+                assert "complete exported English set" in cli.command_failed(
+                    f"maintenance template import {directory}")
                 assert archive.read_bytes() == original
                 reason.write_text('<p>imported reason</p>')
-                require(cli.command_ok(f"maintenance template import {directory}"), "Restart to activate")
+                assert "Restart to activate" in cli.command_ok(
+                    f"maintenance template import {directory}")
                 assert contents(archive)[PREFIX + 'tls_reason.txt'] == b'<p>imported reason</p>'
-            finally:
-                cli.sock.close()
 
         boot('transfer', transfer)
         imported_bytes = archive.read_bytes()
@@ -202,7 +259,7 @@ def main():
         result = subprocess.run(check, cwd=root, env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode != 0, 'current-schema corruption was silently repaired'
         assert archive.read_bytes() == damaged
-    print(f'PASS: {args.schema} -> 1054 resource upgrade and external custom certificate persistence, read-only check, custom templates, restart, maintenance CLI and strict current schema')
+    print(f'PASS: {args.schema} resource and admin schema upgrade, external custom certificate persistence, read-only check, custom templates, restart, authenticated maintenance CLI and strict current schema')
 
 
 if __name__ == '__main__':

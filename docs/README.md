@@ -9,10 +9,13 @@ For help visit:
 
 Feature documentation:
 
+  * [Administrator Access Strategy](administrator-access-strategy.md) (normative)
+  * [Smithproxy Core HTTP API endpoint contract](core-api-endpoints.md)
   * [Automatic PCAPNG capture metadata and diagnostics](capture-metadata.md)
   * [Proxy hooks, transport state and retirement](proxy-hooks.md)
 
   * [SSH MITM configuration and diagnostics](ssh-mitm.md)
+  * [Local administrator console](local-cli.md)
   * [Privilege separation](privilege-separation.md)
 
 Design history:

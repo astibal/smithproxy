@@ -1,8 +1,10 @@
 #include "libcli2_socket.hpp"
+
 #include "cli_socket_io.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -48,11 +50,6 @@ public:
             }
             unsigned char key = 0;
             if (transport_.read_some(&key, 1) != 1) return false;
-            if (key == 0xff) {
-                unsigned char option[2];
-                if (!read_exact(option, sizeof(option))) return false;
-                continue;
-            }
             if (key == '\r' || key == '\n') {
                 if (key == '\r') consume_lf();
                 sx::cli::write_all(transport_, "\r\n");
@@ -76,16 +73,17 @@ public:
             else if (key == '\t') complete(line, cursor);
             else if (key == '?') show_help(line, cursor);
             else if (key == 27) {
-                unsigned char sequence[2];
-                if (!read_exact(sequence, sizeof(sequence))) return false;
-                if (sequence[0] != '[') continue;
-                if (sequence[1] == 'C' && cursor < line.size()) ++cursor;
-                if (sequence[1] == 'D' && cursor > 0) --cursor;
-                if (sequence[1] == 'A' && !history_.empty() && history_index > 0) {
+                const auto sequence = read_arrow_sequence();
+                if (!sequence) return false;
+                const char arrow = sequence->back();
+                const bool control = sequence->size() == 5 && (*sequence)[3] >= '5';
+                if (arrow == 'C') cursor = control ? next_word(line, cursor) : std::min(cursor + 1, line.size());
+                if (arrow == 'D') cursor = control ? previous_word(line, cursor) : cursor - std::min(cursor, std::size_t{1});
+                if (arrow == 'A' && !history_.empty() && history_index > 0) {
                     if (history_index == history_.size()) saved_line = line;
                     line = history_[--history_index]; cursor = line.size();
                 }
-                if (sequence[1] == 'B' && history_index < history_.size()) {
+                if (arrow == 'B' && history_index < history_.size()) {
                     ++history_index; line = history_index == history_.size() ? saved_line : history_[history_index];
                     cursor = line.size();
                 }
@@ -98,6 +96,31 @@ public:
     }
 
 private:
+    std::optional<std::string> read_arrow_sequence() {
+        unsigned char bytes[5]{};
+        if(!read_exact(bytes, 2) || bytes[0] != '[') return std::nullopt;
+        const bool plain_arrow = bytes[1] >= 'A' && bytes[1] <= 'D';
+        if(plain_arrow) return std::string(reinterpret_cast<char*>(bytes), 2);
+
+        if(bytes[1] != '1' || !read_exact(bytes + 2, 3)) return std::nullopt;
+        const bool modifier = bytes[2] == ';' && bytes[3] >= '2' && bytes[3] <= '8';
+        const bool modified_arrow = bytes[4] >= 'A' && bytes[4] <= 'D';
+        if(!modifier || !modified_arrow) return std::nullopt;
+        return std::string(reinterpret_cast<char*>(bytes), sizeof(bytes));
+    }
+
+    static std::size_t previous_word(std::string_view line, std::size_t cursor) {
+        while(cursor > 0 && line[cursor - 1] == ' ') --cursor;
+        while(cursor > 0 && line[cursor - 1] != ' ') --cursor;
+        return cursor;
+    }
+
+    static std::size_t next_word(std::string_view line, std::size_t cursor) {
+        while(cursor < line.size() && line[cursor] != ' ') ++cursor;
+        while(cursor < line.size() && line[cursor] == ' ') ++cursor;
+        return cursor;
+    }
+
     bool read_exact(void* destination, std::size_t size) {
         auto* bytes = static_cast<unsigned char*>(destination);
         std::size_t received = 0;
@@ -123,7 +146,7 @@ private:
         pollfd descriptor{transport_.input_fd(), POLLIN, 0};
         if (::poll(&descriptor, 1, 0) <= 0) return;
         unsigned char next = 0; ::recv(transport_.input_fd(), &next, 1, MSG_PEEK);
-        if (next == '\n' || next == 0) transport_.read_some(&next, 1);
+        if (next == '\n') transport_.read_some(&next, 1);
     }
     bool redraw(const std::string& prompt, const std::string& line, std::size_t cursor) const {
         std::string output = "\r\033[2K" + prompt + line;
@@ -176,12 +199,12 @@ private:
 } // namespace
 
 int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions options) {
-    static constexpr char telnet_options[] = "\xff\xfb\x03\xff\xfb\x01\xff\xfd\x03\xff\xfd\x01";
-    sx::cli::write_all(transport, std::string_view(telnet_options, sizeof(telnet_options) - 1));
-
     libcli2::Cli cli;
     libcli2::Context context;
     context.mode = "0";
+    // The socket loop begins only after Core has redeemed an admin ticket.
+    // There is no unauthenticated or second-tier privilege state here.
+    context.privilege = 15;
     context.io_handle = transport.output_fd();
     context.color_mode = libcli2::ColorMode::automatic;
     context.color_capable = true;
@@ -191,19 +214,10 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
         wire += "\r\n";
         sx::cli::write_all(transport, wire);
     };
-    ConfigCli2Session config(std::move(options.config_access));
+    ConfigCli2Session config(
+        std::move(options.config_access), std::move(options.config_documents));
     context.user_data = &config;
-    // An installation without an enable password intentionally has no second
-    // authentication tier, so authenticated/local sessions start privileged.
-    if (options.enable_password.empty()) context.privilege = 15;
     config.register_commands(cli);
-    cli.command("enable")
-        .help("Enter privileged mode")
-        .available_if([](const libcli2::Context& value) { return value.privilege < 15; });
-    cli.command("disable")
-        .help("Leave privileged mode")
-        .available_if([](const libcli2::Context& value) { return value.privilege >= 15; })
-        .handler([](libcli2::Context& value, const libcli2::Invocation&) { value.privilege = 0; return 0; });
     cli.command("quit").help("Close this CLI session")
         .handler([](libcli2::Context&, const libcli2::Invocation&) { return 1; });
     cli.command("exit").help("Leave configuration mode or close this CLI session")
@@ -258,36 +272,17 @@ int libcli2_socket_loop(libcli2::FdTransport& transport, Libcli2SocketOptions op
         if (!editor.read_line(std::string(prompt), answer)) return false;
         return std::find(accepted_answers.begin(), accepted_answers.end(), answer) != accepted_answers.end();
     };
+    config.set_secret_reader([&editor](std::string_view prompt, std::string& value) {
+        // false disables terminal echo; the value is delivered directly to
+        // the selected configuration adapter rather than the CLI parser.
+        return editor.read_line(std::string(prompt), value, false);
+    });
     if (!options.banner.empty()) sx::cli::write_all(transport, context.decor().heading(options.banner) + "\r\n");
-
-    if (options.authenticate) {
-        bool accepted = false;
-        for (int attempt = 0; attempt < 3 && !accepted; ++attempt) {
-            std::string username, password;
-            if (!editor.read_line("Username: ", username) || !editor.read_line("Password: ", password, false)) return -1;
-            accepted = options.authenticate(username, password) == 0;
-            if (!accepted) sx::cli::write_all(transport, context.decor().error("Access denied") + "\r\n");
-        }
-        if (!accepted) return -1;
-        if (options.privilege_after_auth) context.privilege = 15;
-    }
 
     std::string line;
     while (editor.read_line(options.prompt ? options.prompt(context) : "smithproxy> ", line)) {
-        bool enable_request = line == "enable";
-        if (!enable_request && line.find(' ') == std::string::npos) {
-            const auto candidates = cli.complete(line, context);
-            enable_request = candidates.items.size() == 1 && candidates.items.front().value == "enable";
-        }
-        if (enable_request && context.privilege < 15) {
-            if (options.enable_password.empty()) context.privilege = 15;
-            else {
-                std::string password;
-                if (!editor.read_line("Password: ", password, false)) break;
-                if (password == options.enable_password) context.privilege = 15;
-                else sx::cli::write_all(transport, context.decor().error("Access denied") + "\r\n");
-            }
-            continue;
+        if(options.session_valid && !options.session_valid()) {
+            break;
         }
         const auto result = cli.execute(line, context);
         if (result.handler_status == 1) break;

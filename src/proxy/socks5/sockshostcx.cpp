@@ -509,7 +509,7 @@ explicit_request_error ExplicitProxyCX::resolve_connect_target() {
 
         auto lc_ = std::scoped_lock(DNS::get_dns_lock());
 
-        auto dns_resp = DNS::get_dns_cache().get(( ipver == AF_INET6 ? "AAAA:" : "A:")+req_str_addr);
+        auto dns_resp = DNS::get_routing_cache().get(( ipver == AF_INET6 ? "AAAA:" : "A:")+req_str_addr);
         if(dns_resp) {
             target_ips = sx::explicit_proxy::fresh_dns_addresses(dns_resp);
             for (auto const& target : target_ips)

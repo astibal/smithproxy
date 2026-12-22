@@ -1,0 +1,103 @@
+#include <gtest/gtest.h>
+
+#include <service/httpd/administrator_api.hpp>
+#include <service/httpd/httpd.hpp>
+
+namespace {
+
+using nlohmann::json;
+using sx::webserver::HttpSessions;
+
+TEST(AdministratorApiRequestTest, DecodesCreateAndTransportCredentials) {
+    const auto result = sx::webserver::parse_administrator_create_request({
+        {"name", "security-admin"},
+        {"password", "correct horse battery staple"},
+        {HttpSessions::ATT_AUTH_TOKEN, "session"},
+        {HttpSessions::ATT_CSRF_TOKEN, "csrf"},
+    });
+
+    ASSERT_TRUE(result.request);
+    EXPECT_EQ(result.request->name, "security-admin");
+    EXPECT_EQ(result.request->password, "correct horse battery staple");
+}
+
+TEST(AdministratorApiRequestTest, RejectsUnknownOrMistypedCreateFields) {
+    EXPECT_FALSE(sx::webserver::parse_administrator_create_request({
+        {"name", "admin"}, {"password", "secret"}, {"enabled", true},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_create_request({
+        {"name", 7}, {"password", "secret"},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_create_request(
+        json::array()).request);
+}
+
+TEST(AdministratorApiRequestTest, DecodesPasswordEnabledAndRemoveRequests) {
+    const auto password = sx::webserver::parse_administrator_password_request({
+        {"name", "admin"}, {"password", "replacement"},
+    });
+    const auto enabled = sx::webserver::parse_administrator_enabled_request({
+        {"name", "admin"}, {"enabled", false},
+    });
+    const auto removed = sx::webserver::parse_administrator_remove_request({
+        {"name", "admin"},
+    });
+
+    ASSERT_TRUE(password.request);
+    EXPECT_EQ(password.request->password, "replacement");
+    ASSERT_TRUE(enabled.request);
+    EXPECT_FALSE(enabled.request->enabled);
+    ASSERT_TRUE(removed.request);
+    EXPECT_EQ(removed.request->name, "admin");
+}
+
+TEST(AdministratorApiRequestTest, RequiresExactChangeShapes) {
+    EXPECT_FALSE(sx::webserver::parse_administrator_password_request({
+        {"name", "admin"},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_enabled_request({
+        {"name", "admin"}, {"enabled", "false"},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_remove_request({
+        {"name", "admin"}, {"password", "unexpected"},
+    }).request);
+}
+
+TEST(AdministratorApiRequestTest, DecodesAuthorizedKeysAndPasswordAuthentication) {
+    const auto keys = sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"},
+        {"authorized_keys", json::array({
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMSbCxvjqfJdrGJXrJ7rAF/rLnd6PhPkzxGfYOwPp2D/ admin@host",
+        })},
+    });
+    const auto password_authentication =
+        sx::webserver::parse_administrator_password_authentication_request({
+            {"name", "admin"}, {"enabled", false},
+        });
+
+    ASSERT_TRUE(keys.request);
+    ASSERT_EQ(keys.request->authorized_keys.size(), 1U);
+    EXPECT_TRUE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"ssh_authorized_keys", json::array()},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"ssh_authorized_keys", json::array()},
+        {"authorized_keys", json::array()},
+    }).request);
+    ASSERT_TRUE(password_authentication.request);
+    EXPECT_FALSE(password_authentication.request->enabled);
+}
+
+TEST(AdministratorApiRequestTest, RejectsMalformedAuthorizedKeyPolicyShapes) {
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"authorized_keys", "not-an-array"},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_authorized_keys_request({
+        {"name", "admin"}, {"authorized_keys", json::array({7})},
+    }).request);
+    EXPECT_FALSE(sx::webserver::parse_administrator_password_authentication_request({
+        {"name", "admin"}, {"enabled", "false"},
+    }).request);
+}
+
+}  // namespace

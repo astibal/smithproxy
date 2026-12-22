@@ -133,12 +133,15 @@ class TlsEchoOrigin:
             self.finished.set()
 
 
-def make_config(source, destination, worktree, runtime, listener_port, cli_port,
+def make_config(source, destination, worktree, runtime, listener_port,
                 reject_tcp=False, nat_none=True):
     config = source.read_text()
     # Legacy startup migrates these fixture resources into CFtar. The stock
     # native configuration no longer carries filesystem resource paths.
+    # These tunnel fixtures do not use the management API. Disable it explicitly
+    # so parallel processes cannot contend for its default port after migration.
     config = config.replace('settings = {', 'settings = {\n'
+        '    accept_api = FALSE;\n'
         f'    certs_path = "{worktree / "etc/certs/default"}/";\n'
         f'    messages_dir = "{template_directory(worktree)}/";\n', 1)
     replacements = {
@@ -152,7 +155,8 @@ def make_config(source, destination, worktree, runtime, listener_port, cli_port,
             f'nameservers = [ "{system_nameserver()}" ];',
         'http_connect_port = "3128";': f'http_connect_port = "{listener_port}";',
         "http_connect_workers = 0;": "http_connect_workers = 1;",
-        "port = 50000;": f"port = {cli_port};",
+        "ssh = {\n            enabled = TRUE;":
+            "ssh = {\n            enabled = FALSE;",
         'log_file = "/var/log/smithproxy/messages.%s.log";':
             f'log_file = "{runtime}/messages.%s.log";',
         'sslkeylog_file = "/var/log/smithproxy/sslkeylog.%s.log";':
@@ -306,10 +310,12 @@ def run(args):
         config = runtime / "smithproxy.cfg"
         listener_port = free_port()
         make_config(worktree / "etc/smithproxy.cfg", config, worktree, runtime,
-                    listener_port, free_port())
+                    listener_port)
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--debug"],
+            [str(executable), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=worktree,
             env=process_env(runtime),
             stdout=subprocess.PIPE,
@@ -407,12 +413,14 @@ def run(args):
         protected_config = runtime / "smithproxy-protected.cfg"
         protected_listener_port = free_port()
         make_config(worktree / "etc/smithproxy.cfg", protected_config,
-                    worktree, runtime, protected_listener_port, free_port())
+                    worktree, runtime, protected_listener_port)
         protected_config.write_text(protected_config.read_text().replace(
             "extended_local_destination_protection = FALSE;",
             "extended_local_destination_protection = TRUE;", 1))
         protected_process = subprocess.Popen(
-            [str(executable), "--config-file", str(protected_config), "--debug"],
+            [str(executable), "--config-file", str(protected_config), "--debug",
+             "--admin-auth-socket", str(runtime / "protected-admin-auth.sock"),
+             "--cli-socket", str(runtime / "protected-cli.sock")],
             cwd=worktree,
             env=process_env(runtime, "smithproxy-protected.pid"),
             stdout=subprocess.PIPE,
@@ -444,9 +452,11 @@ def run(args):
         reject_config = runtime / "smithproxy-reject.cfg"
         reject_listener_port = free_port()
         make_config(worktree / "etc/smithproxy.cfg", reject_config, worktree, runtime,
-                    reject_listener_port, free_port(), reject_tcp=True)
+                    reject_listener_port, reject_tcp=True)
         reject_process = subprocess.Popen(
-            [str(executable), "--config-file", str(reject_config), "--debug"],
+            [str(executable), "--config-file", str(reject_config), "--debug",
+             "--admin-auth-socket", str(runtime / "reject-admin-auth.sock"),
+             "--cli-socket", str(runtime / "reject-cli.sock")],
             cwd=worktree,
             env=process_env(runtime, "smithproxy-reject.pid"),
             stdout=subprocess.PIPE,

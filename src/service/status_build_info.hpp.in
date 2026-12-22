@@ -2,5 +2,7 @@
 
 namespace sx::status_build {
 inline constexpr char smithproxy_version[] = "@SX_STATUS_VERSION@";
-inline constexpr char socle_version[] = "@SOCLE_STATUS_VERSION@";
+inline constexpr char smithproxy_commit[] = "@SX_STATUS_COMMIT@";
+inline constexpr char socle_commit[] = "@SOCLE_STATUS_COMMIT@";
+inline constexpr char lmhpp_commit[] = "@LMHPP_STATUS_COMMIT@";
 }

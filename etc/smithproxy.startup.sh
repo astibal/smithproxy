@@ -82,6 +82,11 @@ SMITH_DTLS_TPROXY='50443'
 DIVERT_FWMARK=1
 DIVERT_FWMASK=1
 DIVERT_IP_RULE=100
+# Use an explicit integration priority to avoid relying on automatic ordering
+# and reduce collisions with policy rules installed by other services.
+# Override in smithproxy.startup.cfg; this is a priority, not a table number.
+DIVERT_RULE_PRIORITY=29100
+SMITH_POLICY_HELPER="${SMITH_POLICY_HELPER:-/usr/libexec/smithproxy/fwmark-policy-rule.py}"
 
 REDIRECT_TLS_PORT='51443'
 REDIRECT_TCP_PORT='51080'
@@ -129,17 +134,25 @@ function network_watch_log {
 # archive is fail-closed: both files must come from one fully validated CfgTar.
 # The temporary directory is private and exists only for this script process.
 function prepare_config_source {
-    local archive="${SMITHPROXY_ETC_DIR}/smithproxy.cftar"
-
-    # Multi-tenant instances retain their explicit historical files. CfgTar v1
-    # currently represents only the standalone/default configuration.
-    if [[ "${tenant_id}" != "default" && "${tenant_id}" != "0" ]]; then
-        return
+    local legacy="${SMITHPROXY_ETC_DIR}/smithproxy.cfg"
+    local tenant_legacy="${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cfg"
+    local tenant_archive="${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cftar"
+    if [[ -e "${tenant_legacy}" || -L "${tenant_legacy}" ||
+          -e "${tenant_archive}" || -L "${tenant_archive}" ||
+          -e "${tenant_legacy}.old" || -L "${tenant_legacy}.old" ]]; then
+        legacy="${tenant_legacy}"
     fi
-    if [[ -f "${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cfg" ]]; then
-        return
+    local archive="${legacy%.cfg}.cftar"
+    SX_CFG="${legacy}"
+    SX_STARTUP="${legacy%.cfg}.startup.cfg"
+    if [[ ! -e "${SX_STARTUP}" && ! -L "${SX_STARTUP}" ]]; then
+        SX_STARTUP="${SMITHPROXY_ETC_DIR}/smithproxy.startup.cfg"
     fi
     if [[ ! -e "${archive}" && ! -L "${archive}" ]]; then
+        if [[ ! -f "${legacy}" ]]; then
+            logit "ERROR: Missing selected configuration: ${legacy} or ${archive}"
+            exit 1
+        fi
         return
     fi
     if [[ ! -x "${SMITHPROXY_CFTAR_CMD}" ]]; then
@@ -164,6 +177,8 @@ function prepare_config_source {
     chmod 0600 "${SMITHPROXY_NATIVE_DIR}/smithproxy.cfg" \
                "${SMITHPROXY_NATIVE_DIR}/smithproxy.startup.cfg"
     SMITHPROXY_CONFIG_DIR="${SMITHPROXY_NATIVE_DIR}"
+    SX_CFG="${SMITHPROXY_NATIVE_DIR}/smithproxy.cfg"
+    SX_STARTUP="${SMITHPROXY_NATIVE_DIR}/smithproxy.startup.cfg"
 }
 
 # Remove only the mktemp directory created by prepare_config_source(). The
@@ -211,12 +226,6 @@ function tenant_apply {
     fi
 
     prepare_config_source
-    SX_CFG="${SMITHPROXY_CONFIG_DIR}/smithproxy.cfg"
-
-    if [ -f "${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cfg" ]; then
-        SX_CFG="${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cfg"
-    fi
-
     # QUIC interception is deliberately separate from the generic UDP proxy.
     # A configured QUIC listener gets the original service port via --on-port 0;
     # otherwise the same ports are dropped so HTTP/3 cannot bypass TLS policy.
@@ -494,10 +503,12 @@ function setup_tproxy {
         logit
 
         logit "Applying local lookup for sockets"
-        ip rule add fwmark ${DIVERT_FWMARK}/${DIVERT_FWMASK} lookup ${DIVERT_IP_RULE}
+        python3 "${SMITH_POLICY_HELPER}" 4 "${DIVERT_RULE_PRIORITY}" \
+            "${DIVERT_FWMARK}" "${DIVERT_FWMASK}" "${DIVERT_IP_RULE}" || return 1
         ip route add local 0.0.0.0/0 dev lo table ${DIVERT_IP_RULE}
 
-        ip -6 rule add fwmark ${DIVERT_FWMARK}/${DIVERT_FWMASK} lookup ${DIVERT_IP_RULE}
+        python3 "${SMITH_POLICY_HELPER}" 6 "${DIVERT_RULE_PRIORITY}" \
+            "${DIVERT_FWMARK}" "${DIVERT_FWMASK}" "${DIVERT_IP_RULE}" || return 1
         ip -6 route add local ::/0 dev lo table ${DIVERT_IP_RULE}
 
         logit " done"
@@ -873,21 +884,21 @@ tenant_apply $1 $2
 
 
 # source defaults - could be used to override variables above
-if [[ -f "${SMITHPROXY_CONFIG_DIR}/smithproxy.startup.cfg" ]]; then
- . "${SMITHPROXY_CONFIG_DIR}/smithproxy.startup.cfg" $1 "before"
+if [[ -f "${SX_STARTUP}" ]]; then
+ . "${SX_STARTUP}" $1 "before"
 fi
 
 case "$1" in
 
     stop|bypass)
-      setup_tproxy $1
+      setup_tproxy $1 || exit 1
       setup_redirect $1
 
       ;;
 
     start|unbypass)
     if [[ ${SMITH_RUN_TRANSPARENT} -gt 0 ]]; then
-        setup_tproxy $1
+        setup_tproxy $1 || exit 1
     fi
 
     if [[ ${SMITH_RUN_REDIRECT} -gt 0 ]]; then
@@ -917,8 +928,8 @@ esac
 
 case "$1" in
     start|stop|bypass|unbypass)
-      if [[ -f "${SMITHPROXY_CONFIG_DIR}/smithproxy.startup.cfg" ]]; then
-       . "${SMITHPROXY_CONFIG_DIR}/smithproxy.startup.cfg" $1 "after"
+      if [[ -f "${SX_STARTUP}" ]]; then
+       . "${SX_STARTUP}" $1 "after"
       fi
       ;;
 esac

@@ -312,7 +312,7 @@ configuration parse_config(const std::string& text, const tenant_selection* tena
 
 // Read the main configuration through CFtar without modifying the archive.
 configuration load_config(const std::string& path) {
-    const auto archive = sx::cfg::CfgArchive::open({path, "", std::nullopt, path});
+    const auto archive = sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), {path, "", std::nullopt, path});
     return parse_config(std::string(archive.main_config()));
 }
 } // namespace sx::networkd

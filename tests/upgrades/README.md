@@ -23,9 +23,11 @@ python3 tests/upgrades/cftar_upgrade.py \
   --output /var/tmp/cftar-upgrade-unique-run
 ```
 
-`--master-source` must match the master binary. The CLI helper comes from this
-suite's source checkout. Build both binaries from recorded commits first; the
-suite records binary hashes and its own script hash in `builds.json`.
+`--master-source` must match the master binary. The suite uses its isolated
+historical plaintext client only against that pre-admin-stack executable. The
+candidate is always driven through its built `smithproxy-cli` and protected
+Unix sockets. Build both binaries from recorded commits first; the suite
+records binary hashes and its own script hash in `builds.json`.
 
 The seed step starts master, creates `upgrade_marker` with CIDR `192.0.2.0/24`,
 verifies it through CLI, and issues `save config`. Scenario copies relocate only
@@ -38,8 +40,8 @@ object and actual SOCKS forwarding through the running TLC process.
 - default `/etc/smithproxy` layout with legacy-tree retirement, under a private `/etc` mount;
 - custom `.cfg`, extensionless, and alternative-suffix configuration names;
 - existing backup, directory at backup name, and symlink at backup name;
-- read-only migration directory and successful retry;
-- actual ENOSPC on an isolated tmpfs and successful retry after freeing space;
+- read-only migration directory and successful retry (an older schema fails closed if its required save is impossible);
+- actual ENOSPC on an isolated tmpfs and successful retry after freeing space; an older schema may reject startup without modifying its original configuration;
 - read-only legacy retirement and successful retry without native config loss;
 - corrupt native archive with valid legacy config (no fallback);
 - missing native archive after successful retirement (no `.old` fallback);
@@ -70,3 +72,21 @@ This is not a power-loss or storage-controller durability test. SIGKILL tests
 process failure after completed activation, not every individual instruction in
 migration. It also does not exercise package-manager scripts or production
 traffic load. Keep the full P8 gate separate.
+
+## Tenant upgrade matrix
+
+`tenant_upgrade_matrix.py` compares a legacy baseline without the tenant hotfix
+against the candidate, then exercises default/tenant migration order, concurrent
+starts, shared certificates and templates, distinct tenant credentials, repeated
+starts, tenant-local saves, and staged installation of both legacy and native
+layouts. Only the baseline uses the historical plaintext test client; candidate
+and staged-install runs use `smithproxy-cli`.
+It uses private user/network/PID/mount namespaces. Firewall commands are recorded
+by stubs; real proxy processes forward SOCKS traffic. It does not run systemd or a
+distribution package manager.
+
+Pass `--build`, `--baseline` (directory containing the baseline `smithproxy` and
+`smithproxy.startup.sh`), and a fresh `--output` directory. Optional
+`--legacy-config` accepts a configuration saved by an older release; `--only`
+selects one named scenario. The baseline should differ only by the hotfix, and
+both binaries must use compatible dependencies.

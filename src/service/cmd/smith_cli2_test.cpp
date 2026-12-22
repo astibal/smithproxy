@@ -5,6 +5,7 @@
 #include <log/logger.hpp>
 #include <policy/addrobj.hpp>
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/cmd/cli_socket_io.hpp>
 #include <service/http/async_request.hpp>
 #include <utils/str.hpp>
 
@@ -13,6 +14,7 @@
 
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <memory>
 #include <mutex>
@@ -24,16 +26,19 @@ namespace {
 
 bool exec_mode(const libcli2::Context& context) { return context.mode == "0"; }
 
-void write_all(int fd, std::string_view output) {
-    while (!output.empty()) {
-        const ssize_t written = ::send(fd, output.data(), output.size(), MSG_NOSIGNAL);
-        if (written > 0) {
-            output.remove_prefix(static_cast<std::size_t>(written));
-            continue;
-        }
-        if (written < 0 && errno == EINTR) continue;
-        return;
+bool write_cli_response(int source_fd, std::string_view output) {
+    const auto targets = Log::get()->remote_targets_snapshot();
+    const auto found = std::find_if(targets->begin(), targets->end(),
+        [source_fd](const auto& target) {
+            return target->source_fd == source_fd;
+        });
+    if(found == targets->end()) {
+        return false;
     }
+
+    const auto& target = *found;
+    const auto write = std::scoped_lock(target->write_mutex);
+    return sx::cli::write_all(target->fd, output);
 }
 
 unsigned short random_id() {
@@ -141,17 +146,34 @@ void register_smithproxy_cli2_test(libcli2::Cli& cli) {
         .available_if(exec_mode)
         .argument({"url", "Webhook URL", true, false})
         .handler([](libcli2::Context& context, const libcli2::Invocation& invocation) {
+            const auto settings = sx::http::AsyncRequest::settings_snapshot();
+            if(!settings.enabled) {
+                context.print(libcli2::Style::error, "webhooks are disabled");
+                return -1;
+            }
+            if(SmithProxy::instance().terminate_flag) {
+                context.print(libcli2::Style::error, "Smithproxy is stopping");
+                return -1;
+            }
+
             const int fd = context.io_handle;
-            sx::http::AsyncRequest::emit_url(invocation.arguments.front(), R"({"key": "value"})", [fd](auto reply) {
-                if (!Log::get()->remote_target_profile(fd)) return;
+            const bool queued = sx::http::AsyncRequest::emit_url(
+                invocation.arguments.front(), R"({"key": "value"})", [fd](auto reply) {
                 // AsyncRequest uses a negative response code for its internal
                 // initialization hook. It is not a remote HTTP response.
-                if (reply && reply->response.first <= 0) return;
+                if(reply && reply->response.first <= 0) {
+                    return;
+                }
                 const long code = reply ? reply->response.first : -1;
                 const std::string message = reply ? reply->response.second : "request failed";
                 const std::string output = "Response: " + std::to_string(code) + ":" + message + "\r\n";
-                write_all(fd, output);
+                write_cli_response(fd, output);
             });
+            if(!queued) {
+                context.print(libcli2::Style::error,
+                              "webhook request could not be queued");
+                return -1;
+            }
             return 0;
         });
 }

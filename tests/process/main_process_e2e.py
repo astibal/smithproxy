@@ -38,7 +38,7 @@ def main() -> None:
         malformed.write_text("settings = { definitely-not-valid")
 
         invoke(binary, source, runtime, ["--help"], 0, "Utility options")
-        invoke(binary, source, runtime, ["--version"], 0, "+")
+        invoke(binary, source, runtime, ["--version"], 0, "(socle ")
         invoke(binary, source, runtime, ["--unknown-option"], 1, "unknown option")
         invoke(binary, source, runtime, ["--tenant-index", "7"], 1, "unknown option")
         invoke(binary, source, runtime,

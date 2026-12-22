@@ -38,7 +38,8 @@ ConfigCollectionKind collection_kind(std::string_view path) {
         "proto_objects", "port_objects", "address_objects", "detection_profiles", "content_profiles",
         "tls_ca", "tls_profiles", "ssh_profiles", "alg_dns_profiles", "auth_profiles", "routing",
     };
-    if (path == "policy" || signature_section(path) || content_rules_section(path) || signature_flow_section(path))
+    if (path == "policy" || path == "settings.interfaces" || signature_section(path) ||
+        content_rules_section(path) || signature_flow_section(path))
         return ConfigCollectionKind::ordered_objects;
     if (named.find(path) != named.end()) return ConfigCollectionKind::named_objects;
     return ConfigCollectionKind::none;
@@ -76,6 +77,7 @@ bool add_ordered_entry(libconfig::Setting& list, std::string_view path,
         if (named_signature) {
             item.add("name", libconfig::Setting::TypeString) = arguments.front();
             item.add("cat", libconfig::Setting::TypeString) = "custom";
+            item.add("on_match_error", libconfig::Setting::TypeString) = "continue";
             item.add("side", libconfig::Setting::TypeString) = "client";
             if (path == "detection_signatures") item.add("group", libconfig::Setting::TypeString) = "base";
             item.add("flow", libconfig::Setting::TypeList);

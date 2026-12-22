@@ -6,8 +6,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -102,6 +105,31 @@ TEST(CliSocketIo, BlockingClientIsMadeNonblockingBeforeServing) {
     ::close(sockets[1]);
 }
 
+TEST(CliSocketIo, AsynchronousWriterWaitsForNonblockingSocket) {
+    int sockets[2] {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                           0, sockets), 0);
+
+    std::string block(64 * 1024, 'x');
+    while(::send(sockets[0], block.data(), block.size(), MSG_NOSIGNAL) > 0) {}
+    ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+    std::atomic_bool release {false};
+    std::thread reader([&] {
+        while(!release.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::array<char, 64 * 1024> buffer {};
+        while(::recv(sockets[1], buffer.data(), buffer.size(), 0) > 0) {}
+    });
+
+    release.store(true, std::memory_order_release);
+    EXPECT_TRUE(sx::cli::write_all(sockets[0], "asynchronous response", 1000));
+    ::shutdown(sockets[0], SHUT_RDWR);
+    ::close(sockets[0]);
+    reader.join();
+    ::close(sockets[1]);
+}
+
 class ConfigCli2Test : public testing::Test {
 protected:
     void SetUp() override {
@@ -117,7 +145,16 @@ protected:
             );
             signatures = ();
         )");
+        prototype_config.readString(R"(
+            policy = (
+                { name = ""; proto = "tcp"; src = []; features = []; }
+            );
+        )");
         access.root = [&]() -> libconfig::Setting& { return config.getRoot(); };
+        access.prototype = [&](std::string_view path) -> libconfig::Setting const* {
+            return path.substr(0, 7) == "policy."
+                ? &prototype_config.lookup("policy.[0]") : nullptr;
+        };
         access.collection_kind = [](std::string_view path) {
             if (path == "policy" || path == "signatures") return ConfigCollectionKind::ordered_objects;
             if (path == "objects") return ConfigCollectionKind::named_objects;
@@ -217,6 +254,7 @@ protected:
     }
 
     libconfig::Config config;
+    libconfig::Config prototype_config;
     ConfigCli2Access access;
     std::unique_ptr<ConfigCli2Session> state;
     libcli2::Cli cli;
@@ -237,7 +275,7 @@ INSTANTIATE_TEST_SUITE_P(AllConfigOnlyCommands, ConfigCommandBeforeMode,
                     "remove [0]", "move [0] top", "where", "end"));
 
 TEST_F(ConfigCli2Test, NavigatesLiveConfigurationWithoutNumericModes) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     auto root = cli.complete("edit p", context);
     ASSERT_EQ(root.items.size(), 1U);
     EXPECT_EQ(root.items.front().value, "policy");
@@ -250,7 +288,7 @@ TEST_F(ConfigCli2Test, NavigatesLiveConfigurationWithoutNumericModes) {
 
 TEST_F(ConfigCli2Test, UnprivilegedSessionCanInspectButCannotMutateConfiguration) {
     context.privilege = 0;
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy first", context));
     EXPECT_EQ(state->path(), "policy.[0]");
     EXPECT_TRUE(cli.execute("where", context));
@@ -282,7 +320,7 @@ TEST_F(ConfigCli2Test, MutationAuthorizationReceivesTheCanonicalTargetAndOperati
     libcli2::Cli authorized_cli;
     state->register_commands(authorized_cli);
 
-    ASSERT_TRUE(authorized_cli.execute("configure terminal", context));
+    ASSERT_TRUE(authorized_cli.execute("configure engine", context));
     ASSERT_TRUE(authorized_cli.execute("edit policy first", context));
     ASSERT_TRUE(authorized_cli.execute("set proto udp", context));
     EXPECT_EQ(last_set, "policy.[0]:proto=udp");
@@ -290,7 +328,7 @@ TEST_F(ConfigCli2Test, MutationAuthorizationReceivesTheCanonicalTargetAndOperati
 }
 
 TEST_F(ConfigCli2Test, PolicyCanBeEditedByNamePlainIndexOrExplicitIndex) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
 
     ASSERT_TRUE(cli.execute("edit policy first", context));
     EXPECT_EQ(state->path(), "policy.[0]");
@@ -306,7 +344,7 @@ TEST_F(ConfigCli2Test, PolicyCanBeEditedByNamePlainIndexOrExplicitIndex) {
 
 TEST_F(ConfigCli2Test, UnnamedPolicyCompletesWithItsPlainIndex) {
     config.lookup("policy.[1]").remove("name");
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
 
     const auto result = cli.complete("edit 1", context);
@@ -318,13 +356,13 @@ TEST_F(ConfigCli2Test, UnnamedPolicyCompletesWithItsPlainIndex) {
 
 TEST_F(ConfigCli2Test, DuplicatePolicyNameIsRejectedAsAmbiguous) {
     config.lookup("policy.[1].name") = "first";
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     EXPECT_FALSE(cli.execute("edit policy first", context));
     EXPECT_TRUE(state->path().empty());
 }
 
 TEST_F(ConfigCli2Test, CompletionReadsCurrentNodeAndPreviousArgument) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy [0]", context));
 
     auto properties = cli.complete("set pr", context);
@@ -336,8 +374,73 @@ TEST_F(ConfigCli2Test, CompletionReadsCurrentNodeAndPreviousArgument) {
     EXPECT_EQ(values.items.front().value, "udp");
 }
 
+TEST_F(ConfigCli2Test, SetCompletionHonorsDocumentPropertyPolicy) {
+    access.can_set_property = [](
+        std::string_view,
+        const std::string_view property) {
+
+        return property != "features";
+    };
+    ConfigCli2Session filtered_state(access);
+    libcli2::Cli filtered_cli;
+    filtered_state.register_commands(filtered_cli);
+    libcli2::Context filtered_context;
+    filtered_context.user_data = &filtered_state;
+    filtered_context.privilege = 15;
+
+    ASSERT_TRUE(filtered_cli.execute("configure engine", filtered_context));
+    ASSERT_TRUE(filtered_cli.execute("edit policy [0]", filtered_context));
+    EXPECT_TRUE(filtered_cli.complete("set f", filtered_context).items.empty());
+
+    const auto toggle = filtered_cli.complete("toggle f", filtered_context);
+    ASSERT_EQ(toggle.items.size(), 1U);
+    EXPECT_EQ(toggle.items.front().value, "features");
+}
+
+TEST_F(ConfigCli2Test, CommandsAreOfferedOnlyWhereTheyApply) {
+    ASSERT_TRUE(cli.execute("configure engine", context));
+
+    const auto root = cli.complete("", context);
+    EXPECT_TRUE(std::any_of(
+        root.items.begin(), root.items.end(),
+        [](const auto& item) { return item.value == "edit"; }));
+    EXPECT_TRUE(std::none_of(
+        root.items.begin(), root.items.end(),
+        [](const auto& item) {
+            return item.value == "set" || item.value == "toggle";
+        }));
+
+    ASSERT_TRUE(cli.execute("edit policy [0]", context));
+    const auto entry = cli.complete("", context);
+    EXPECT_TRUE(std::none_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "edit"; }));
+    EXPECT_TRUE(std::any_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "set"; }));
+    EXPECT_TRUE(std::any_of(
+        entry.items.begin(), entry.items.end(),
+        [](const auto& item) { return item.value == "toggle"; }));
+}
+
+TEST_F(ConfigCli2Test, CompletionIncludesPropertiesMissingFromTheLiveObject) {
+    ASSERT_TRUE(cli.execute("configure engine", context));
+    ASSERT_TRUE(cli.execute("edit policy [1]", context));
+
+    const auto scalar = cli.complete("set s", context);
+    ASSERT_EQ(scalar.items.size(), 1U);
+    EXPECT_EQ(scalar.items.front().value, "src");
+
+    const auto collection = cli.complete("toggle f", context);
+    ASSERT_EQ(collection.items.size(), 1U);
+    EXPECT_EQ(collection.items.front().value, "features");
+
+    EXPECT_TRUE(cli.execute("set src any", context));
+    EXPECT_EQ(last_set, "policy.[1]:src=any");
+}
+
 TEST_F(ConfigCli2Test, SetForwardsAllValuesIncludingQuotedTokens) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy [0]", context));
     ASSERT_TRUE(cli.execute("set proto tcp 'two words' udp", context));
     EXPECT_EQ(last_values, (std::vector<std::string>{"tcp", "two words", "udp"}));
@@ -355,7 +458,7 @@ TEST_F(ConfigCli2Test, SetConfirmationRunsBeforeMutationAndReceivesCanonicalLoca
     libcli2::Cli confirmed_cli;
     state->register_commands(confirmed_cli);
 
-    ASSERT_TRUE(confirmed_cli.execute("configure terminal", context));
+    ASSERT_TRUE(confirmed_cli.execute("configure engine", context));
     ASSERT_TRUE(confirmed_cli.execute("edit policy 0", context));
     EXPECT_TRUE(confirmed_cli.execute("set proto udp", context));
     EXPECT_EQ(request, "policy.[0]:proto=udp");
@@ -380,7 +483,7 @@ TEST_F(ConfigCli2Test, EmptyConfirmationPromptDoesNotRequireAConfirmer) {
     libcli2::Cli confirmed_cli;
     state->register_commands(confirmed_cli);
 
-    ASSERT_TRUE(confirmed_cli.execute("configure terminal", context));
+    ASSERT_TRUE(confirmed_cli.execute("configure engine", context));
     ASSERT_TRUE(confirmed_cli.execute("edit policy 0", context));
     EXPECT_TRUE(confirmed_cli.execute("set proto udp", context));
     EXPECT_EQ(confirmation_requests, 1);
@@ -388,7 +491,7 @@ TEST_F(ConfigCli2Test, EmptyConfirmationPromptDoesNotRequireAConfirmer) {
 }
 
 TEST_F(ConfigCli2Test, EndWalksBackThenLeavesConfigurationMode) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit settings cli", context));
     ASSERT_TRUE(state->active());
 
@@ -399,18 +502,207 @@ TEST_F(ConfigCli2Test, EndWalksBackThenLeavesConfigurationMode) {
     EXPECT_FALSE(state->active());
 }
 
+TEST_F(ConfigCli2Test, DedicatedConfigureCommandSelectsDocumentWithoutLeakingPathPrefixes) {
+    libconfig::Config admin_config;
+    auto& administrators = admin_config.getRoot().add(
+        "administrators", libconfig::Setting::TypeList);
+    auto& administrator = administrators.add(libconfig::Setting::TypeGroup);
+    administrator.add("name", libconfig::Setting::TypeString) = "alice";
+    administrator.add("enabled", libconfig::Setting::TypeBoolean) = true;
+
+    std::string changed_path;
+    ConfigCli2Access admin_access;
+    admin_access.root = [&admin_config]() -> libconfig::Setting& {
+        return admin_config.getRoot();
+    };
+    admin_access.set = [&changed_path](
+        std::string_view path, std::string_view property,
+        const std::vector<std::string>&, std::string&) {
+        changed_path = std::string(path) + ":" + std::string(property);
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(admin_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    const auto root = mounted_cli.complete("configure a", context);
+    ASSERT_EQ(root.items.size(), 1U);
+    EXPECT_EQ(root.items.front().value, "admin");
+
+    ASSERT_TRUE(mounted_cli.execute("configure admin", context));
+    const auto nested = mounted_cli.complete("edit adm", context);
+    ASSERT_EQ(nested.items.size(), 1U);
+    EXPECT_EQ(nested.items.front().value, "administrators");
+
+    ASSERT_TRUE(mounted_cli.execute("edit administrators alice", context));
+    EXPECT_EQ(state->path(), "admin/administrators.[0]");
+    ASSERT_TRUE(mounted_cli.execute("set enabled false", context));
+    EXPECT_EQ(changed_path, "administrators.[0]:enabled");
+
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    EXPECT_EQ(state->path(), "admin");
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    EXPECT_FALSE(state->active());
+}
+
+TEST_F(ConfigCli2Test, SelectedDocumentDoesNotRepeatItsNamedRoot) {
+    libconfig::Config gui_config;
+    auto& gui = gui_config.getRoot().add("gui", libconfig::Setting::TypeGroup);
+    auto& smithproxy = gui.add("smithproxy", libconfig::Setting::TypeGroup);
+    smithproxy.add("credential_enabled", libconfig::Setting::TypeBoolean) = true;
+
+    std::string changed_path;
+    ConfigCli2Access gui_access;
+    gui_access.root = [&gui]() -> libconfig::Setting& { return gui; };
+    gui_access.set = [&changed_path](
+        std::string_view path, std::string_view property,
+        const std::vector<std::string>&, std::string&) {
+        changed_path = std::string(path) + ":" + std::string(property);
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"gui", "GUI configuration", std::move(gui_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure gui", context));
+    const auto nested = mounted_cli.complete("edit ", context);
+    ASSERT_EQ(nested.items.size(), 1U);
+    EXPECT_EQ(nested.items.front().value, "smithproxy");
+
+    EXPECT_FALSE(mounted_cli.execute("edit gui", context));
+    ASSERT_TRUE(mounted_cli.execute("edit smithproxy", context));
+    EXPECT_EQ(state->path(), "gui/smithproxy");
+    ASSERT_TRUE(mounted_cli.execute("set credential_enabled false", context));
+    EXPECT_EQ(changed_path, "smithproxy:credential_enabled");
+}
+
+TEST_F(ConfigCli2Test, SelectedDocumentAcceptsSecretsOnlyThroughTheInteractiveReader) {
+    libconfig::Config admin_config;
+    auto& administrators = admin_config.getRoot().add(
+        "administrators", libconfig::Setting::TypeList);
+    auto& administrator = administrators.add(libconfig::Setting::TypeGroup);
+    administrator.add("name", libconfig::Setting::TypeString) = "alice";
+    administrator.add("password", libconfig::Setting::TypeString) = "<hidden>";
+
+    std::vector<std::string> prompts;
+    std::vector<std::string> received_secrets;
+    std::vector<std::string> notices;
+    ConfigCli2Access admin_access;
+    admin_access.root = [&admin_config]() -> libconfig::Setting& {
+        return admin_config.getRoot();
+    };
+    admin_access.can_add = [](std::string_view path) {
+        return path == "administrators";
+    };
+    admin_access.collection_kind = [](std::string_view path) {
+        return path == "administrators"
+            ? ConfigCollectionKind::named_objects : ConfigCollectionKind::none;
+    };
+    admin_access.secure_set = [&received_secrets](
+        std::string_view, std::string_view property,
+        const std::vector<std::string>& values,
+        const ConfigCli2Access::SecretReader& read_secret,
+        const ConfigCli2Access::SuccessReporter& report_success,
+        std::string&) {
+        if(property != "password" || !values.empty()) return false;
+        std::string secret;
+        if(!read_secret("New password: ", secret)) return false;
+        received_secrets.push_back(std::move(secret));
+        report_success("Password changed.");
+        return true;
+    };
+    admin_access.secure_add = [&received_secrets](
+        std::string_view, const std::vector<std::string>&,
+        const ConfigCli2Access::SecretReader& read_secret,
+        std::string&) {
+        std::string secret;
+        if(!read_secret("New password: ", secret)) return false;
+        received_secrets.push_back(std::move(secret));
+        return true;
+    };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(admin_access)}}));
+    state->set_secret_reader([&prompts](std::string_view prompt, std::string& value) {
+        prompts.emplace_back(prompt);
+        value = "not-on-the-command-line";
+        return true;
+    });
+    context.user_data = state.get();
+    context.write = [&notices](const std::string_view message) {
+        notices.emplace_back(message);
+    };
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure admin", context));
+    ASSERT_TRUE(mounted_cli.execute("edit administrators alice", context));
+    EXPECT_FALSE(mounted_cli.execute("set password visible-secret", context));
+    ASSERT_TRUE(mounted_cli.execute("set password", context));
+    ASSERT_TRUE(mounted_cli.execute("end", context));
+    ASSERT_TRUE(mounted_cli.execute("edit administrators", context));
+    ASSERT_TRUE(mounted_cli.execute("add bob", context));
+
+    EXPECT_EQ(prompts, (std::vector<std::string>{"New password: ", "New password: "}));
+    EXPECT_EQ(received_secrets,
+              (std::vector<std::string>{"not-on-the-command-line", "not-on-the-command-line"}));
+    ASSERT_FALSE(notices.empty());
+    EXPECT_EQ(notices.back(), "Password changed.");
+}
+
+TEST_F(ConfigCli2Test, ResetLeavesOnlyTheSelectedDocument) {
+    libconfig::Config mounted_config;
+    int primary_leaves = 0;
+    int mounted_leaves = 0;
+    access.leave = [&primary_leaves] { ++primary_leaves; };
+
+    ConfigCli2Access mounted_access;
+    mounted_access.root = [&mounted_config]() -> libconfig::Setting& {
+        return mounted_config.getRoot();
+    };
+    mounted_access.leave = [&mounted_leaves] { ++mounted_leaves; };
+
+    state.reset(new ConfigCli2Session(
+        access,
+        {{"admin", "Administrator configuration", std::move(mounted_access)}}));
+    context.user_data = state.get();
+    libcli2::Cli mounted_cli;
+    state->register_commands(mounted_cli);
+
+    ASSERT_TRUE(mounted_cli.execute("configure admin", context));
+    state->reset();
+
+    EXPECT_EQ(mounted_leaves, 1);
+    EXPECT_EQ(primary_leaves, 0);
+    EXPECT_FALSE(state->active());
+}
+
 TEST_F(ConfigCli2Test, ConfigureCannotBeEnteredTwiceAndResetReturnsToExecCommands) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
     EXPECT_FALSE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
+    const auto config_commands = cli.complete("", context);
+    EXPECT_TRUE(std::none_of(
+        config_commands.items.begin(), config_commands.items.end(),
+        [](const auto& item) { return item.value == "configure"; }));
+    EXPECT_FALSE(cli.execute("configure engine", context));
     state->reset();
     EXPECT_FALSE(state->active());
-    EXPECT_TRUE(cli.execute("configure terminal", context));
+    EXPECT_TRUE(cli.execute("configure engine", context));
 }
 
 TEST_F(ConfigCli2Test, InvalidEditIsAtomicAndReportsAnError) {
     std::vector<std::string> output;
     context.write = [&](std::string_view value) { output.emplace_back(value); };
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     EXPECT_FALSE(cli.execute("edit [99]", context));
     EXPECT_EQ(state->path(), "policy");
@@ -419,7 +711,7 @@ TEST_F(ConfigCli2Test, InvalidEditIsAtomicAndReportsAnError) {
 }
 
 TEST_F(ConfigCli2Test, ValueArraysArePropertiesAndCannotBeEnteredAsSections) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy [0]", context));
 
     const auto completion = cli.complete("edit ", context);
@@ -431,7 +723,7 @@ TEST_F(ConfigCli2Test, ValueArraysArePropertiesAndCannotBeEnteredAsSections) {
 }
 
 TEST_F(ConfigCli2Test, SetToggleAndRemoveEnforceRequiredArguments) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy [0]", context));
     EXPECT_FALSE(cli.execute("set", context));
     EXPECT_FALSE(cli.execute("set proto", context));
@@ -444,7 +736,7 @@ TEST_F(ConfigCli2Test, SetToggleAndRemoveEnforceRequiredArguments) {
 TEST_F(ConfigCli2Test, WherePrintsRootAndNestedCanonicalPaths) {
     std::vector<std::string> output;
     context.write = [&](std::string_view value) { output.emplace_back(value); };
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("where", context));
     EXPECT_EQ(output.back(), "/");
     ASSERT_TRUE(cli.execute("edit policy [1]", context));
@@ -453,7 +745,7 @@ TEST_F(ConfigCli2Test, WherePrintsRootAndNestedCanonicalPaths) {
 }
 
 TEST_F(ConfigCli2Test, AddAndRemoveAreImmediatelyVisibleToCompletion) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     ASSERT_TRUE(cli.execute("add third", context));
 
@@ -469,7 +761,7 @@ TEST_F(ConfigCli2Test, AddAndRemoveAreImmediatelyVisibleToCompletion) {
 TEST_F(ConfigCli2Test, ToggleAndMoveUseTypedDynamicArguments) {
     auto& first = config.getRoot().lookup("policy.[0]");
     first.add("tags", libconfig::Setting::TypeArray).add(libconfig::Setting::TypeString) = "one";
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy [0]", context));
     EXPECT_TRUE(cli.execute("toggle tags two", context));
     EXPECT_EQ(last_set, "policy.[0]:tags");
@@ -484,7 +776,7 @@ TEST_F(ConfigCli2Test, ToggleAndMoveUseTypedDynamicArguments) {
 }
 
 TEST_F(ConfigCli2Test, NamedObjectAddRemoveAndCompletionAreLive) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit objects", context));
     ASSERT_TRUE(cli.execute("add gamma", context));
     EXPECT_TRUE(config.exists("objects.gamma"));
@@ -498,7 +790,7 @@ TEST_F(ConfigCli2Test, NamedObjectAddRemoveAndCompletionAreLive) {
 }
 
 TEST_F(ConfigCli2Test, MultipleIndexedRemoveUsesOriginalIndexesAndIsAtomicOnError) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     ASSERT_TRUE(cli.execute("add third", context));
     ASSERT_TRUE(cli.execute("add fourth", context));
@@ -514,7 +806,7 @@ TEST_F(ConfigCli2Test, MultipleIndexedRemoveUsesOriginalIndexesAndIsAtomicOnErro
 }
 
 TEST_F(ConfigCli2Test, MoveSupportsEveryOperationAndActuallyChangesOrder) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     ASSERT_TRUE(cli.execute("add third", context));
     ASSERT_TRUE(cli.execute("add fourth", context));
@@ -534,7 +826,7 @@ TEST_F(ConfigCli2Test, MoveSupportsEveryOperationAndActuallyChangesOrder) {
 }
 
 TEST_F(ConfigCli2Test, MoveRejectsMissingOrUnexpectedTargetBeforeBackendMutation) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     EXPECT_FALSE(cli.execute("move [0] before", context));
     EXPECT_FALSE(cli.execute("move [0] top [1]", context));
@@ -542,14 +834,14 @@ TEST_F(ConfigCli2Test, MoveRejectsMissingOrUnexpectedTargetBeforeBackendMutation
 }
 
 TEST_F(ConfigCli2Test, RemoveAndMoveAreHiddenOutsideObjectCollections) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit settings cli", context));
     EXPECT_FALSE(cli.execute("remove port", context));
     EXPECT_FALSE(cli.execute("move [0] top", context));
 }
 
 TEST_F(ConfigCli2Test, IndexedEntryCompletionShowsItsSemanticName) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit policy", context));
     const auto result = cli.complete("edit fir", context);
     ASSERT_EQ(result.items.size(), 1U);
@@ -567,7 +859,7 @@ TEST_F(ConfigCli2Test, EntryDescriptionCanBeEnrichedWithoutChangingItsSelector) 
     libcli2::Cli custom_cli;
     state->register_commands(custom_cli);
 
-    ASSERT_TRUE(custom_cli.execute("configure terminal", context));
+    ASSERT_TRUE(custom_cli.execute("configure engine", context));
     ASSERT_TRUE(custom_cli.execute("edit policy", context));
     const auto result = custom_cli.complete("edit fir", context);
     ASSERT_EQ(result.items.size(), 1U);
@@ -576,7 +868,7 @@ TEST_F(ConfigCli2Test, EntryDescriptionCanBeEnrichedWithoutChangingItsSelector) 
 }
 
 TEST_F(ConfigCli2Test, AddIsAvailableForAnotherExplicitOrderedCollection) {
-    ASSERT_TRUE(cli.execute("configure terminal", context));
+    ASSERT_TRUE(cli.execute("configure engine", context));
     ASSERT_TRUE(cli.execute("edit signatures", context));
     ASSERT_TRUE(cli.execute("add named-signature", context));
     const auto result = cli.complete("edit named", context);

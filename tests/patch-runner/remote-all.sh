@@ -17,6 +17,9 @@ for ((i=1; i<${#ORIGINAL_ARGS[@]}; i++)); do
         --remote) ((i += 1)) ;;
         --local) ;;
         --dir) ((i += 1)) ;;
+        # The coordinator already applied this label to WORK_DIR. Passing it
+        # again would move the remote report away from REMOTE_RUN/results.
+        --unique|--unique=*) ;;
         --build-dir|--shared-binary|--proxy-nightmare-root)
             echo "$argument names a coordinator-local path and cannot be used with remote-all execution" >&2
             exit 2
@@ -38,8 +41,12 @@ tar -C "$ROOT" --anchored --exclude='./.git' --exclude='./build' \
     --exclude='./build-*' --exclude='./cmake-build-*' --exclude='./Testing' -cf - . | \
     ssh "${SSH_OPTIONS[@]}" "$TARGET" "tar -C '$REMOTE_SOURCE' -xf -"
 
-for runtime in curl-http3 quic-python; do
-    local_runtime=$ROOT/../$runtime
+for runtime in curl-http3 quic-python native-h3; do
+    case "$runtime" in
+        curl-http3) local_runtime=${CURL_HTTP3_PREFIX:-$ROOT/../curl-http3} ;;
+        quic-python) local_runtime=${QUIC_PYTHON_PREFIX:-$ROOT/../quic-python} ;;
+        native-h3) local_runtime=${NATIVE_H3_PREFIX:-$ROOT/../native-h3} ;;
+    esac
     [[ ! -d $local_runtime ]] || {
         echo "REMOTE-ALL stage runtime=$runtime"
         ssh "${SSH_OPTIONS[@]}" "$TARGET" "mkdir -p '$WORK_DIR/$runtime'"

@@ -74,7 +74,7 @@ older configuration retain `insecure` to avoid changing existing traffic.
 ## CLI configuration
 
 ```text
-configure terminal
+configure engine
 edit ssh_profiles
 add inspected
 edit inspected

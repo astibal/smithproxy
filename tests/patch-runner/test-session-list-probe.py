@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Regression tests for loaded CLI snapshot framing."""
-import importlib.util
+"""Regression tests for authenticated CLI prompt framing."""
 import pathlib
+import sys
 import unittest
 
 
-MODULE_PATH = pathlib.Path(__file__).parent / "harness" / "session-list-probe.py"
-SPEC = importlib.util.spec_from_file_location("session_list_probe", MODULE_PATH)
-PROBE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(PROBE)
+HARNESS = pathlib.Path(__file__).parent / "harness"
+sys.path.insert(0, str(HARNESS))
+import admin_cli
 
 
 class PromptRecognitionTest(unittest.TestCase):
     def test_rejects_session_output_ending_in_privilege_marker(self):
         transcript = b"MitM|187|certificate subject: CN=# "
-        self.assertFalse(PROBE.is_cli_prompt(transcript, (b"# ", b"> ")))
+        self.assertIsNone(admin_cli.PROMPT.search(transcript))
 
     def test_accepts_plain_decorated_and_colored_prompts(self):
         prompts = (
@@ -27,31 +26,18 @@ class PromptRecognitionTest(unittest.TestCase):
         )
         for prompt in prompts:
             with self.subTest(prompt=prompt):
-                self.assertTrue(PROBE.is_cli_prompt(prompt, (b"# ", b"> ")))
-
-    def test_login_accepts_initial_privileged_prompt(self):
-        sent = []
-        def prompt(*markers):
-            response = b"\x1b[36msmithproxy(lab)\x1b[0m# "
-            self.assertTrue(PROBE.is_cli_prompt(response, markers))
-            return response
-        PROBE.enter_privileged_mode(prompt, sent.append)
-        self.assertEqual(sent, [])
-
-    def test_login_elevates_initial_unprivileged_prompt(self):
-        responses = iter((b"smithproxy(lab)> ", b"smithproxy(lab)# "))
-        sent = []
-        def prompt(*markers):
-            response = next(responses)
-            self.assertTrue(PROBE.is_cli_prompt(response, markers))
-            return response
-        PROBE.enter_privileged_mode(prompt, sent.append)
-        self.assertEqual(sent, [b"enable\r\n"])
+                plain = admin_cli.AdminCli._plain(prompt)
+                self.assertIsNotNone(admin_cli.PROMPT.search(plain))
 
     def test_honors_expected_privilege_marker(self):
         prompt = b"smithproxy(lab)> "
-        self.assertTrue(PROBE.is_cli_prompt(prompt, (b"> ",)))
-        self.assertFalse(PROBE.is_cli_prompt(prompt, (b"# ",)))
+        self.assertIsNotNone(admin_cli.PROMPT.search(prompt))
+
+    def test_strips_terminal_decoration_before_matching(self):
+        decorated = b"\x1b[36msmithproxy(lab)\x1b[0m# "
+        plain = admin_cli.AdminCli._plain(decorated)
+        self.assertEqual(plain, b"smithproxy(lab)# ")
+        self.assertIsNotNone(admin_cli.PROMPT.search(plain))
 
 
 if __name__ == "__main__":

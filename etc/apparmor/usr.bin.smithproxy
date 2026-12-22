@@ -52,6 +52,10 @@
 
   # write pidfiles
   /run/smithproxy* rw,
+  /run/smithproxy/ rw,
+  /run/smithproxy/{admin-auth,cli}.sock rw,
+  /run/smithproxy/tenant-*/ rw,
+  /run/smithproxy/tenant-*/{admin-auth,cli}.sock rw,
 
   # write logs
   /var/log/smithproxy* rw,

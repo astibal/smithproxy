@@ -54,6 +54,7 @@
 #include <service/cli/cli_broker.hpp>
 #include <service/httpd/httpd.hpp>
 #include <service/cfgapi/cfgapi.hpp>
+#include <service/ctlog.hpp>
 #include <service/network_context.hpp>
 #include <service/quic/worker_dispatcher.hpp>
 #include "service/http/webhooks.hpp"
@@ -149,7 +150,9 @@ void SmithProxy::create_api_thread() {
         return;
     }
     api_thread = std::shared_ptr<std::thread>(sx::webserver::create_httpd_thread(
-        sx::webserver::HttpSessions::api_port + tenant_index(), listener));
+        sx::webserver::HttpSessions::api_port + tenant_index(),
+        listener,
+        CfgFactory::get()->gui_enabled));
     if(api_thread) {
         pthread_setname_np( api_thread->native_handle(),
                             string_format("sxy_api_%d",tenant_index()).c_str());
@@ -748,6 +751,9 @@ void SmithProxy::run() {
                                    ? webhook_ping_interval - 10 : 0; // speed-up first ping
     unsigned int wh_nbr_seconds = 0;
     bool wh_hostname_snapshot_sent = false;
+    auto next_state_save = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    sx::ctlog::Worker ctlog_worker;
+    ctlog_worker.start();
 
 
 
@@ -756,6 +762,13 @@ void SmithProxy::run() {
             if(!cfg_daemonize)
                 std::cerr << "shutdown requested" << std::endl;
             break;
+        }
+
+        // Neighbor persistence is local state, independent of webhook delivery.
+        const auto state_now = std::chrono::steady_clock::now();
+        if (state_now >= next_state_save) {
+            state_save();
+            next_state_save = std::chrono::steady_clock::now() + std::chrono::minutes(1);
         }
 
         if(sx::http::webhooks::is_enabled()) {
@@ -778,7 +791,6 @@ void SmithProxy::run() {
                 }
                 sx::webserver::HttpSessions::cleanup();
 
-                state_save();
             }
             ++wh_ping_seconds;
 
@@ -838,6 +850,8 @@ void SmithProxy::run() {
         }
 #endif
     }
+
+    ctlog_worker.stop();
 
     auto bail_it = [this]{
         kill_proxies();
@@ -1177,7 +1191,7 @@ bool SmithProxy::init_syslog() {
 bool SmithProxy::load_config(std::string& config_f, bool reload) {
     sx::cfg::CfgArchive::Paths paths;
     paths.explicit_config = config_f;
-    return load_config(sx::cfg::CfgArchive::open(std::move(paths)), reload);
+    return load_config(sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(paths)), reload);
 }
 
 // Install one already selected source into CfgFactory, then apply the parsed
@@ -1243,7 +1257,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
             //init crashlog file with dafe default
             this_daemon->set_crashlog("/tmp/smithproxy_crash.log");
 
-            if(load_if_exists(CfgFactory::cfg_root()["settings"], "log_file",CfgFactory::get()->log_file_base)) {
+            const bool log_file_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "log_file",
+                CfgFactory::get()->log_file_base);
+
+            if(log_file_loaded) {
 
                 CfgFactory::get()->log_file = CfgFactory::get()->log_file_base;
 
@@ -1271,7 +1290,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
                 }
             }
             //
-            if(load_if_exists(CfgFactory::cfg_root()["settings"], "sslkeylog_file", CfgFactory::get()->sslkeylog_file_base)) {
+            const bool key_log_file_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "sslkeylog_file",
+                CfgFactory::get()->sslkeylog_file_base);
+
+            if(key_log_file_loaded) {
 
                 CfgFactory::get()->sslkeylog_file = CfgFactory::get()->sslkeylog_file_base;
 
@@ -1304,7 +1328,12 @@ bool SmithProxy::apply_config_hooks(bool reload) {
                 }
             }
 
-            if(load_if_exists(CfgFactory::cfg_root()["settings"],"log_console", CfgFactory::get()->log_console)) {
+            const bool console_log_loaded = load_if_exists_or_keep(
+                CfgFactory::cfg_root()["settings"],
+                "log_console",
+                CfgFactory::get()->log_console);
+
+            if(console_log_loaded) {
                 Log::get()->dup2_cout(CfgFactory::get()->log_console);
             }
         }

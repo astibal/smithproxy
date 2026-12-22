@@ -55,13 +55,17 @@
 
 #include <socle.hpp>
 #include <main.hpp>
+#include <status_build_info.hpp>
 
 
 #include <service/cfgapi/cfgapi.hpp>
+#include <utils/crypto.hpp>
 #include <resources/default_templates.hpp>
 #include <service/cfgapi/cfg_save.hpp>
+#include <service/cfgapi/capture_quota.hpp>
 #include <service/cfgapi/cfg_numeric.hpp>
 #include <service/cfgapi/cfg_serialization.hpp>
+#include <service/cfgapi/tls_ca_config.hpp>
 #include <service/cfgapi/cfgvalue.hpp>
 #include <service/privileged_file.hpp>
 #include <service/gre_broker.hpp>
@@ -71,6 +75,7 @@
 #include <policy/policy.hpp>
 #include <inspect/sigfactory.hpp>
 #include <inspect/sxsignature.hpp>
+#include <inspect/pcre2_match.hpp>
 
 #include <proxy/httpconnect/httpconnect.hpp>
 #include <proxy/mitmproxy.hpp>
@@ -214,6 +219,14 @@ sx::cfg::ResourceWriteResult CfgFactory::write_archive_resource(
     std::string path,
     std::optional<std::string> content,
     bool executable) {
+    if(!sx::cfg::CfgManifest::is_resource_path(sx::cfg::smithproxy_schema(), path)) {
+        return {
+            sx::cfg::ResourceWriteStatus::invalid_resource,
+            board()->revision_state(),
+            {},
+            "configuration control files require a typed Core API",
+        };
+    }
     auto factory = get();
     sx::cfg::CfgResourceWriter writer({
         *board(), *write_gate(), lock(), factory->archive_storage_,
@@ -222,8 +235,269 @@ sx::cfg::ResourceWriteResult CfgFactory::write_archive_resource(
                         std::move(path), std::move(content), executable);
 }
 
+sx::cfg::ResourceWriteResult CfgFactory::write_archive_config(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string path,
+    std::string content) {
+    const auto schema = sx::cfg::smithproxy_schema();
+    const bool root_path = path.find('/') == std::string::npos;
+    const bool config_extension =
+        path.size() > 4U && path.substr(path.size() - 4U) == ".cfg";
+    const bool protected_config =
+        path == schema.main_config || path == schema.startup_config;
+    const bool editable_config = root_path && config_extension &&
+        !protected_config && schema.allows(path);
+    if(!editable_config) {
+        return {
+            sx::cfg::ResourceWriteStatus::invalid_resource,
+            board()->revision_state(),
+            {},
+            "invalid root configuration path",
+        };
+    }
+
+    auto factory = get();
+    sx::cfg::CfgResourceWriter writer({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return writer.transform(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        std::move(path),
+        [content = std::move(content)](const std::optional<std::string>&) mutable {
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace,
+                std::move(content),
+                {},
+            };
+        },
+        false,
+        sx::cfg::ResourceActivation::immediate);
+}
+
+sx::cfg::ResourceWriteResult CfgFactory::create_archive_resource_if_missing(
+    std::string path,
+    std::string content,
+    bool executable) {
+    auto factory = get();
+    if(!factory->using_native_archive()) {
+        return {
+            sx::cfg::ResourceWriteStatus::native_unavailable,
+            board()->revision_state(),
+            {},
+            "native configuration archive is unavailable",
+        };
+    }
+
+    const auto revision = board()->revision_state();
+    const auto archive_hash = sx::crypto::sha256(factory->archive_storage_.current());
+    if(!archive_hash) {
+        return {
+            sx::cfg::ResourceWriteStatus::write_failed,
+            revision,
+            {},
+            "configuration archive hash is unavailable",
+        };
+    }
+
+    sx::cfg::CfgResourceWriter writer({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return writer.transform(
+        revision.current_id,
+        "sha256:" + *archive_hash,
+        std::move(path),
+        [content = std::move(content)](const std::optional<std::string>& current) mutable {
+            if(current) {
+                return sx::cfg::ResourceTransformResult{
+                    sx::cfg::ResourceTransformAction::unchanged, {}, {}};
+            }
+            return sx::cfg::ResourceTransformResult{
+                sx::cfg::ResourceTransformAction::replace, std::move(content), {}};
+        },
+        executable,
+        sx::cfg::ResourceActivation::immediate);
+}
+
+// Admin configuration uses the same archive storage, write gate and revision
+// boundary as every other Core-owned native resource.
+sx::admin::Admins CfgFactory::administrator_config() {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.read();
+}
+
+bool CfgFactory::ensure_admin_config() {
+    auto factory = get();
+    const auto current = factory->archive_config(sx::admin::config_path);
+    if(current) {
+        (void)sx::admin::Admins::parse(*current);
+        return false;
+    }
+
+    const auto initial = sx::admin::Admins::initial().serialize();
+    const auto write = create_archive_resource_if_missing(
+        std::string(sx::admin::config_path), initial);
+    if(!write.ok()) {
+        auto detail = write.detail;
+        if(detail.empty()) {
+            detail = "cannot publish the initial admin configuration";
+        }
+        throw std::runtime_error(detail);
+    }
+
+    const auto published = factory->archive_config(sx::admin::config_path);
+    if(!published) {
+        throw std::runtime_error(
+            "initial admin configuration is unavailable after publication");
+    }
+    (void)sx::admin::Admins::parse(*published);
+    return true;
+}
+
+sx::admin::AuthenticationStatus CfgFactory::authenticate_admin_password(
+    std::string_view name, std::string_view password,
+    sx::admin::PasswordTransport transport) {
+    auto factory = get();
+    // Administrator authentication is available only after startup has
+    // activated the native archive and prepared admin.cfg. ConfigStore fails
+    // closed if that invariant is ever violated at runtime.
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.authenticate_password(name, password, transport);
+}
+
+bool CfgFactory::authorize_admin_public_key(
+    const std::string_view name,
+    const std::string_view public_key) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.authorize_public_key(name, public_key);
+}
+
+sx::admin::ChangeResult CfgFactory::create_administrator(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string name,
+    std::string_view password) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.create(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        std::move(name), password);
+}
+
+sx::admin::ChangeResult CfgFactory::change_administrator_password(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string_view name,
+    std::string_view password) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.change_password(
+        std::move(expected_revision), std::move(expected_archive_hash), name, password);
+}
+
+// Exposes verifier import to trusted configuration frontends without exposing
+// ConfigStore's archive and locking dependencies to those callers.
+sx::admin::ChangeResult CfgFactory::change_administrator_password_verifier(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::string verifier) {
+
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+
+    return store.change_password_verifier(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, std::move(verifier));
+}
+
+// Snapshots the current native generation for the trusted Core-only first
+// password operation. A concurrent configuration write makes the guarded
+// transform stale; it can never turn this operation into a password replace.
+sx::admin::ChangeResult CfgFactory::initialize_admin_password(
+    std::string_view name,
+    std::string_view password) {
+    auto factory = get();
+    const auto revision = board()->revision_state();
+    const auto archive = factory->archive_info();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.initialize_password(
+        revision.current_id, archive.content_hash, name, password);
+}
+
+sx::admin::ChangeResult CfgFactory::set_administrator_enabled(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string_view name,
+    bool enabled) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_enabled(
+        std::move(expected_revision), std::move(expected_archive_hash), name, enabled);
+}
+
+sx::admin::ChangeResult CfgFactory::set_admin_authorized_keys(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    std::vector<std::string> authorized_keys) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_authorized_keys(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, std::move(authorized_keys));
+}
+
+sx::admin::ChangeResult CfgFactory::set_admin_password_authentication(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    const std::string_view name,
+    const bool enabled) {
+
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.set_password_authentication(
+        std::move(expected_revision), std::move(expected_archive_hash),
+        name, enabled);
+}
+
+sx::admin::ChangeResult CfgFactory::remove_administrator(
+    std::string expected_revision,
+    std::string expected_archive_hash,
+    std::string_view name) {
+    auto factory = get();
+    sx::admin::ConfigStore store({
+        *board(), *write_gate(), lock(), factory->archive_storage_,
+    });
+    return store.remove(
+        std::move(expected_revision), std::move(expected_archive_hash), name);
+}
+
 bool CfgFactory::ct_requested() const {
-    return std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
+    return !configured_ctlog_file.empty() &&
+        std::any_of(db_prof_tls.begin(), db_prof_tls.end(),
         [](const auto& entry) {
             const auto profile =
                 std::dynamic_pointer_cast<ProfileTls>(entry.second);
@@ -277,7 +551,7 @@ std::map<std::string, std::shared_ptr<CfgElement>>& CfgFactory::section_db(std::
 bool CfgFactory::cfgapi_init(const char* fnm) {
     sx::cfg::CfgArchive::Paths paths;
     paths.explicit_config = fnm;
-    return cfgapi_init(sx::cfg::CfgArchive::open(std::move(paths)));
+    return cfgapi_init(sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(paths)));
 }
 
 // Parse the main configuration exposed by a fully selected source. The source
@@ -344,10 +618,10 @@ sx::cfg::CfgArchive CfgFactory::reload_source() {
         if (sx::privsep::files::config_read(path, bytes) != 0) {
             throw sx::cfg::CfgTarError("cannot read native configuration source");
         }
-        return sx::cfg::CfgArchive::read_archive(std::move(path), bytes);
+        return sx::cfg::CfgArchive::read_archive(sx::cfg::smithproxy_schema(), std::move(path), bytes);
     }
     paths.explicit_config = std::move(path);
-    return sx::cfg::CfgArchive::open(std::move(paths));
+    return sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(paths));
 }
 
 sx::cfg::CfgResource CfgFactory::resolve_resource(std::string logical_path,
@@ -409,6 +683,25 @@ sx::cfg::CfgArchiveInfo CfgFactory::archive_info() {
     return config_archive_->info();
 }
 
+std::optional<std::string> CfgFactory::archive_config(const std::string_view path) {
+    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
+    if(!config_archive_ || !config_archive_->is_cftar()) return std::nullopt;
+
+    const auto schema = sx::cfg::smithproxy_schema();
+    const bool root_path = path.find('/') == std::string_view::npos;
+    const bool config_extension =
+        path.size() > 4U && path.substr(path.size() - 4U) == ".cfg";
+    const bool control_config =
+        path == schema.main_config || path == schema.startup_config;
+    if(!root_path || !config_extension || control_config || !schema.allows(path)) {
+        throw sx::cfg::CfgTarError("invalid root configuration path: " + std::string(path));
+    }
+
+    const auto& archive = config_archive_->archive();
+    if(!archive.contains(path)) return std::nullopt;
+    return archive.at(path).data;
+}
+
 bool CfgFactory::using_native_archive() const {
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     return config_archive_ && config_archive_->is_cftar();
@@ -436,14 +729,14 @@ std::string CfgFactory::previous_archive_payload() {
             std::string(std::strerror(error)));
     }
     const auto archive = sx::cfg::CfgTar::read(payload);
-    sx::cfg::CfgManifest::validate(archive);
+    sx::cfg::CfgManifest::validate(sx::cfg::smithproxy_schema(), archive);
     return payload;
 }
 
 std::string CfgFactory::archive_resource(std::string const& path) {
     std::scoped_lock<std::recursive_mutex> guard(CfgFactory::lock());
     if(!config_archive_ || !config_archive_->is_cftar() ||
-       !sx::cfg::CfgManifest::is_resource_path(path)) {
+       !sx::cfg::CfgManifest::is_resource_path(sx::cfg::smithproxy_schema(), path)) {
         throw sx::cfg::CfgTarError("native configuration resource is unavailable");
     }
     return config_archive_->archive().at(path).data;
@@ -455,7 +748,9 @@ std::string CfgFactory::materialize_runtime_archive() {
     if(!runtime_tree_) {
         log.inf("creating runtime view of archived configuration resources");
         runtime_tree_.emplace(
-            sx::cfg::CfgRuntimeTree::create(config_archive_->archive()));
+            sx::cfg::CfgRuntimeTree::create(
+                sx::cfg::smithproxy_schema(), config_archive_->archive(),
+                std::make_shared<sx::cfg::SmithproxyRuntimeIo>()));
     }
     return runtime_tree_->root();
 }
@@ -1073,35 +1368,136 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
         log.event(INF, "added independent capture block options (disabled by default)");
         return true;
     }
+    else if(upgrade_to_num == 1055) {
+        return upgrade_to_1055();
+    }
+    else if(upgrade_to_num == 1056) {
+        return upgrade_to_1056();
+    }
+    else if(upgrade_to_num == 1057) {
+        return upgrade_to_1057();
+    }
+    else if(upgrade_to_num == 1058) {
+        return upgrade_to_1058();
+    }
 
 
     return false;
 }
 
-bool CfgFactory::upgrade_by_version(std::string const& from) {
-
-    std::cout << "upgrade check: " << from << " -> " << SMITH_VERSION  << std::endl;
-
-    if(version_compare(SMITH_VERSION, "0.9.23").value_or(-1) > 0) {
-        return upgrade_to_0_9_23();
-    }
-
-    // Don't use version-based upgrade, unless it's unrelated to configuration file
-    // and needs specific care.
-
-    // Version-based upgrade is deprecated - use schema numbering
-    // which is decoupled from versions.
-
-    return false;
+bool CfgFactory::upgrade_to_1055() {
+    // Schema 1055 originally protected the plaintext-console privilege
+    // password. Keep the historical step so older archives advance through
+    // the same version sequence; schema 1057 removes the retired setting.
+    log.event(INF, "retained the historical CLI credential schema milestone");
+    return true;
 }
 
-bool CfgFactory::upgrade_to_0_9_23 () {
-
-    std::cout << "upgrade script to 0.9.23" << std::endl;
-
-    if(long long tmp; load_if_exists(CfgFactory::cfg_root()["settings"], "write_pcap_single_quota", tmp)) {
-        traflog::PcapLog::single_instance().stat_bytes_quota = tmp / (1024 * 1024);
+bool CfgFactory::upgrade_to_1056() {
+    auto& root = cfgapi.getRoot();
+    if(!root.exists("settings") || !root["settings"].exists("interfaces")) {
+        log.event(INF, "prepared the flat interface-role configuration schema");
+        return true;
     }
+
+    auto& interfaces = root["settings"]["interfaces"];
+    for(int index = 0; index < interfaces.getLength(); ++index) {
+        auto& item = interfaces[index];
+        const bool has_legacy_match = item.exists("match") &&
+                                      item["match"].getType() == Setting::TypeGroup;
+        if(!has_legacy_match) {
+            continue;
+        }
+
+        auto& legacy_match = item["match"];
+        std::string interface_name;
+        std::string interface_address;
+        legacy_match.lookupValue("if_name", interface_name);
+        legacy_match.lookupValue("if_address", interface_address);
+
+        const bool has_name = !interface_name.empty();
+        const bool has_address = !interface_address.empty();
+        const bool combined_match = has_name && has_address;
+        if(combined_match) {
+            // The old two-selector rule used AND semantics. Converting it to
+            // either new selector would broaden access, so preserve it exactly.
+            log.event(WAR,
+                "kept combined legacy settings.interfaces.[%d] match unchanged",
+                index);
+            continue;
+        }
+
+        item.remove("match");
+        item.add("description", Setting::TypeString) = "";
+        item.add("match_type", Setting::TypeString) =
+            has_name ? "if_name" : has_address ? "if_address" : "";
+        item.add("match", Setting::TypeString) =
+            has_name ? interface_name : interface_address;
+    }
+
+    log.event(INF, "migrated interface roles to the flat ordered-list schema");
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1057() {
+    auto& root = cfgapi.getRoot();
+    const bool has_cli_settings = root.exists("settings") &&
+        root["settings"].exists("cli");
+    if(!has_cli_settings) {
+        log.event(INF, "prepared the administrator-only CLI schema");
+        return true;
+    }
+
+    auto& cli = root["settings"]["cli"];
+    if(cli.exists("enable_password")) {
+        cli.remove("enable_password");
+        log.event(NOT, "removed the retired CLI enable password");
+    }
+    else {
+        log.event(INF, "prepared the administrator-only CLI schema");
+    }
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1058() {
+    // Master and the admin-access branch both used schema 1055 before they
+    // merged. Reissue master's CT-log migration at 1058 so archives produced
+    // by either history cannot skip it.
+    auto& root = cfgapi.getRoot();
+    if(!root.exists("settings")) root.add("settings", Setting::TypeGroup);
+    auto& settings = root["settings"];
+
+    constexpr std::string_view original_default = "ct_log_list.cnf";
+    constexpr std::string_view previous_default =
+        "/etc/smithproxy/ct_log_list.cnf";
+    std::string configured_file = std::string(DEFAULT_CTLOG_FILE);
+    const bool has_file = load_if_exists_or_keep(
+        settings, "certs_ctlog", configured_file);
+    const bool uses_historical_default =
+        configured_file == std::string(original_default) ||
+        configured_file == std::string(DEFAULT_CTLOG_FILE) ||
+        configured_file == std::string(previous_default);
+    const bool uses_default = !has_file || uses_historical_default;
+
+    if(!has_file) {
+        settings.add("certs_ctlog", Setting::TypeString) =
+            std::string(DEFAULT_CTLOG_FILE);
+    }
+    else if(uses_default && configured_file != std::string(DEFAULT_CTLOG_FILE)) {
+        settings["certs_ctlog"] = std::string(DEFAULT_CTLOG_FILE);
+    }
+
+    if(!settings.exists("certs_ctlog_url")) {
+        auto& ctlog_url = settings.add(
+            "certs_ctlog_url", Setting::TypeString);
+        if(uses_default) {
+            ctlog_url = std::string(DEFAULT_CTLOG_URL);
+        }
+        else {
+            ctlog_url = std::string{};
+        }
+    }
+    log.event(INF, "added optional automatic CT log-list source");
     return true;
 }
 
@@ -1139,8 +1535,24 @@ bool CfgFactory::save_upgrade() const {
 
 bool CfgFactory::upgrade_and_save() {
 
-    bool do_save = false;
+    auto& root = cfgapi.getRoot();
+    int cfg_schema = 1000;
+    std::string previous_version = "unknown";
 
+    if(root.exists("*_internal_*")) {
+        auto& internal = root["*_internal_*"];
+        load_if_exists_or_keep(internal, "schema", cfg_schema);
+        load_if_exists_or_keep(internal, "version", previous_version);
+    }
+    // Product identity is informational. Only the schema drives migrations.
+    const bool schema_upgrade = cfg_schema < SCHEMA_VERSION;
+    const bool backup_required = schema_upgrade && !config_file_check_only;
+
+    if(backup_required && !backup_before_upgrade(previous_version)) {
+        throw sx::cfg::CfgTarError("cannot back up configuration before schema upgrade");
+    }
+
+    bool do_save = false;
 
 #if ( not defined USE_EXPERIMENT and defined BUILD_RELEASE )
 
@@ -1161,7 +1573,6 @@ bool CfgFactory::upgrade_and_save() {
 
 #endif
 
-
     if(not cfgapi.getRoot().exists("*_internal_*")) {
 
         // versioning first initialization
@@ -1170,19 +1581,16 @@ bool CfgFactory::upgrade_and_save() {
 
         auto& internal = cfgapi.getRoot()["*_internal_*"];
         auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+        v = sx::status_build::smithproxy_version;
 
         internal.add("schema", Setting::TypeInt) = 1000;
-
     }
 
     auto& internal = cfgapi.getRoot()["*_internal_*"];
 
+    const int our_schema = SCHEMA_VERSION;
 
-    int our_schema = SCHEMA_VERSION;
-    int cfg_schema = 1000;
-
-    if(not load_if_exists(internal, "schema", cfg_schema)) {
+    if(not load_if_exists_or_keep(internal, "schema", cfg_schema)) {
         std::cerr << "schema versioning info not found, assuming 1000\n";
         internal.add("schema", libconfig::Setting::TypeInt) = 1000;
     }
@@ -1200,32 +1608,18 @@ bool CfgFactory::upgrade_and_save() {
             internal["schema"] = SCHEMA_VERSION;
             CfgFactory::get()->schema_version = SCHEMA_VERSION;
 
-
             if(num_touches) {
                 log.event(NOT, "New configuration schema %d", our_schema);
-                do_save = true;
             }
+            // Persist schema-only advances too, even if no setting was added.
+            do_save = true;
         }
     }
 
-
-    if(std::string v1; load_if_exists(internal, "version", v1)) {
-
-        if (v1 != SMITH_VERSION) {
-            if(!config_file_check_only && !backup_before_upgrade(v1)) {
-                throw sx::cfg::CfgTarError("cannot back up configuration before upgrade");
-            }
-            upgrade_by_version(v1);
-
-            internal["version"] = SMITH_VERSION;
-            do_save = true;
-        }
-    } else {
-
-        // internal section is there, but version is not... hmm.
-
-        auto& v = internal.add("version", Setting::TypeString);
-        v = SMITH_VERSION;
+    // Keep existing provenance until a real save; a different build alone must
+    // not rewrite configuration or create another migration backup.
+    if(!internal.exists("version")) {
+        internal.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     }
 
     if(do_save) {
@@ -1235,19 +1629,30 @@ bool CfgFactory::upgrade_and_save() {
     return false;
 }
 
-
 bool CfgFactory::load_internal() {
 
     std::scoped_lock<std::recursive_mutex> l(lock_);
 
     if (!cfgapi.getRoot().exists("*_internal_*")) {
+        // Pre-schema configurations are version 1000 by definition.  Publish
+        // that compatibility value before loading settings so migrations such
+        // as the plaintext CLI password can be accepted exactly once and then
+        // rewritten by upgrade_and_save().
+        schema_version = 1000;
+        internal_version.clear();
         Log::get()->events().insert(CRI,"error loading '*_internal_*' section");
         CfgFactory::LOAD_ERRORS = true;
         return false;
     }
 
-    auto having_version = load_if_exists(cfgapi.getRoot()["*_internal_*"], "version", internal_version);
-    auto having_schema  = load_if_exists(cfgapi.getRoot()["*_internal_*"], "schema", schema_version);
+    auto having_version = load_if_exists_or_keep(
+        cfgapi.getRoot()["*_internal_*"],
+        "version",
+        internal_version);
+    auto having_schema = load_if_exists_or_keep(
+        cfgapi.getRoot()["*_internal_*"],
+        "schema",
+        schema_version);
 
     if(not having_version) { Log::get()->events().insert(CRI,"config: internal 'version' not found"); CfgFactory::LOAD_ERRORS = true; }
     if(not having_schema) { Log::get()->events().insert(CRI,"config: internal 'schema' not found"); CfgFactory::LOAD_ERRORS = true; }
@@ -1255,6 +1660,74 @@ bool CfgFactory::load_internal() {
     return (having_schema and having_version);
 }
 
+
+// Reads PCRE2 limits from a complete configuration snapshot. Invalid values
+// retain the supplied defaults and mark the snapshot as erroneous.
+sx::inspect::Pcre2Limits load_pcre2_limits(
+        libconfig::Config const& config,
+        sx::inspect::Pcre2Limits defaults) {
+
+    auto limits = defaults;
+    auto const& root = config.getRoot();
+    const bool tuning_available = root.exists("settings")
+        && root["settings"].exists("tuning");
+
+    if(!tuning_available) {
+        return limits;
+    }
+
+    auto const& tuning = root["settings"]["tuning"];
+    auto load_positive = [&](char const* name, std::uint32_t& destination) {
+        int candidate = static_cast<int>(destination);
+
+        if(!load_if_exists_or_keep(tuning, name, candidate)) {
+            return;
+        }
+
+        const bool valid = candidate > 0;
+
+        if(valid) {
+            destination = static_cast<std::uint32_t>(candidate);
+            return;
+        }
+
+        CfgFactory::LOAD_ERRORS = true;
+        CfgFactory::log::config().err(
+            "invalid settings.tuning.%s: expected a positive integer", name);
+    };
+
+    load_positive("pcre2_match_limit", limits.match_limit);
+    load_positive("pcre2_depth_limit", limits.depth_limit);
+    load_positive("pcre2_heap_limit_kib", limits.heap_limit_kib);
+    return limits;
+}
+
+// Selects the signature matcher for a complete configuration snapshot. The
+// legacy engine is the default so PCRE2 can be enabled as a controlled rollout.
+std::string load_signature_regex_engine(libconfig::Config const& config) {
+
+    std::string engine = "builtin";
+    auto const& root = config.getRoot();
+    const bool tuning_available = root.exists("settings")
+        && root["settings"].exists("tuning");
+
+    if(!tuning_available) {
+        return engine;
+    }
+
+    load_if_exists_or_keep(root["settings"]["tuning"],
+                           "signature_regex_engine", engine);
+    const bool supported = engine == "builtin" || engine == "pcre2";
+
+    if(!supported) {
+        CfgFactory::LOAD_ERRORS = true;
+        CfgFactory::log::config().err(
+            "invalid settings.tuning.signature_regex_engine: expected builtin or pcre2");
+        return "builtin";
+    }
+
+    return engine;
+}
 
 bool CfgFactory::load_settings () {
 
@@ -1275,17 +1748,20 @@ bool CfgFactory::load_settings () {
         return false;
     }
 
-    load_if_exists(cfgapi.getRoot()["settings"], "accept_tproxy", accept_tproxy);
-    load_if_exists(cfgapi.getRoot()["settings"], "accept_redirect", accept_redirect);
-    load_if_exists(cfgapi.getRoot()["settings"], "accept_socks", accept_socks);
-    load_if_exists(cfgapi.getRoot()["settings"], "accept_http_connect", accept_http_connect);
-    load_if_exists(cfgapi.getRoot()["settings"], "accept_api", accept_api);
-    load_if_exists(cfgapi.getRoot()["settings"],
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "accept_tproxy", accept_tproxy);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "accept_redirect", accept_redirect);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "accept_socks", accept_socks);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "accept_http_connect",
+        accept_http_connect);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "accept_api", accept_api);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"],
                    "extended_local_destination_protection",
                    extended_local_destination_protection);
     const bool previous_fail_open = policy_fail_open;
     bool configured_fail_open = false;
-    const bool loaded_fail_open = load_if_exists(
+    const bool loaded_fail_open = load_if_exists_or_keep(
         cfgapi.getRoot()["settings"], "policy_fail_open", configured_fail_open);
     policy_fail_open = cfgapi_detail::fail_open_setting(loaded_fail_open, configured_fail_open);
     // A settings-only apply does not rebuild policies. Revoking no-match
@@ -1293,7 +1769,7 @@ bool CfgFactory::load_settings () {
     if(previous_fail_open != policy_fail_open)
         sx::proxy::policy_state_t::generation.fetch_add(1, std::memory_order_release);
     configured_fail_open = false;
-    const bool loaded_access_fail_open = load_if_exists(
+    const bool loaded_access_fail_open = load_if_exists_or_keep(
         cfgapi.getRoot()["settings"], "policy_access_request_fail_open", configured_fail_open);
     policy_access_request_fail_open = cfgapi_detail::fail_open_setting(
         loaded_access_fail_open, configured_fail_open);
@@ -1301,7 +1777,7 @@ bool CfgFactory::load_settings () {
     auto load_listener_port = [&](char const* name, std::string& base,
                                   std::string& effective) {
         std::string candidate = base;
-        const bool loaded = load_if_exists(settings, name, candidate);
+        const bool loaded = load_if_exists_or_keep(settings, name, candidate);
         if((settings.exists(name) && !loaded) ||
            !sx::cfg::parse_transport_port(candidate)) {
             _err("load_settings: settings.%s has invalid transport port '%s'; keeping '%s'",
@@ -1319,15 +1795,15 @@ bool CfgFactory::load_settings () {
     };
 
     load_listener_port("plaintext_port", listen_tcp_port_base, listen_tcp_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "plaintext_workers",num_workers_tcp);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "plaintext_workers",num_workers_tcp);
     load_listener_port("ssl_port", listen_tls_port_base, listen_tls_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_workers",num_workers_tls);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "ssl_workers",num_workers_tls);
     load_listener_port("udp_port", listen_udp_port_base, listen_udp_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "udp_workers",num_workers_udp);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "udp_workers",num_workers_udp);
     load_listener_port("dtls_port", listen_dtls_port_base, listen_dtls_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "dtls_workers",num_workers_dtls);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "dtls_workers",num_workers_dtls);
     load_listener_port("quic_port", listen_quic_port_base, listen_quic_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "quic_workers",num_workers_quic);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "quic_workers",num_workers_quic);
 
     auto udp_redirect_port = sx::cfg::parse_transport_port(listen_udp_port, 973);
     if(!udp_redirect_port) {
@@ -1349,19 +1825,15 @@ bool CfgFactory::load_settings () {
     }
 
     bool collect_val = false;
-    load_if_exists(cfgapi.getRoot()["settings"], "tpool_log", collect_val);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "tpool_log", collect_val);
     sx::tp::ThreadPool::collect_tasks_info = collect_val;
 
 
+    // Keep only explicit configuration here. choose_dns_server() provides a
+    // connection-local fallback, which must not become trusted after a save.
+    db_nameservers.clear();
+    ReceiverRedirectMap::instance().map_clear();
     if(cfgapi.getRoot()["settings"].exists("nameservers")) {
-
-        if(!db_nameservers.empty()) {
-            _deb("load_settings: clearing existing entries in: nameservers");
-            db_nameservers.clear();
-        }
-
-        // receiver proxy will use nameservers for redirected ports
-        ReceiverRedirectMap::instance().map_clear();
 
         const int num = cfgapi.getRoot()["settings"]["nameservers"].getLength();
         for(int i = 0; i < num; i++) {
@@ -1383,8 +1855,7 @@ bool CfgFactory::load_settings () {
                 if(ai.pack()) {
                     db_nameservers.push_back(ai);
                     _deb("load_settings: %s nameserver %s - added", famstr, ns.c_str());
-                }
-                else {
+                } else {
                     _err("load_settings: %s nameserver %s - cannot pack", famstr, ns.c_str());
                     Log::get()->events().insert(WAR, "CONFIG: settings.nameservers[%d]: '%s' - cannot be applied", i, famstr);
                     CfgFactory::LOAD_ERRORS = true;
@@ -1407,18 +1878,13 @@ bool CfgFactory::load_settings () {
                     ReceiverRedirectMap::redir_target_t(ns, 53));
             }
         }
-        if(db_nameservers.empty()) {
-            _cri("NO NAMESERVERS set - using defaults (Cloudflare)");
-            AddressInfo ai;
-            ai.family = AF_INET;
-            ai.str_host = "1.1.1.1";
-            ai.port = 53;
-            if(ai.pack()) {
-                db_nameservers.push_back(ai);
-            }
-            Log::get()->events().insert(NOT, "CONFIG: settings.nameservers: empty, using 1.1.1.1");
-        }
     }
+
+    std::set<std::string> resolver_endpoints;
+    for(auto const& nameserver : db_nameservers) {
+        resolver_endpoints.insert(SockOps::ss_str(nameserver.as_ss()));
+    }
+    DNS::get().set_resolvers(std::move(resolver_endpoints));
 
     // Start every load from the historical standalone defaults. A legacy
     // configuration may legitimately omit these optional settings, and a
@@ -1427,31 +1893,63 @@ bool CfgFactory::load_settings () {
     // materialized tree.
     auto& fallback_dir = SSLFactory::factory().custom_cert_fallback_dir();
     fallback_dir.clear();
-    load_if_exists(cfgapi.getRoot()["settings"], "custom_cert_fallback_dir", fallback_dir);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "custom_cert_fallback_dir", fallback_dir);
     fallback_dir = cfgapi_detail::custom_cert_directory(fallback_dir);
 
     configured_certs_path = "/etc/smithproxy/certs/default/";
     configured_ca_bundle_path.clear();
     configured_ca_bundle_file.clear();
     dir_msg_templates = "/etc/smithproxy/msg/en/";
-    load_if_exists(cfgapi.getRoot()["settings"], "certs_path", configured_certs_path);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "certs_path", configured_certs_path);
     SSLFactory::factory().certs_path() = configured_certs_path;
-    load_if_exists(cfgapi.getRoot()["settings"], "certs_ca_key_password",SSLFactory::factory().certs_password());
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "certs_ca_key_password",
+        SSLFactory::factory().certs_password());
 
-    if(! load_if_exists(cfgapi.getRoot()["settings"], "certs_ctlog",SSLFactory::factory().ctlogfile())) {
-        SSLFactory::factory().ctlogfile() = "/var/smithproxy/data/ct_log_list.cnf";
-    }
+    configured_ctlog_file = std::string(DEFAULT_CTLOG_FILE);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "certs_ctlog",
+        configured_ctlog_file);
+    configured_ctlog_url.clear();
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "certs_ctlog_url",
+        configured_ctlog_url);
+    SSLFactory::factory().configure_ctlog_file(configured_ctlog_file);
 
 
-    load_if_exists(cfgapi.getRoot()["settings"], "ca_bundle_path", configured_ca_bundle_path);
-    load_if_exists(cfgapi.getRoot()["settings"], "ca_bundle_file", configured_ca_bundle_file);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ca_bundle_path",
+        configured_ca_bundle_path);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ca_bundle_file",
+        configured_ca_bundle_file);
     apply_runtime_resource_paths();
 
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_autodetect",MitmMasterProxy::ssl_autodetect);
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_autodetect_harder",MitmMasterProxy::ssl_autodetect_harder);
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_ocsp_status_ttl",SSLFactory::options::ocsp_status_ttl);
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_crl_status_ttl",SSLFactory::options::crl_status_ttl);
-    load_if_exists(cfgapi.getRoot()["settings"], "ssl_use_ktls",SSLFactory::options::ktls);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ssl_autodetect",
+        MitmMasterProxy::ssl_autodetect);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ssl_autodetect_harder",
+        MitmMasterProxy::ssl_autodetect_harder);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ssl_ocsp_status_ttl",
+        SSLFactory::options::ocsp_status_ttl);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ssl_crl_status_ttl",
+        SSLFactory::options::crl_status_ttl);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "ssl_use_ktls",
+        SSLFactory::options::ktls);
 
     if(cfgapi.getRoot()["settings"].exists("udp_quick_ports")) {
 
@@ -1468,10 +1966,13 @@ bool CfgFactory::load_settings () {
     }
 
     load_listener_port("socks_port", listen_socks_port_base, listen_socks_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "socks_workers",num_workers_socks);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "socks_workers",num_workers_socks);
     load_listener_port("http_connect_port", listen_http_connect_port_base,
                        listen_http_connect_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "http_connect_workers",num_workers_http_connect);
+    load_if_exists_or_keep(
+        cfgapi.getRoot()["settings"],
+        "http_connect_workers",
+        num_workers_http_connect);
 
     // Missing options preserve anonymous access, including after a reload.
     // Publish each setting only after its complete value has been loaded.
@@ -1479,13 +1980,25 @@ bool CfgFactory::load_settings () {
     bool http_connect_authorization = false;
     if(cfgapi.getRoot().exists("settings")) {
         if(cfgapi.getRoot()["settings"].exists("socks")) {
-            load_if_exists(cfgapi.getRoot()["settings"]["socks"], "proxy_authorization", socks_authorization);
-            load_if_exists(cfgapi.getRoot()["settings"]["socks"], "async_dns", socksServerCX::global_async_dns);
-            load_if_exists(cfgapi.getRoot()["settings"]["socks"], "ipver_mixing", socksServerCX::mixed_ip_versions);
-            load_if_exists(cfgapi.getRoot()["settings"]["socks"], "prefer_ipv6", socksServerCX::prefer_ipv6);
+            load_if_exists_or_keep(
+                cfgapi.getRoot()["settings"]["socks"],
+                "proxy_authorization",
+                socks_authorization);
+            load_if_exists_or_keep(
+                cfgapi.getRoot()["settings"]["socks"],
+                "async_dns",
+                socksServerCX::global_async_dns);
+            load_if_exists_or_keep(
+                cfgapi.getRoot()["settings"]["socks"],
+                "ipver_mixing",
+                socksServerCX::mixed_ip_versions);
+            load_if_exists_or_keep(
+                cfgapi.getRoot()["settings"]["socks"],
+                "prefer_ipv6",
+                socksServerCX::prefer_ipv6);
         }
         if(cfgapi.getRoot()["settings"].exists("http_connect")) {
-            load_if_exists(cfgapi.getRoot()["settings"]["http_connect"],
+            load_if_exists_or_keep(cfgapi.getRoot()["settings"]["http_connect"],
                            "proxy_authorization", http_connect_authorization);
         }
     }
@@ -1494,24 +2007,31 @@ bool CfgFactory::load_settings () {
 
     load_if_exists_atomic(cfgapi.getRoot()["settings"], "log_level", CfgFactory::get()->internal_init_level.level_ref());
 
-    load_if_exists(cfgapi.getRoot()["settings"], "syslog_server", syslog_server);
-    load_if_exists(cfgapi.getRoot()["settings"], "syslog_port", syslog_port);
-    load_if_exists(cfgapi.getRoot()["settings"], "syslog_facility", syslog_facility);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "syslog_server", syslog_server);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "syslog_port", syslog_port);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "syslog_facility", syslog_facility);
     load_if_exists_atomic(cfgapi.getRoot()["settings"], "syslog_level", syslog_level.level_ref());
-    load_if_exists(cfgapi.getRoot()["settings"], "syslog_family", syslog_family);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "syslog_family", syslog_family);
 
-    load_if_exists(cfgapi.getRoot()["settings"], "messages_dir", dir_msg_templates);
+    load_if_exists_or_keep(cfgapi.getRoot()["settings"], "messages_dir", dir_msg_templates);
 
     if(cfgapi.getRoot()["settings"].exists("cli")) {
-        load_if_exists<int>(cfgapi.getRoot()["settings"]["cli"], "port", CfgFactory::get()->cli_port_base);
-        CfgFactory::get()->cli_port = CfgFactory::get()->cli_port_base;
-
-        load_if_exists(cfgapi.getRoot()["settings"]["cli"], "enable_password", CfgFactory::get()->cli_enable_password);
+        if(cfgapi.getRoot()["settings"]["cli"].exists("ssh")) {
+            const auto& ssh = cfgapi.getRoot()["settings"]["cli"]["ssh"];
+            auto& options = CfgFactory::get()->cli_ssh;
+            load_if_exists_or_keep(ssh, "enabled", CfgFactory::get()->cli_ssh_enabled);
+            load_if_exists_or_keep(ssh, "address", options.listen_address);
+            load_if_exists_or_keep(ssh, "port", options.port_base);
+            load_if_exists_or_keep(ssh, "bind_interface", options.bind_interface);
+        }
     }
 
     if(cfgapi.getRoot()["settings"].exists("admin")) {
-        load_if_exists(cfgapi.getRoot()["settings"]["admin"], "group", admin_group);
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["admin"], "group", admin_group);
     }
+
+    pcre2_limits = load_pcre2_limits(cfgapi, {});
+    signature_regex_engine = load_signature_regex_engine(cfgapi);
 
     if(cfgapi.getRoot()["settings"].exists("tuning")) {
         auto const& tuning = cfgapi.getRoot()["settings"]["tuning"];
@@ -1521,23 +2041,35 @@ bool CfgFactory::load_settings () {
         }
 
         int hostcx_min = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_bufsz_min", hostcx_min);
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["tuning"], "host_bufsz_min", hostcx_min);
         if(hostcx_min >= 1500 and hostcx_min < 10000000) { baseHostCX::params.buffsize = hostcx_min; } // maximum initial bufsize is guarded at 10MB
 
         int hostcx_maxmul = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_bufsz_max_multiplier", hostcx_maxmul);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["tuning"],
+            "host_bufsz_max_multiplier",
+            hostcx_maxmul);
         if(hostcx_maxmul > 0) { baseHostCX::params.buffsize_maxmul = hostcx_maxmul; }
 
         int hostcx_write_full = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_write_full", hostcx_write_full);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["tuning"],
+            "host_write_full",
+            hostcx_write_full);
         if(hostcx_write_full >= 1024) { baseHostCX::params.write_full = hostcx_write_full; }
 
         int hostcx_io_batch = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_io_batch", hostcx_io_batch);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["tuning"],
+            "host_io_batch",
+            hostcx_io_batch);
         if(hostcx_io_batch >= 16384) { baseHostCX::params.io_batch = hostcx_io_batch; }
 
         int tls_write_chunk = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "tls_write_chunk", tls_write_chunk);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["tuning"],
+            "tls_write_chunk",
+            tls_write_chunk);
         if(tls_write_chunk >= 1024 && tls_write_chunk <= 1048576) {
             SSLComOptions::write_chunk = static_cast<std::size_t>(tls_write_chunk);
         }
@@ -1545,34 +2077,41 @@ bool CfgFactory::load_settings () {
         // Match CLI validation for file-loaded settings as well. Existing
         // listeners retain their capacities until recreated (normally restart).
         int listener_rcvbuf = quic_listener_rcvbuf;
-        if (load_if_exists(tuning, "quic_listener_rcvbuf", listener_rcvbuf)) {
+        if (load_if_exists_or_keep(tuning, "quic_listener_rcvbuf", listener_rcvbuf)) {
             if (listener_rcvbuf >= 0 && listener_rcvbuf <= 1073741824)
                 quic_listener_rcvbuf = listener_rcvbuf;
             else _war("ignoring invalid settings.tuning.quic_listener_rcvbuf (expected 0..1073741824)");
         }
         int inbox_packets = quic_inbox_packets;
-        if (load_if_exists(tuning, "quic_inbox_packets", inbox_packets)) {
+        if (load_if_exists_or_keep(tuning, "quic_inbox_packets", inbox_packets)) {
             if (inbox_packets >= 1 && inbox_packets <= 1048576)
                 quic_inbox_packets = inbox_packets;
             else _war("ignoring invalid settings.tuning.quic_inbox_packets (expected 1..1048576)");
         }
         int inbox_bytes = quic_inbox_bytes;
-        if (load_if_exists(tuning, "quic_inbox_bytes", inbox_bytes)) {
+        if (load_if_exists_or_keep(tuning, "quic_inbox_bytes", inbox_bytes)) {
             if (inbox_bytes >= 1024 && inbox_bytes <= 1073741824)
                 quic_inbox_bytes = inbox_bytes;
             else _war("ignoring invalid settings.tuning.quic_inbox_bytes (expected 1024..1073741824)");
         }
 
         int nbr_cache_size = 0;
-        load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "nbr_cache_size", nbr_cache_size);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["tuning"],
+            "nbr_cache_size",
+            nbr_cache_size);
         if( nbr_cache_size > 0 and (static_cast<size_t>(nbr_cache_size) != NbrHood::instance().cache().capacity())) {
             NbrHood::instance().cache().set_capacity(static_cast<size_t>(nbr_cache_size));
         }
 
-        if(int open_timeout = 0; load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_open_timeout", open_timeout)) {
+        if(int open_timeout = 0;
+           load_if_exists(cfgapi.getRoot()["settings"]["tuning"],
+                          "host_open_timeout", open_timeout, 0)) {
             baseHostCX::params.open_timeout = open_timeout;
         }
-        if(int idle_timeout = 0; load_if_exists(cfgapi.getRoot()["settings"]["tuning"], "host_idle_timeout", idle_timeout)) {
+        if(int idle_timeout = 0;
+           load_if_exists(cfgapi.getRoot()["settings"]["tuning"],
+                          "host_idle_timeout", idle_timeout, 0)) {
             baseHostCX::params.idle_delay = idle_timeout;
         }
 
@@ -1590,12 +2129,30 @@ bool CfgFactory::load_settings () {
         }
         sx::webserver::HttpSessions::replace_api_keys(std::move(key_storage));
         auto http_lock = std::scoped_lock(sx::webserver::HttpSessions::lock);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "key_timeout", sx::webserver::HttpSessions::session_ttl);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "key_extend_on_access", sx::webserver::HttpSessions::extend_on_access);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "loopback_only", sx::webserver::HttpSessions::loopback_only);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "bind_address", sx::webserver::HttpSessions::bind_address);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "bind_interface", sx::webserver::HttpSessions::bind_interface);
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "allow_api_header", sx::webserver::HttpSessions::allow_api_header);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "key_timeout",
+            sx::webserver::HttpSessions::session_ttl);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "key_extend_on_access",
+            sx::webserver::HttpSessions::extend_on_access);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "loopback_only",
+            sx::webserver::HttpSessions::loopback_only);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "bind_address",
+            sx::webserver::HttpSessions::bind_address);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "bind_interface",
+            sx::webserver::HttpSessions::bind_interface);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "allow_api_header",
+            sx::webserver::HttpSessions::allow_api_header);
 
         if(cfgapi.getRoot()["settings"]["http_api"].exists("allowed_ips")) {
             sx::webserver::HttpSessions::allowed_ips.clear();
@@ -1607,7 +2164,7 @@ bool CfgFactory::load_settings () {
         }
 
         int api_port = 55555;
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "port", api_port);
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["http_api"], "port", api_port);
         if(api_port < 1025 or api_port >= 65535)  {
             log.event(ERR, "invalid API port number");
             sx::webserver::HttpSessions::api_port = 55555;
@@ -1616,25 +2173,49 @@ bool CfgFactory::load_settings () {
         } else {
             sx::webserver::HttpSessions::api_port = api_port;
         }
-        load_if_exists(cfgapi.getRoot()["settings"]["http_api"], "pam_login", sx::webserver::HttpSessions::pam_login);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["http_api"],
+            "pam_login",
+            sx::webserver::HttpSessions::pam_login);
     }
 
     if(cfgapi.getRoot()["settings"].exists("webhook")) {
 
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "enabled", settings_webhook.enabled);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "url", settings_webhook.cfg_url);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "tls_verify", settings_webhook.cfg_tls_verify);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "synchronous_mode",
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "enabled",
+            settings_webhook.enabled);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "url",
+            settings_webhook.cfg_url);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "tls_verify",
+            settings_webhook.cfg_tls_verify);
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["webhook"], "synchronous_mode",
                        settings_webhook.cfg_synchronous_mode);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift", settings_webhook.sift);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_url", settings_webhook.sift_url);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_tenant_id", settings_webhook.sift_tenant_id);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_instance_id", settings_webhook.sift_instance_id);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_payload_limit_per_direction",
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "sift",
+            settings_webhook.sift);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "sift_url",
+            settings_webhook.sift_url);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "sift_tenant_id",
+            settings_webhook.sift_tenant_id);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "sift_instance_id",
+            settings_webhook.sift_instance_id);
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["webhook"], "sift_payload_limit_per_direction",
                        settings_webhook.sift_payload_limit_per_direction);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_lored_mode",
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["webhook"], "sift_lored_mode",
                        settings_webhook.sift_lored_mode);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "sift_lored_include_url",
+        load_if_exists_or_keep(cfgapi.getRoot()["settings"]["webhook"], "sift_lored_include_url",
                        settings_webhook.sift_lored_include_url);
         if(settings_webhook.sift_lored_mode != "disabled" &&
            settings_webhook.sift_lored_mode != "optional" &&
@@ -1646,18 +2227,42 @@ bool CfgFactory::load_settings () {
         MitmProxy::sift_payload_limit_per_direction().store(
             static_cast<std::uint64_t>(std::max(0, settings_webhook.sift_payload_limit_per_direction)),
             std::memory_order_relaxed);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "api_override", settings_webhook.allow_api_override);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "api_override",
+            settings_webhook.allow_api_override);
 
         sx::http::webhooks::set_enabled(settings_webhook.enabled);
 
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "hostid", settings_webhook.hostid);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "bind_interface", settings_webhook.bind_interface);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "ping_interval", settings_webhook.ping_interval);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "nbr_update_interval", settings_webhook.nbr_update_interval);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "nbr_tag_refresh_age", settings_webhook.nbr_tag_refresh_age);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "hostid",
+            settings_webhook.hostid);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "bind_interface",
+            settings_webhook.bind_interface);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "ping_interval",
+            settings_webhook.ping_interval);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "nbr_update_interval",
+            settings_webhook.nbr_update_interval);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "nbr_tag_refresh_age",
+            settings_webhook.nbr_tag_refresh_age);
 
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "task_debug", sx::http::Request::DEBUG);
-        load_if_exists(cfgapi.getRoot()["settings"]["webhook"], "task_debug_dump", sx::http::Request::DEBUG_DUMP_OK);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "task_debug",
+            sx::http::Request::DEBUG);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["settings"]["webhook"],
+            "task_debug_dump",
+            sx::http::Request::DEBUG_DUMP_OK);
 
         sx::http::webhooks::set_hostid(settings_webhook.hostid);
     }
@@ -1669,8 +2274,11 @@ bool CfgFactory::load_settings () {
 bool CfgFactory::load_experiment() {
 
     if(cfgapi.getRoot().exists("experiment")) {
-        load_if_exists(cfgapi.getRoot()["experiment"], "enabled_1", experiment_1.enabled);
-        load_if_exists(cfgapi.getRoot()["experiment"], "param_1", experiment_1.param);
+        load_if_exists_or_keep(
+            cfgapi.getRoot()["experiment"],
+            "enabled_1",
+            experiment_1.enabled);
+        load_if_exists_or_keep(cfgapi.getRoot()["experiment"], "param_1", experiment_1.param);
     }
 
     return true;
@@ -1691,13 +2299,19 @@ bool CfgFactory::load_captures() {
         if(captures.exists("local")) {
             Setting const& local = captures["local"];
 
-            load_if_exists(local, "enabled", factory->capture_local.enabled);
-            load_if_exists(local, "dir", factory->capture_local.dir);
-            load_if_exists(local, "file_prefix", factory->capture_local.file_prefix);
-            load_if_exists(local, "file_suffix", factory->capture_local.file_suffix);
+            load_if_exists_or_keep(local, "enabled", factory->capture_local.enabled);
+            load_if_exists_or_keep(local, "dir", factory->capture_local.dir);
+            load_if_exists_or_keep(
+                local,
+                "file_prefix",
+                factory->capture_local.file_prefix);
+            load_if_exists_or_keep(
+                local,
+                "file_suffix",
+                factory->capture_local.file_suffix);
 
             std::string fmt_str;
-            if(load_if_exists(local, "format", fmt_str)) {
+            if(load_if_exists_or_keep(local, "format", fmt_str)) {
                 factory->capture_local.format = fmt_str;
 
                 if (fmt_str == "pcap_single") {
@@ -1721,8 +2335,8 @@ bool CfgFactory::load_captures() {
                 }
             }
 
-            int quota_megabytes;
-            load_if_exists(local, "pcap_quota", quota_megabytes);
+            int quota_megabytes = 0;
+            load_if_exists(local, "pcap_quota", quota_megabytes, 0);
 
             if(fmt_str == "pcap_single")
                 traflog::PcapLog::single_instance().stat_bytes_quota = quota_megabytes*1024*1024;
@@ -1730,39 +2344,77 @@ bool CfgFactory::load_captures() {
         if(captures.exists("remote")) {
             Setting const& remote = captures["remote"];
 
-            load_if_exists(remote, "enabled", CfgFactory::get()->capture_remote.enabled);
-            load_if_exists(remote, "tun_type", CfgFactory::get()->capture_remote.tun_type);
-            load_if_exists(remote, "gre_format", CfgFactory::get()->capture_remote.gre_format);
+            load_if_exists_or_keep(
+                remote,
+                "enabled",
+                CfgFactory::get()->capture_remote.enabled);
+            load_if_exists_or_keep(
+                remote,
+                "tun_type",
+                CfgFactory::get()->capture_remote.tun_type);
+            load_if_exists_or_keep(
+                remote,
+                "gre_format",
+                CfgFactory::get()->capture_remote.gre_format);
             if(CfgFactory::get()->capture_remote.gre_format == "spq1") {
                 _war("GRE capture format 'spq1' is deprecated; use 'traffic'");
                 CfgFactory::get()->capture_remote.gre_format = "traffic";
             }
-            load_if_exists(remote, "tun_dst", CfgFactory::get()->capture_remote.tun_dst);
-            load_if_exists(remote, "tun_ttl", CfgFactory::get()->capture_remote.tun_ttl);
-            load_if_exists(remote, "bind_interface", CfgFactory::get()->capture_remote.bind_interface);
+            load_if_exists_or_keep(
+                remote,
+                "tun_dst",
+                CfgFactory::get()->capture_remote.tun_dst);
+            load_if_exists_or_keep(
+                remote,
+                "tun_ttl",
+                CfgFactory::get()->capture_remote.tun_ttl);
+            load_if_exists_or_keep(
+                remote,
+                "bind_interface",
+                CfgFactory::get()->capture_remote.bind_interface);
 
             CfgFactory::gre_export_apply(&traflog::PcapLog::single_instance());
         }
         if(captures.exists("options")) {
             Setting const& remote = captures["options"];
-            load_if_exists(remote, "calculate_checksums", socle::pcap::CONFIG::CALCULATE_CHECKSUMS);
-            load_if_exists(remote, "metadata", capture_options.metadata);
-            load_if_exists(remote, "statistics", capture_options.statistics);
-            load_if_exists(remote, "transport", capture_options.transport);
-            load_if_exists(remote, "protocol_events", capture_options.protocol_events);
+            load_if_exists_or_keep(
+                remote,
+                "calculate_checksums",
+                socle::pcap::CONFIG::CALCULATE_CHECKSUMS);
+            load_if_exists_or_keep(remote, "metadata", capture_options.metadata);
+            load_if_exists_or_keep(remote, "statistics", capture_options.statistics);
+            load_if_exists_or_keep(remote, "transport", capture_options.transport);
+            load_if_exists_or_keep(
+                remote,
+                "protocol_events",
+                capture_options.protocol_events);
             if(capture_options.metadata) SSLComOptions::server_hello_copy = true;
         }
     }
     else {
         // try to load old variables
 
-        load_if_exists(CfgFactory::cfg_root()["settings"], "write_payload_dir", CfgFactory::get()->capture_local.dir);
-        load_if_exists(CfgFactory::cfg_root()["settings"], "write_payload_file_prefix", CfgFactory::get()->capture_local.file_prefix);
-        load_if_exists(CfgFactory::cfg_root()["settings"], "write_payload_file_suffix", CfgFactory::get()->capture_local.file_suffix);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["settings"],
+            "write_payload_dir",
+            CfgFactory::get()->capture_local.dir);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["settings"],
+            "write_payload_file_prefix",
+            CfgFactory::get()->capture_local.file_prefix);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["settings"],
+            "write_payload_file_suffix",
+            CfgFactory::get()->capture_local.file_suffix);
 
-        int quota_megabytes;
-        load_if_exists(CfgFactory::cfg_root()["settings"], "write_pcap_single_quota", quota_megabytes);
-        traflog::PcapLog::single_instance().stat_bytes_quota = quota_megabytes*1024*1024;
+        long long quota_megabytes = 0;
+        load_if_exists(CfgFactory::cfg_root()["settings"],
+                       "write_pcap_single_quota", quota_megabytes, 0LL);
+
+        const auto quota_bytes = cfgapi_detail::capture_quota_bytes(quota_megabytes);
+        if(quota_bytes) {
+            traflog::PcapLog::single_instance().stat_bytes_quota = *quota_bytes;
+        }
 
     }
 
@@ -1775,11 +2427,26 @@ int CfgFactory::load_debug() {
 
     if(cfgapi.getRoot().exists("debug")) {
 
-        load_if_exists(CfgFactory::cfg_root()["debug"], "log_data_crc", baseCom::debug_log_data_crc);
-        load_if_exists(CfgFactory::cfg_root()["debug"], "log_sockets", baseHostCX::socket_in_name);
-        load_if_exists(CfgFactory::cfg_root()["debug"], "log_online_cx_name", baseHostCX::online_name);
-        load_if_exists(CfgFactory::cfg_root()["debug"], "log_srclines", Log::get()->print_srcline());
-        load_if_exists(CfgFactory::cfg_root()["debug"], "log_srclines_always", Log::get()->print_srcline_always());
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["debug"],
+            "log_data_crc",
+            baseCom::debug_log_data_crc);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["debug"],
+            "log_sockets",
+            baseHostCX::socket_in_name);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["debug"],
+            "log_online_cx_name",
+            baseHostCX::online_name);
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["debug"],
+            "log_srclines",
+            Log::get()->print_srcline());
+        load_if_exists_or_keep(
+            CfgFactory::cfg_root()["debug"],
+            "log_srclines_always",
+            Log::get()->print_srcline_always());
 
         if (cfgapi.getRoot()["debug"].exists("log")) {
 
@@ -1792,8 +2459,14 @@ int CfgFactory::load_debug() {
                                                                SSLFactory::get_log().level()->level_ref());
             load_if_exists_atomic(CfgFactory::cfg_root()["debug"]["log"], "proxy", baseProxy::log_level().level_ref());
             load_if_exists_atomic(CfgFactory::cfg_root()["debug"]["log"], "proxy", epoll::log_level.level_ref());
-            load_if_exists(CfgFactory::cfg_root()["debug"]["log"], "mtrace", cfg_mtrace_enable);
-            load_if_exists(CfgFactory::cfg_root()["debug"]["log"], "openssl_mem_dbg", cfg_openssl_mem_dbg);
+            load_if_exists_or_keep(
+                CfgFactory::cfg_root()["debug"]["log"],
+                "mtrace",
+                cfg_mtrace_enable);
+            load_if_exists_or_keep(
+                CfgFactory::cfg_root()["debug"]["log"],
+                "openssl_mem_dbg",
+                cfg_openssl_mem_dbg);
 
             /*DNS ALG EXPLICIT LOG*/
             load_if_exists_atomic(CfgFactory::cfg_root()["debug"]["log"], "alg_dns", DNS_Inspector::log_level().level_ref());
@@ -1844,14 +2517,14 @@ int CfgFactory::load_db_address () {
             auto load_addr_09_30 = [&]() {
 
                 std::string address;
-                int type;
+                int type = 0;
 
                 _deb("cfgapi_load_addresses: processing '%s'", name.c_str());
 
-                if (load_if_exists(cur_object, "type", type)) {
+                if (load_if_exists(cur_object, "type", type, 0)) {
                     switch (type) {
                         case 0: // CIDR notation
-                            if (load_if_exists(cur_object, "cidr", address)) {
+                            if (load_if_exists_or_keep(cur_object, "cidr", address)) {
                                 auto *c = cidr::cidr_from_str(address.c_str());
                                 if(valid_cidr(c)) {
                                     db_address[name] = std::make_shared<CfgAddress>(
@@ -1870,7 +2543,7 @@ int CfgFactory::load_db_address () {
                             }
                             break;
                         case 1: // FQDN notation
-                            if (load_if_exists(cur_object, "fqdn", address)) {
+                            if (load_if_exists_or_keep(cur_object, "fqdn", address)) {
                                 if(address.find_first_not_of(" \t\r\n") != std::string::npos) {
                                     db_address[name] = std::make_shared<CfgAddress>(
                                             std::shared_ptr<AddressObject>(new FqdnAddress(address)));
@@ -1899,7 +2572,7 @@ int CfgFactory::load_db_address () {
 
                 _deb("cfgapi_load_addresses: processing '%s'", name.c_str());
 
-                if (not load_if_exists(cur_object, "type", type)) {
+                if (not load_if_exists_or_keep(cur_object, "type", type)) {
                     _dia("cfgapi_load_addresses: '%s': not ok", name.c_str());
 
                     Log::get()->events().insert(WAR, "CONFIG: address: '%s': 'type' attribute is missing", name.c_str());
@@ -1908,7 +2581,7 @@ int CfgFactory::load_db_address () {
                 }
 
                 if(type == "cidr") {
-                    if (load_if_exists(cur_object, "value", address)) {
+                    if (load_if_exists_or_keep(cur_object, "value", address)) {
                         auto *c = cidr::cidr_from_str(address.c_str());
                         if(valid_cidr(c)) {
                             db_address[name] = std::make_shared<CfgAddress>(
@@ -1927,7 +2600,7 @@ int CfgFactory::load_db_address () {
                     }
                 }
                 else if(type == "fqdn") {
-                    if (load_if_exists(cur_object, "value", address)) {
+                    if (load_if_exists_or_keep(cur_object, "value", address)) {
                         if(address.find_first_not_of(" \t\r\n") != std::string::npos) {
                             db_address[name] = std::make_shared<CfgAddress>(
                                     std::shared_ptr<AddressObject>(new FqdnAddress(address)));
@@ -1990,8 +2663,8 @@ int CfgFactory::load_db_port () {
 
         for( int i = 0; i < num; i++) {
             std::string name;
-            int a;
-            int b;
+            int a = 0;
+            int b = 65535;
             
             Setting& cur_object = curr_set[i];
 
@@ -2009,8 +2682,8 @@ int CfgFactory::load_db_port () {
 
             _deb("cfgapi_load_ports: processing '%s'", name.c_str());
             
-            if( load_if_exists(cur_object, "start", a) &&
-                    load_if_exists(cur_object, "end", b)   ) {
+            if( load_if_exists(cur_object, "start", a, 0) &&
+                    load_if_exists(cur_object, "end", b, 65535)   ) {
 
                 if(a < 0 or a > 65535 or b < 0 or b > 65535) {
                     _err("cfgapi_load_ports: '%s': values must be in 0..65535", name.c_str());
@@ -2077,8 +2750,8 @@ int CfgFactory::load_db_proto () {
 
             _deb("cfgapi_load_proto: processing '%s'", name.c_str());
 
-            int ia;
-            if( load_if_exists(cur_object, "id", ia) ) {
+            int ia = 0;
+            if( load_if_exists(cur_object, "id", ia, 0) ) {
 
                 if(ia < 0 or ia > 255) {
                     _err("cfgapi_load_proto: '%s': id %d is outside 0..255",
@@ -2205,16 +2878,22 @@ int CfgFactory::load_db_policy () {
                 }
             }
 
-            load_if_exists(cur_object, "name", rule->policy_name);
+            load_if_exists_or_keep(cur_object, "name", rule->policy_name);
+
             for(const auto* field : {"ingress_role", "egress_role"}) {
+
                 if(!cur_object.exists(field)) continue;
+
                 auto& target = std::string(field) == "ingress_role" ? rule->ingress_role : rule->egress_role;
-                if(cur_object[field].getType() != Setting::TypeString ||
-                   std::string(static_cast<const char*>(cur_object[field])).empty()) {
+
+                if(cur_object[field].getType() != Setting::TypeString) {
                     rule->cfg_err_is_disabled = true;
                     soft_error = true;
-                    err_event(policy_index, "interface role must be a nonempty string");
-                } else target = static_cast<const char*>(cur_object[field]);
+                    err_event(policy_index, "interface role must be a string");
+                }
+                else {
+                    target = static_cast<const char*>(cur_object[field]);
+                }
             }
 
             rule->element_name() = rule->policy_name.empty()
@@ -2702,17 +3381,17 @@ int CfgFactory::load_db_prof_detection () {
 
             _dia("cfgapi_load_obj_profile_detect: processing '%s'", name.c_str());
             
-            if( load_if_exists(cur_object, "mode", new_prof->mode)
+            if( load_if_exists_or_keep(cur_object, "mode", new_prof->mode)
                 and ProfileDetection::valid_mode(new_prof->mode) ) {
 
                 new_prof->element_name() = name;
                 const bool engines_valid =
                     !cur_object.exists("engines_enabled") ||
-                    load_if_exists(cur_object, "engines_enabled",
+                    load_if_exists_or_keep(cur_object, "engines_enabled",
                                    new_prof->engines_enabled);
                 const bool kb_valid =
                     !cur_object.exists("kb_enabled") ||
-                    load_if_exists(cur_object, "kb_enabled", new_prof->kb_enabled);
+                    load_if_exists_or_keep(cur_object, "kb_enabled", new_prof->kb_enabled);
                 if(!engines_valid || !kb_valid) {
                     _err("detection profile '%s': boolean option has an invalid type",
                          name.c_str());
@@ -2770,7 +3449,7 @@ int CfgFactory::load_db_prof_content_subrules(Setting& cur_object, ProfileConten
 
         auto load_rule_value = [&](const char* key, auto& destination) {
             if(!cur_replace_rule.exists(key)) return false;
-            if(load_if_exists(cur_replace_rule, key, destination)) return true;
+            if(load_if_exists_or_keep(cur_replace_rule, key, destination)) return true;
             _err("content profile '%s' rule %d: %s has an invalid type",
                  new_profile->element_name().c_str(), j, key);
             Log::get()->events().insert(
@@ -2828,7 +3507,7 @@ int CfgFactory::load_db_prof_content_subrules(Setting& cur_object, ProfileConten
 bool CfgFactory::load_db_prof_content_write_format(Setting& cur_object, ProfileContent* new_profile) {
     std::string write_format = "pcap_single";
     if(cur_object.exists("write_format") &&
-       !load_if_exists(cur_object, "write_format", write_format)) {
+       !load_if_exists_or_keep(cur_object, "write_format", write_format)) {
         return false;
     }
     write_format = string_tolower(write_format);
@@ -2880,7 +3559,7 @@ int CfgFactory::load_db_prof_content () {
 
         auto load_checked = [&]<typename T>(const char* key, T& destination) {
             if(!cur_object.exists(key)) return true;
-            if(load_if_exists(cur_object, key, destination)) return true;
+            if(load_if_exists_or_keep(cur_object, key, destination)) return true;
             _err("content profile '%s': %s has an invalid type",
                  name.c_str(), key);
             Log::get()->events().insert(
@@ -3001,7 +3680,7 @@ int CfgFactory::load_db_prof_tls () {
 
             auto load_checked = [&]<typename T>(const char* key, T& destination) {
                 if(!cur_object.exists(key)) return true;
-                if(load_if_exists(cur_object, key, destination)) return true;
+                if(load_if_exists_or_keep(cur_object, key, destination)) return true;
                 _err("TLS profile '%s': %s has an invalid type", name.c_str(), key);
                 Log::get()->events().insert(
                     ERR, "CONFIG: tls_profile '%s': %s has an invalid type",
@@ -3237,7 +3916,7 @@ int CfgFactory::load_db_prof_ssh () {
 
         auto profile = std::make_shared<ProfileSsh>();
         profile->element_name() = name;
-        if (!load_if_exists(item, "host_key", profile->host_key)
+        if (!load_if_exists_or_keep(item, "host_key", profile->host_key)
             || profile->host_key.empty()) {
             _err("load_db_prof_ssh: '%s': host_key not specified", name.c_str());
             Log::get()->events().insert(
@@ -3246,7 +3925,7 @@ int CfgFactory::load_db_prof_ssh () {
             continue;
         }
         if(item.exists("hostkey_policy") &&
-           !load_if_exists(item, "hostkey_policy", profile->hostkey_policy)) {
+           !load_if_exists_or_keep(item, "hostkey_policy", profile->hostkey_policy)) {
             _err("load_db_prof_ssh: '%s': hostkey_policy has an invalid type",
                  name.c_str());
             Log::get()->events().insert(
@@ -3271,7 +3950,7 @@ int CfgFactory::load_db_prof_ssh () {
         bool valid = true;
         auto load_action = [&](char const* key, bool& destination) {
             std::string action = "pass";
-            if(item.exists(key) && !load_if_exists(item, key, action)) {
+            if(item.exists(key) && !load_if_exists_or_keep(item, key, action)) {
                 _err("load_db_prof_ssh: '%s': %s has an invalid type",
                      name.c_str(), key);
                 Log::get()->events().insert(
@@ -3351,7 +4030,7 @@ int CfgFactory::load_db_prof_alg_dns () {
             bool valid = true;
             auto load_checked = [&](const char* key, bool& destination) {
                 if(!cur_object.exists(key)) return;
-                if(load_if_exists(cur_object, key, destination)) return;
+                if(load_if_exists_or_keep(cur_object, key, destination)) return;
                 _err("DNS ALG profile '%s': %s has an invalid type",
                      name.c_str(), key);
                 Log::get()->events().insert(
@@ -3407,8 +4086,8 @@ int CfgFactory::load_db_prof_script () {
             _dia("load_db_prof_script: processing '%s'", name.c_str());
 
             new_prof->element_name() = name;
-            load_if_exists(cur_object, "type", new_prof->script_type);
-            load_if_exists(cur_object, "script-file", new_prof->module_path);
+            load_if_exists_or_keep(cur_object, "type", new_prof->script_type);
+            load_if_exists_or_keep(cur_object, "script-file", new_prof->module_path);
 
             db_prof_script[name] = std::shared_ptr<ProfileScript>(std::move(new_prof));
         }
@@ -3460,8 +4139,8 @@ int CfgFactory::load_db_prof_auth () {
             _deb("load_db_prof_auth: processing '%s'", name.c_str());
 
             a->element_name() = name;
-            load_if_exists(cur_object, "authenticate", a->authenticate);
-            load_if_exists(cur_object, "resolve", a->resolve);
+            load_if_exists_or_keep(cur_object, "authenticate", a->authenticate);
+            load_if_exists_or_keep(cur_object, "resolve", a->resolve);
             
             if(cur_object.exists("identities")) {
                 _dia("load_db_prof_auth: profiles: subpolicies exists");
@@ -3491,7 +4170,7 @@ int CfgFactory::load_db_prof_auth () {
                     std::string name_auth;
                     std::string name_alg_dns;
                     
-                    if(load_if_exists(cur_subpol, "detection_profile", name_detection)) {
+                    if(load_if_exists_or_keep(cur_subpol, "detection_profile", name_detection)) {
                         auto prf  = lookup_prof_detection(name_detection.c_str());
                         if(prf) {
                             _dia("load_db_prof_auth[sub-profile:%s]: detect profile %s", n_subpol->element_name().c_str(), name_detection.c_str());
@@ -3505,7 +4184,7 @@ int CfgFactory::load_db_prof_auth () {
                         }
                     }
                     
-                    if(load_if_exists(cur_subpol, "content_profile", name_content)) {
+                    if(load_if_exists_or_keep(cur_subpol, "content_profile", name_content)) {
                         auto prf  = lookup_prof_content(name_content.c_str());
                         if(prf) {
                             _dia("load_db_prof_auth[sub-profile:%s]: content profile %s", n_subpol->element_name().c_str(), name_content.c_str());
@@ -3518,7 +4197,7 @@ int CfgFactory::load_db_prof_auth () {
                             CfgFactory::LOAD_ERRORS = true;
                         }
                     }                
-                    if(load_if_exists(cur_subpol, "tls_profile", name_tls)) {
+                    if(load_if_exists_or_keep(cur_subpol, "tls_profile", name_tls)) {
                         auto tls  = lookup_prof_tls(name_tls.c_str());
                         if(tls) {
                             _dia("load_db_prof_auth[sub-profile:%s]: tls profile %s", n_subpol->element_name().c_str(), name_tls.c_str());
@@ -3534,7 +4213,7 @@ int CfgFactory::load_db_prof_auth () {
 
                     // we don't need auth profile in auth sub-profile
                     
-                    if(load_if_exists(cur_subpol, "alg_dns_profile", name_alg_dns)) {
+                    if(load_if_exists_or_keep(cur_subpol, "alg_dns_profile", name_alg_dns)) {
                         auto dns  = lookup_prof_alg_dns(name_alg_dns.c_str());
                         if(dns) {
                             _dia("load_db_prof_auth[sub-profile:%s]: DNS alg profile %s", n_subpol->element_name().c_str(), name_alg_dns.c_str());
@@ -3679,7 +4358,7 @@ bool CfgFactory::prof_content_apply (baseHostCX *originator, MitmProxy *mitm_pro
     auto const& log = log::policy();
 
     bool ret = true;
-    bool cfg_wrt;
+    bool cfg_wrt = false;
 
     if(mitm_proxy != nullptr) {
         if(pc != nullptr) {
@@ -3732,7 +4411,8 @@ bool CfgFactory::prof_content_apply (baseHostCX *originator, MitmProxy *mitm_pro
                 mitm_proxy->content_replace(pc->content_rules);
             }
         }
-        else if(load_if_exists(cfgapi.getRoot()["settings"], "default_write_payload", cfg_wrt)) {
+        else if(load_if_exists(cfgapi.getRoot()["settings"],
+                               "default_write_payload", cfg_wrt, false)) {
             _dia("policy_apply: global content profile: %d", cfg_wrt);
             mitm_proxy->writer_opts()->write_payload = cfg_wrt;
             const auto options = capture_options.for_payload(cfg_wrt);
@@ -4270,6 +4950,9 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
 
     const Setting& root = cfg.getRoot();
     const Setting& cfg_signatures = root[name];
+    auto const pcre2_limits = load_pcre2_limits(cfg, {});
+    auto const regex_engine = load_signature_regex_engine(cfg);
+    const bool use_pcre2 = regex_engine == "pcre2";
     int sigs_len = cfg_signatures.getLength();
 
     _dia("Loading %s: %d", name, sigs_len);
@@ -4277,14 +4960,34 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
         auto newsig = std::make_shared<MyDuplexFlowMatch>();
 
 
-        const Setting& signature = cfg_signatures[i];
-        load_if_exists(signature, "name", newsig->name());
-        load_if_exists(signature, "side", newsig->sig_side);
-        load_if_exists(signature, "cat", newsig->sig_category);
-        load_if_exists(signature, "severity", newsig->sig_severity);
-        load_if_exists(signature, "group", newsig->sig_group);
-        load_if_exists(signature, "enables", newsig->sig_enables);
-        load_if_exists(signature, "engine", newsig->sig_engine);
+        Setting& signature = cfg.getRoot()[name][i];
+
+        // Materialize the compatible default so existing entries expose the
+        // property to the generic CLI editor before their first save.
+        if(!signature.exists("on_match_error")) {
+            signature.add("on_match_error", Setting::TypeString) = "continue";
+        }
+
+        load_if_exists_or_keep(signature, "name", newsig->name());
+        load_if_exists_or_keep(signature, "side", newsig->sig_side);
+        load_if_exists_or_keep(signature, "cat", newsig->sig_category);
+        load_if_exists_or_keep(signature, "severity", newsig->sig_severity);
+        load_if_exists_or_keep(signature, "group", newsig->sig_group);
+        load_if_exists_or_keep(signature, "enables", newsig->sig_enables);
+        load_if_exists_or_keep(signature, "engine", newsig->sig_engine);
+
+        const std::string match_error_action =
+            static_cast<char const*>(signature["on_match_error"]);
+        const bool terminate_on_error = match_error_action == "terminate";
+        const bool continue_on_error = match_error_action == "continue";
+
+        if(!terminate_on_error && !continue_on_error) {
+            throw std::invalid_argument("signature on_match_error must be continue or terminate");
+        }
+
+        if(terminate_on_error) {
+            newsig->on_match_error = MyDuplexFlowMatch::MatchErrorAction::Terminate;
+        }
 
         const Setting& signature_flow = cfg_signatures[i]["flow"];
         int flow_count = signature_flow.getLength();
@@ -4297,14 +5000,14 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
             std::string side;
             std::string type;
             std::string sigtext;
-            int bytes_start;
-            int bytes_max;
+            int bytes_start = 0;
+            int bytes_max = 1;
 
-            if(!( load_if_exists(signature_flow[j], "side", side)
-                  && load_if_exists(signature_flow[j], "type", type)
-                  && load_if_exists(signature_flow[j], "signature", sigtext)
-                  && load_if_exists(signature_flow[j], "bytes_start", bytes_start)
-                  && load_if_exists(signature_flow[j], "bytes_max", bytes_max))) {
+            if(!( load_if_exists_or_keep(signature_flow[j], "side", side)
+                  && load_if_exists_or_keep(signature_flow[j], "type", type)
+                  && load_if_exists_or_keep(signature_flow[j], "signature", sigtext)
+                  && load_if_exists(signature_flow[j], "bytes_start", bytes_start, 0)
+                  && load_if_exists(signature_flow[j], "bytes_max", bytes_max, 1))) {
 
                 _war("Starttls signature %s properties failed to load: index %d",newsig->name().c_str(), i);
                 Log::get()->events().insert(WAR,"CONFIG: signature[%s/%s/%d]: missing mandatory settings", name, newsig->name().c_str(), j);
@@ -4317,7 +5020,26 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
             if( type == "regex") {
                 _deb(" [%d]: new regex flow match",j);
                 try {
-                    newsig->add(side[0], new regexMatch(sigtext, bytes_start, bytes_max));
+                    baseMatch* matcher = nullptr;
+
+                    if(use_pcre2) {
+                        matcher = new sx::inspect::Pcre2Match(
+                            sigtext, bytes_start, bytes_max, pcre2_limits);
+                    } else {
+                        matcher = new regexMatch(
+                            sigtext, bytes_start, bytes_max);
+                    }
+
+                    newsig->add(side[0], matcher);
+                } catch(sx::inspect::Pcre2CompileError const& e) {
+
+                    _err("Starttls signature %s regex failed to load: index %d, load aborted: %s", newsig->name().c_str() , i, e.what());
+                    Log::get()->events().insert(WAR,"CONFIG: signature[%s/%s/%d]: regex error: '%s'", name, newsig->name().c_str(), j, e.what());
+                    CfgFactory::LOAD_ERRORS = true;
+
+
+                    newsig = nullptr;
+                    break;
                 } catch(std::regex_error const& e) {
 
                     _err("Starttls signature %s regex failed to load: index %d, load aborted: %s", newsig->name().c_str() , i, e.what());
@@ -4614,7 +5336,7 @@ bool CfgFactory::policy_apply_tls (const std::shared_ptr<ProfileTls> &pt, baseCo
         sslcom->opt.ocsp.stapling_mode = pt->ocsp_stapling_mode;
 
         // certificate transparency
-        sslcom->opt.ct_enable = pt->opt_ct_enable;
+        sslcom->opt.ct_enable = pt->opt_ct_enable && !configured_ctlog_file.empty();
 
         // alpn alpn
         sslcom->opt.alpn_block = pt->opt_alpn_block;
@@ -4653,28 +5375,12 @@ void CfgFactory::cleanup()
 }
 
 
-void CfgFactory::log_version (bool warn_delay)
-{
-    _cri("Starting Smithproxy %s (socle %s)", SMITH_VERSION, SOCLE_VERSION);
-    
-    if(SOCLE_DEVEL || SMITH_DEVEL) {
-        _war("");
-        if(SOCLE_DEVEL) {
-            _war("Socle library version %s (dev)", SOCLE_VERSION);
-        }
+void CfgFactory::log_version() {
+
+    _cri("Starting Smithproxy %s", sx::status_build::smithproxy_version);
 #ifdef SOCLE_MEM_PROFILE
-        _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
+    _war("*** PERFORMANCE: Socle library has extra memory profiling enabled! ***");
 #endif
-        if(SMITH_DEVEL) {
-            _war("Smithproxy version %s (dev)", SMITH_VERSION);
-        }        
-        _war("");
-        
-        if(warn_delay) {
-            _war("  ... start will continue in 3 sec.");
-            sleep(3);
-        }
-    }
 }
 
 int CfgFactoryBase::apply_tenant_index(std::string& what, unsigned int const& idx) const {
@@ -4701,10 +5407,6 @@ bool CfgFactory::apply_tenant_config () {
         ret += apply_tenant_index(listen_udp_port, tenant_index);
         ret += apply_tenant_index(listen_socks_port, tenant_index);
         ret += apply_tenant_index(listen_http_connect_port, tenant_index);
-        auto const cli_port = cfgapi_detail::offset_transport_port(
-            std::to_string(CfgFactory::get()->cli_port), tenant_index);
-        if(cli_port) CfgFactory::get()->cli_port = *cli_port;
-        else ret -= 1;
     }
 
     return (ret == 0);
@@ -4881,50 +5583,57 @@ int CfgFactory::load_db_routing () {
                 }
             }
 
-            std::string lb_meth;
-            if(cur_object.exists("dnat_lb_method")) {
-                if(!load_if_exists(cur_object, "dnat_lb_method", lb_meth)) {
-                    _err("load_db_routing[%d]: dnat_lb_method has an invalid type", i);
-                    CfgFactory::LOAD_ERRORS = true;
-                    valid = false;
-                } else {
-                auto const method = ProfileRouting::parse_lb_method(lb_meth);
-                if(method) {
-                    new_profile->dnat_lb_method = *method;
-                } else {
-                    _err("load_db_routing[%d]: invalid load-balancing method '%s'",
-                         i, lb_meth.c_str());
-                    Log::get()->events().insert(
-                        WAR,
-                        "CONFIG: routing_profile[%s]: invalid dnat_lb_method '%s'",
-                        name.c_str(), lb_meth.c_str());
-                    CfgFactory::LOAD_ERRORS = true;
-                    valid = false;
-                }
-                }
+            std::string lb_method = "round-robin";
+            const bool lb_method_loaded = load_if_exists_or_keep(
+                cur_object,
+                "dnat_lb_method",
+                lb_method);
+
+            if(cur_object.exists("dnat_lb_method") && !lb_method_loaded) {
+                _err("load_db_routing[%d]: dnat_lb_method has an invalid type; using round-robin", i);
+                CfgFactory::LOAD_ERRORS = true;
+            }
+
+            auto const parsed_method = ProfileRouting::parse_lb_method(lb_method);
+
+            if(parsed_method) {
+                new_profile->dnat_lb_method = *parsed_method;
+            }
+            else {
+                _err("load_db_routing[%d]: invalid load-balancing method '%s'; using round-robin",
+                     i, lb_method.c_str());
+                Log::get()->events().insert(
+                    WAR,
+                    "CONFIG: routing_profile[%s]: invalid dnat_lb_method '%s'; using round-robin",
+                    name.c_str(), lb_method.c_str());
+                CfgFactory::LOAD_ERRORS = true;
             }
 
             for(auto const* key: {"rewrite_sni", "rewrite_sni_to"}) {
                 auto& destination = std::string_view(key) == "rewrite_sni"
                     ? new_profile->rewrite_sni : new_profile->rewrite_sni_to;
-                if(cur_object.exists(key) &&
-                   !load_if_exists(cur_object, key, destination)) {
-                    _err("load_db_routing[%d]: %s has an invalid type", i, key);
+                const bool loaded = load_if_exists_or_keep(
+                    cur_object,
+                    key,
+                    destination);
+
+                if(cur_object.exists(key) && !loaded) {
+                    _err("load_db_routing[%d]: %s has an invalid type; using an empty value", i, key);
                     CfgFactory::LOAD_ERRORS = true;
-                    valid = false;
                 }
             }
 
             if(!ProfileRouting::valid_sni_rewrite_pair(
                     new_profile->rewrite_sni, new_profile->rewrite_sni_to)) {
-                _err("load_db_routing[%d]: rewrite_sni and rewrite_sni_to must be configured together",
+                _err("load_db_routing[%d]: rewrite_sni and rewrite_sni_to must be configured together; disabling rewrite",
                      i);
                 Log::get()->events().insert(
                     WAR,
-                    "CONFIG: routing_profile[%s]: rewrite_sni and rewrite_sni_to must be configured together",
+                    "CONFIG: routing_profile[%s]: rewrite_sni and rewrite_sni_to must be configured together; rewrite disabled",
                     name.c_str());
                 CfgFactory::LOAD_ERRORS = true;
-                valid = false;
+                new_profile->rewrite_sni.clear();
+                new_profile->rewrite_sni_to.clear();
             }
 
             if(!valid) {
@@ -5121,6 +5830,8 @@ bool CfgFactory::new_detection_profile(Setting& ex, std::string const& name) con
     try {
         Setting& item = ex.add(name, Setting::TypeGroup);
         item.add("mode", Setting::TypeInt) = 1; // PRE
+        item.add("engines_enabled", Setting::TypeBoolean) = true;
+        item.add("kb_enabled", Setting::TypeBoolean) = true;
     }
     catch(libconfig::SettingNameException const& e) {
         _war("cannot add new section %s: %s", name.c_str(), e.what());
@@ -5160,6 +5871,14 @@ bool CfgFactory::new_content_profile(Setting& ex, std::string const& name) const
     try {
         Setting & item = ex.add(name, Setting::TypeGroup);
         item.add("write_payload", Setting::TypeBoolean) = false;
+        item.add("write_format", Setting::TypeString) = "pcap_single";
+        item.add("webhook_enable", Setting::TypeBoolean) = false;
+        item.add("webhook_lock_traffic", Setting::TypeBoolean) = false;
+        item.add("ja4_tls_ch", Setting::TypeBoolean) = false;
+        item.add("ja4_tls_ch_ignore_sni", Setting::TypeBoolean) = false;
+        item.add("ja4_tls_sh", Setting::TypeBoolean) = false;
+        item.add("ja4_http", Setting::TypeBoolean) = false;
+        item.add("rules_session_filter", Setting::TypeString) = "";
         item.add("content_rules", Setting::TypeList);
     }
     catch(libconfig::SettingNameException const& e) {
@@ -5216,7 +5935,7 @@ int CfgFactory::save_content_profiles(Config& ex) const {
 bool CfgFactory::new_tls_ca(Setting& ex, std::string const& name) const {
 
     try {
-        ex.add(name, Setting::TypeGroup);
+        cfgapi_detail::add_tls_ca_config(ex, name);
     }
     catch(libconfig::SettingNameException const& e) {
         _war("cannot add new section %s: %s", name.c_str(), e.what());
@@ -5229,23 +5948,7 @@ bool CfgFactory::new_tls_ca(Setting& ex, std::string const& name) const {
 int CfgFactory::save_tls_ca(Config& ex) const {
 
     std::scoped_lock<std::recursive_mutex> l_(CfgFactory::lock());
-
-    [[maybe_unused]]
-    Setting& objects = ex.getRoot().add("tls_ca", Setting::TypeGroup);
-
-    int n_saved = 0;
-
-//    for (auto it: cfgapi_obj_tls_ca) {
-//        auto name = it.first;
-//        auto obj = it.second;
-//
-//        Setting& item = objects.add(name, Setting::TypeGroup);
-//        item.add("path", Setting::TypeString) = obj.path;
-//
-//        n_saved++;
-//    }
-
-    return n_saved;
+    return cfgapi_detail::serialize_tls_ca_config(cfgapi.getRoot(), ex);
 }
 
 
@@ -5506,6 +6209,8 @@ bool CfgFactory::new_policy (Setting &ex, const std::string &name) const {
         auto& newpol = ex.add(Setting::TypeGroup);
         newpol.add("disabled", Setting::TypeBoolean) = true;
         newpol.add("name", Setting::TypeString);
+        newpol.add("ingress_role", Setting::TypeString);
+        newpol.add("egress_role", Setting::TypeString);
 
         newpol.add("proto", Setting::TypeString) = "tcp";
 
@@ -5525,6 +6230,7 @@ bool CfgFactory::new_policy (Setting &ex, const std::string &name) const {
         newpol.add("content_profile", Setting::TypeString);
         newpol.add("auth_profile", Setting::TypeString);
         newpol.add("alg_dns_profile", Setting::TypeString);
+        newpol.add("script_profile", Setting::TypeString);
         newpol.add("routing", Setting::TypeString);
     }
     catch(libconfig::SettingNameException const& e) {
@@ -5656,6 +6362,9 @@ bool CfgFactory::build_new_entry(Setting& collection,
     else if(section == "routing") {
         return new_routing(collection, entry_name);
     }
+    else if(section == "settings.interfaces") {
+        return sx::net::detail::add_interface_role_template(collection);
+    }
     return false;
 }
 
@@ -5673,8 +6382,67 @@ bool CfgFactory::supports_new_entry(std::string const& section) const {
         "auth_profiles",
         "policy",
         "routing",
+        "settings.interfaces",
     };
     return sections.find(section) != sections.end();
+}
+
+void CfgFactory::build_new_entry_catalog() {
+
+    auto& root = new_entry_catalog_.getRoot();
+
+    for(auto const* section: {
+            "proto_objects",
+            "port_objects",
+            "address_objects",
+            "detection_profiles",
+            "content_profiles",
+            "tls_ca",
+            "tls_profiles",
+            "ssh_profiles",
+            "alg_dns_profiles",
+            "auth_profiles",
+            "routing"}) {
+
+        auto& collection = root.add(section, Setting::TypeGroup);
+        build_new_entry(collection, section, "__new__");
+    }
+
+    auto& policy = root.add("policy", Setting::TypeList);
+    build_new_entry(policy, "policy", "__new__");
+
+    auto& settings = root.add("settings", Setting::TypeGroup);
+    auto& interfaces = settings.add("interfaces", Setting::TypeList);
+    build_new_entry(interfaces, "settings.interfaces", "__new__");
+}
+
+libconfig::Setting const* CfgFactory::new_entry_prototype(
+        std::string_view path) const {
+
+    if(path == "settings.interfaces") {
+        auto const& interfaces = new_entry_catalog_.lookup("settings.interfaces");
+        return interfaces.getLength() == 1 ? &interfaces[0] : nullptr;
+    }
+
+    const auto separator = path.find('.');
+
+    if(separator == std::string_view::npos) return nullptr;
+
+    const bool nested_path = path.find('.', separator + 1) != std::string_view::npos;
+
+    if(nested_path) return nullptr;
+
+    const std::string section(path.substr(0, separator));
+
+    if(!new_entry_catalog_.exists(section)) return nullptr;
+
+    auto const& collection = new_entry_catalog_.lookup(section);
+
+    if(section == "policy") {
+        return collection.getLength() == 1 ? &collection[0] : nullptr;
+    }
+
+    return collection.exists("__new__") ? &collection["__new__"] : nullptr;
 }
 
 bool CfgFactory::_apply_new_entry(std::string const& section, std::string const& entry_name) {
@@ -6337,6 +7105,7 @@ int save_signatures(Config& ex, const std::string& sigset) {
                 item.add("cat", Setting::TypeString) = my_sig->sig_category;
                 item.add("side", Setting::TypeString) = my_sig->sig_side;
                 item.add("severity", Setting::TypeInt) = my_sig->sig_severity;
+                item.add("on_match_error", Setting::TypeString) = my_sig->match_error_action_name();
                 item.add("group", Setting::TypeString) = my_sig->sig_group;
                 item.add("enables", Setting::TypeString) = my_sig->sig_enables;
                 item.add("engine", Setting::TypeString) = my_sig->sig_engine;
@@ -6361,6 +7130,12 @@ int save_signatures(Config& ex, const std::string& sigset) {
                     if (rm) {
                         sig_type = "regex";
                         sig_expr = rm->expr();
+                        sig_correct = true;
+                    } else if(auto pm = dynamic_cast<sx::inspect::Pcre2Match *>(bm.get())) {
+                        // PCRE2 also inherits simpleMatch; preserve its regex
+                        // type before considering the literal matcher fallback.
+                        sig_type = "regex";
+                        sig_expr = pm->expr();
                         sig_correct = true;
                     } else {
                         auto sm = dynamic_cast<simpleMatch *>(bm.get());
@@ -6422,7 +7197,7 @@ int save_internal(Config& ex) {
         ex.getRoot().add("*_internal_*", Setting::TypeGroup);
 
     Setting& objects = ex.getRoot()["*_internal_*"];
-    objects.add("version", Setting::TypeString) = SMITH_VERSION;
+    objects.add("version", Setting::TypeString) = sx::status_build::smithproxy_version;
     objects.add("schema", Setting::TypeInt) = CfgFactory::get()->schema_version;
 
     return 1;
@@ -6468,7 +7243,10 @@ int save_settings(Config& ex) {
         SSLFactory::factory().custom_cert_fallback_dir();
 
     objects.add("certs_ca_key_password", Setting::TypeString) = SSLFactory::factory().certs_password();
-    objects.add("certs_ctlog", Setting::TypeString) = SSLFactory::factory().ctlogfile();
+    objects.add("certs_ctlog", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_file;
+    objects.add("certs_ctlog_url", Setting::TypeString) =
+        CfgFactory::get()->configured_ctlog_url;
     // Preserve external operating-system trust locations. Product-managed
     // trust below /etc/smithproxy is stored in CFtar and has no path setting.
     const auto& ca_path = CfgFactory::get()->configured_ca_bundle_path;
@@ -6516,6 +7294,13 @@ int save_settings(Config& ex) {
     objects.add("http_connect_port", Setting::TypeString) = CfgFactory::get()->listen_http_connect_port_base;
     objects.add("http_connect_workers", Setting::TypeInt) = CfgFactory::get()->num_workers_http_connect;
 
+    const auto& source_settings = CfgFactory::cfg_root()["settings"];
+    const bool payload_default_preserved = cfgapi_detail::copy_bool(
+        source_settings, objects, "default_write_payload");
+    if(!payload_default_preserved) {
+        objects.add("default_write_payload", Setting::TypeBoolean) = false;
+    }
+
     Setting& socks_objects = objects.add("socks", Setting::TypeGroup);
     socks_objects.add("async_dns", Setting::TypeBoolean) = socksServerCX::global_async_dns;
     socks_objects.add("ipver_mixing", Setting::TypeBoolean) =  socksServerCX::mixed_ip_versions;
@@ -6541,8 +7326,12 @@ int save_settings(Config& ex) {
     admin_objects.add("group", Setting::TypeString) = CfgFactory::get()->admin_group;
 
     Setting& cli_objects = objects.add("cli", Setting::TypeGroup);
-    cli_objects.add("port", Setting::TypeInt) = CfgFactory::get()->cli_port_base;
-    cli_objects.add("enable_password", Setting::TypeString) = CfgFactory::get()->cli_enable_password;
+    Setting& ssh_objects = cli_objects.add("ssh", Setting::TypeGroup);
+    const auto& ssh = CfgFactory::get()->cli_ssh;
+    ssh_objects.add("enabled", Setting::TypeBoolean) = CfgFactory::get()->cli_ssh_enabled;
+    ssh_objects.add("address", Setting::TypeString) = ssh.listen_address;
+    ssh_objects.add("port", Setting::TypeInt) = static_cast<int>(ssh.port_base);
+    ssh_objects.add("bind_interface", Setting::TypeString) = ssh.bind_interface;
 
     Setting& tuning_objects = objects.add("tuning", Setting::TypeGroup);
     tuning_objects.add("host_bufsz_min", Setting::TypeInt) = (int) baseHostCX::params.buffsize;
@@ -6553,6 +7342,14 @@ int save_settings(Config& ex) {
     tuning_objects.add("quic_listener_rcvbuf", Setting::TypeInt) = CfgFactory::get()->quic_listener_rcvbuf;
     tuning_objects.add("quic_inbox_packets", Setting::TypeInt) = CfgFactory::get()->quic_inbox_packets;
     tuning_objects.add("quic_inbox_bytes", Setting::TypeInt) = CfgFactory::get()->quic_inbox_bytes;
+    tuning_objects.add("pcre2_match_limit", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.match_limit);
+    tuning_objects.add("pcre2_depth_limit", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.depth_limit);
+    tuning_objects.add("pcre2_heap_limit_kib", Setting::TypeInt) =
+        static_cast<int>(CfgFactory::get()->pcre2_limits.heap_limit_kib);
+    tuning_objects.add("signature_regex_engine", Setting::TypeString) =
+        CfgFactory::get()->signature_regex_engine;
     tuning_objects.add("host_open_timeout", Setting::TypeInt) = (unsigned short) baseHostCX::params.open_timeout;
     tuning_objects.add("host_idle_timeout", Setting::TypeInt) = (unsigned short) baseHostCX::params.idle_delay;
     tuning_objects.add("nbr_cache_size", Setting::TypeInt) = (int) NbrHood::instance().cache().capacity();
@@ -6566,7 +7363,8 @@ int save_settings(Config& ex) {
         keys.add(Setting::TypeString) = k;
     }
     auto http_lock = std::scoped_lock(sx::webserver::HttpSessions::lock);
-    http_api_objects.add("key_timeout", Setting::TypeInt) = (int)sx::webserver::HttpSessions::session_ttl;
+    http_api_objects.add("key_timeout", Setting::TypeInt64) =
+        static_cast<long long>(sx::webserver::HttpSessions::session_ttl);
     http_api_objects.add("key_extend_on_access", Setting::TypeBoolean) = (bool)sx::webserver::HttpSessions::extend_on_access;
     http_api_objects.add("loopback_only", Setting::TypeBoolean) = (bool)sx::webserver::HttpSessions::loopback_only;
     http_api_objects.add("bind_address", Setting::TypeString) = sx::webserver::HttpSessions::bind_address;

@@ -122,13 +122,22 @@ def run(args):
         listener_port = integration.free_port()
         integration.make_config(
             worktree / "etc/smithproxy.cfg", config, worktree, runtime,
-            listener_port, integration.free_port())
+            listener_port)
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--debug"],
+            [str(executable), "--config-file", str(config), "--debug",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=worktree, env=integration.process_env(runtime),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             integration.wait_for_listener(process, listener_port)
+
+            # wait_for_listener establishes and closes a bare TCP connection.
+            # With one proxy worker that probe can still be draining while the
+            # concurrent phase starts. Complete one real tunnel first so the
+            # measured workload begins only after the protocol worker is ready.
+            concurrent_tunnel(listener_port, args.connections)
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
                 futures = [
                     pool.submit(concurrent_tunnel, listener_port, sequence)

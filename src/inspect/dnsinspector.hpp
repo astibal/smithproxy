@@ -80,6 +80,7 @@ public:
 
     std::shared_ptr<DNS_Request> find_request(uint16_t r) { auto it = requests_.find(r); if(it == requests_.end()) { return nullptr; } else { return it->second; }  }
     bool validate_response(std::shared_ptr<DNS_Response> ptr);
+    static bool observe(std::shared_ptr<DNS_Response> const& ptr);
     static bool store(std::shared_ptr<DNS_Response> ptr);
     void apply_verdict(AppHostCX* cx) override;
 
@@ -99,7 +100,6 @@ private:
 
     std::unordered_map<uint16_t,std::shared_ptr<DNS_Request>>  requests_;
     int responses_ = 0;
-    bool stored_ = false;
 
     static inline hostname_observer_t hostname_observer_;
     static inline dns_observer_t dns_observer_;

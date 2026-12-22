@@ -1,0 +1,94 @@
+name: Native tests (Ubuntu 26.04)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/native-tests.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'socle'
+      - '.gitmodules'
+      - 'tests/**'
+      - 'tools/linux-*.sh'
+  push:
+    branches:
+      - master
+      - 'release/**'
+    paths:
+      - '.github/workflows/native-tests.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'socle'
+      - '.gitmodules'
+      - 'tests/**'
+      - 'tools/linux-*.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo ./tools/linux-deps.sh
+          sudo apt-get install -y --no-install-recommends libgtest-dev
+
+      - name: Enable test namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Prepare QUIC Python runtime
+        run: tests/patch-runner/prepare-quic-runtime.sh "${RUNNER_TEMP}/smithproxy-quic-python"
+
+      - name: Build and run native tests
+        env:
+          QUIC_PYTHON_PREFIX: ${{ runner.temp }}/smithproxy-quic-python
+        run: |
+          report_dir="${RUNNER_TEMP}/smithproxy-native-report"
+          if ! tests/patch-runner/native-tests.sh \
+              --root "${GITHUB_WORKSPACE}" \
+              --build-dir "${RUNNER_TEMP}/smithproxy-native-build" \
+              --report-dir "${report_dir}" \
+              --jobs 2 --test-jobs 2; then
+              cat "${report_dir}/configure.log" || true
+              cat "${report_dir}/build.log" || true
+              exit 1
+          fi
+
+      - name: Require CLI startup after privilege drop
+        run: |
+          report="${RUNNER_TEMP}/smithproxy-native-report/cli-run-as.xml"
+          sudo ctest --test-dir "${RUNNER_TEMP}/smithproxy-native-build" \
+              -R '^integration[.]cli_run_as$' --no-tests=error \
+              --output-on-failure --output-junit "$report"
+          # CTest returns success for skipped tests too.
+          python3 - "$report" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 1 or cases[0].get("status") != "run" or cases[0].find("skipped") is not None:
+              sys.exit("integration.cli_run_as must run and pass")
+          PYTHON
+
+      - name: Upload native test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-test-report
+          path: ${{ runner.temp }}/smithproxy-native-report
+          if-no-files-found: error
+          retention-days: 14

@@ -44,29 +44,46 @@
 #include <map>
 #include <mutex>
 #include <chrono>
+#include <functional>
 #include <optional>
+#include <string_view>
+#include <type_traits>
 #include <utility>
  
 #include <libconfig.h++>
+#include <service/cli/ssh_cli.hpp>
 #include <ext/libcidr/cidr.hpp>
 #include <ranges.hpp>
 #include <policy/policy.hpp>
+#include <inspect/pcre2_limits.hpp>
 #include <sslcom.hpp>
 #include <traflog/pcaplog.hpp>
 
 #include "cfg_update.hpp"
-#include "cfg_archive.hpp"
+#include <service/cfgapi/cfg_archive.hpp>
 #include "cfg_log.hpp"
 #include "cfg_archive_monitor.hpp"
 #include "cfg_archive_restore.hpp"
 #include "cfg_resource_write.hpp"
 #include "cfg_template_maintenance.hpp"
-#include "cfg_runtime_tree.hpp"
+#include <service/cfgapi/cfg_runtime_tree.hpp>
 #include "cfg_write_gate.hpp"
 #include "cfg_tx_validate.hpp"
+#include <service/admin/admin_config_store.hpp>
 #include <service/reload/file_reload_service.hpp>
 
 namespace sx::cfg {
+
+// Keep application-owned runtime paths consistent with the AppArmor profile.
+// Use this provider only when materializing Smithproxy's private runtime tree.
+class SmithproxyRuntimeIo final : public CfgIo {
+public:
+    int create_temp_directory(std::string& pattern) const override {
+        pattern = "/tmp/smithproxy-cftar-runtime-XXXXXX";
+        return CfgIo::create_temp_directory(pattern);
+    }
+};
+
 struct SaveResult;
 }
 
@@ -150,6 +167,9 @@ class CfgFactory : public CfgFactoryBase {
     };
 
     libconfig::Config cfgapi;
+    // Canonical editable shape of every object created by the configuration
+    // API. The CLI reads this catalog when a live object is incomplete.
+    libconfig::Config new_entry_catalog_;
     // Describes the persistent bytes backing cfgapi. Keeping source policy
     // beside the parsed config prevents save and backup paths from guessing
     // whether config_file names a legacy text file or a native archive. It is
@@ -179,14 +199,22 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1054;
+    constexpr static inline const int SCHEMA_VERSION  = 1058;
+
+    static constexpr std::string_view DEFAULT_CTLOG_FILE =
+        "/var/smithproxy/data/ct_log_list.cnf";
+    static constexpr std::string_view DEFAULT_CTLOG_URL =
+        "https://ctlog.smithproxy.org/ct_log_list.cnf";
 
     static inline std::atomic_bool LOAD_ERRORS = false;
     static constexpr std::string_view CT_UNAVAILABLE_WARNING =
         "Certificate Transparency is enabled by policy, but the CT log list is "
         "unavailable. CT validation remains FAIL-CLOSED.";
 
-    CfgFactory(): archive_storage_(*this) {}
+    CfgFactory(): archive_storage_(*this) {
+
+        build_new_entry_catalog();
+    }
     CfgFactory(CfgFactory const &) = delete;
     void operator=(const CfgFactory&) = delete;
     ~CfgFactory() override {
@@ -232,6 +260,69 @@ public:
         std::string path,
         std::optional<std::string> content,
         bool executable = false);
+    // Replace one optional root configuration document. Unlike generic
+    // resources, root *.cfg files are parsed and owned by their typed caller.
+    static sx::cfg::ResourceWriteResult write_archive_config(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string path,
+        std::string content);
+    // Atomically install a Core-owned runtime resource without replacing an
+    // identity that another startup path may have published first.
+    static sx::cfg::ResourceWriteResult create_archive_resource_if_missing(
+        std::string path,
+        std::string content,
+        bool executable = false);
+    // Expose typed administrator operations without granting callers raw
+    // archive or filesystem write capabilities.
+    static sx::admin::Admins administrator_config();
+    // Validates an existing admin.cfg or atomically creates the initial admin
+    // account when the resource is missing. Returns true only when created.
+    static bool ensure_admin_config();
+    static sx::admin::AuthenticationStatus authenticate_admin_password(
+        std::string_view name, std::string_view password,
+        sx::admin::PasswordTransport transport);
+    static bool authorize_admin_public_key(
+        std::string_view name, std::string_view public_key);
+    static sx::admin::ChangeResult create_administrator(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string name,
+        std::string_view password);
+    static sx::admin::ChangeResult change_administrator_password(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        std::string_view password);
+    static sx::admin::ChangeResult change_administrator_password_verifier(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        std::string verifier);
+    // Performs the unauthenticated first-password transition. The store still
+    // requires an existing enabled admin with an unset verifier.
+    static sx::admin::ChangeResult initialize_admin_password(
+        std::string_view name,
+        std::string_view password);
+    static sx::admin::ChangeResult set_administrator_enabled(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        bool enabled);
+    static sx::admin::ChangeResult set_admin_authorized_keys(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        std::vector<std::string> authorized_keys);
+    static sx::admin::ChangeResult set_admin_password_authentication(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name,
+        bool enabled);
+    static sx::admin::ChangeResult remove_administrator(
+        std::string expected_revision,
+        std::string expected_archive_hash,
+        std::string_view name);
     static sx::cfg::tx::Transaction::CreateResult make_transaction(std::string owner) {
         auto factory = get();
         return sx::cfg::tx::Transaction::create(
@@ -265,12 +356,24 @@ public:
     sx::cfg::tx::Result<sx::cfg::tx::Prepared> prepare_operations(
         sx::cfg::tx::Transaction& transaction,
         std::vector<sx::cfg::tx::Op> operations);
+    [[nodiscard]] libconfig::Setting const* new_entry_prototype(
+        std::string_view path) const;
     static libconfig::Setting& cfg_root() { return get()->cfgapi.getRoot(); }
     static libconfig::Config&  cfg_obj() { return get()->cfgapi; }
 
     [[nodiscard]] bool ct_requested() const;
 
     loglevel args_debug_flag = NON;
+    // Process-level kill switch set only by --no-gui. Configuration and
+    // environment inputs cannot re-enable management GUI entry points.
+    bool gui_enabled = true;
+    // Process-level HTTP API kill switch. Unlike settings.accept_api this
+    // value can only be disabled by the command line and is never reloaded.
+    bool api_enabled = true;
+
+    [[nodiscard]] bool http_api_enabled() const noexcept {
+        return api_enabled && accept_api;
+    }
 
     std::string internal_version;
     int         schema_version = SCHEMA_VERSION;
@@ -296,6 +399,8 @@ public:
     std::string configured_certs_path;
     std::string configured_ca_bundle_path;
     std::string configured_ca_bundle_file;
+    std::string configured_ctlog_file;
+    std::string configured_ctlog_url;
     std::string dir_msg_templates;
 
     bool config_file_check_only = false;
@@ -321,13 +426,17 @@ public:
     // Payload storage grows on demand; these values do not reserve memory.
     int quic_inbox_packets = 16384;
     int quic_inbox_bytes = 16 * 1024 * 1024;
+    // Applied to newly loaded signature matchers. A signature reload publishes
+    // a complete new matcher tree, so active readers retain a consistent copy.
+    sx::inspect::Pcre2Limits pcre2_limits;
+    std::string signature_regex_engine = "builtin";
     int num_workers_udp  = 0;
     int num_workers_socks = 0;
     int num_workers_http_connect = 0;
 
-    int cli_port = 50000;
-    int cli_port_base = 50000;
-    std::string cli_enable_password;
+    // Authenticated administrative transports are available by default.
+    bool cli_ssh_enabled = true;
+    sx::comm::cli::SshConfig cli_ssh;
 
     std::string syslog_server;
     int syslog_port     = 514;
@@ -495,6 +604,10 @@ public:
     // configuration source.
     sx::cfg::CfgArchiveInfo archive_info();
 
+    // Read one optional root configuration document such as gui.cfg. Root
+    // configuration files are typed archive members, not generic resources.
+    std::optional<std::string> archive_config(std::string_view path);
+
     // Report whether the active source is the native archive rather than an
     // explicitly selected legacy source used during migration or tenant startup.
     bool using_native_archive() const;
@@ -536,6 +649,7 @@ public:
     bool build_new_entry(libconfig::Setting& collection,
                          std::string const& section,
                          std::string const& entry_name) const;
+    void build_new_entry_catalog();
     [[nodiscard]] bool supports_new_entry(std::string const& section) const;
     static bool _apply_new_entry(std::string const& section, std::string const& entry_name);
 
@@ -570,9 +684,11 @@ public:
 
     bool upgrade_and_save();
     bool upgrade_schema(int upgrade_to_num);
+    bool upgrade_to_1055();
+    bool upgrade_to_1056();
+    bool upgrade_to_1057();
+    bool upgrade_to_1058();
 
-    bool upgrade_by_version(std::string const& from);
-    bool upgrade_to_0_9_23();
 
     bool load_internal();
     bool load_settings();
@@ -719,7 +835,7 @@ public:
 
     bool should_redirect (const std::shared_ptr<ProfileTls> &pt, SSLCom *com);
 
-    void log_version (bool warn_delay = true);
+    void log_version();
 
     std::shared_ptr<ProfileContent> policy_prof_content (int index);
     std::shared_ptr<ProfileDetection> policy_prof_detection (int index);
@@ -746,11 +862,13 @@ inline std::shared_ptr<T> CfgFactory::section_element(std::string const& section
 
 // HELPERS
 
-// load value from config if the config key exists - this is workaround to some versions
-// of libconfig++ on armhf which don't keep the promise and lookupValue throws an exception
+// Load a value when its key and type are valid. Missing or malformed values
+// use the explicit fallback, which may also be a profile-owned defaults
+// callback accepting the key and destination.
 
-template <class T>
-bool load_if_exists(libconfig::Setting const& s, const char* key, T& valref) {
+template <class T, class Default>
+bool load_if_exists(libconfig::Setting const& s, const char* key, T& valref,
+                    Default&& default_value) {
 
     try {
         std::string str_key(key);
@@ -775,7 +893,24 @@ bool load_if_exists(libconfig::Setting const& s, const char* key, T& valref) {
         _war("cannot load: %s: %s", key, e.what());
     }
 
+    if constexpr(std::is_invocable_v<Default, std::string_view, T&>) {
+        std::invoke(std::forward<Default>(default_value), key, valref);
+    } else {
+        valref = std::forward<Default>(default_value);
+    }
+
     return false;
+}
+
+template <class T>
+bool load_if_exists_or_keep(libconfig::Setting const& s, const char* key,
+                            T& valref) {
+
+    return load_if_exists(
+        s,
+        key,
+        valref,
+        [](std::string_view, T&) {});
 }
 
 template <class T>

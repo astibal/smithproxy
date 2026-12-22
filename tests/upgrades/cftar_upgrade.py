@@ -24,7 +24,9 @@ import threading
 
 SOURCE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SOURCE / 'tests/cli'))
-from libcli2_process_e2e import Cli, replace_or_add_setting, socks_connect
+from authenticated_cli import AuthenticatedCli
+from process_test_support import replace_or_add_setting, socks_connect
+from legacy_admin_cli import LegacyAdminCli
 
 
 def run(*args):
@@ -107,9 +109,17 @@ class Gate:
         label = f'{self.sequence:02d}-{Path(binary).parent.name}'
         log = (case / f'{label}.log').open('w')
         env = dict(os.environ, SMITHPROXY_PID_FILE=str(case / 'runtime/proxy.pid'))
+        legacy_binary = Path(binary).resolve() == self.args.master.resolve()
+        auth_socket = case / 'runtime' / f'{label}-admin-auth.sock'
+        cli_socket = case / 'runtime' / f'{label}-cli.sock'
         command = [str(binary), '--no-pidfile']
         if not default_config:
             command += ['-c', str(cfg)]
+        if not legacy_binary:
+            command += [
+                '--admin-auth-socket', str(auth_socket),
+                '--cli-socket', str(cli_socket),
+            ]
         process = subprocess.Popen(command,
                                    stdout=log, stderr=subprocess.STDOUT, env=env,
                                    start_new_session=True)
@@ -119,7 +129,19 @@ class Gate:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and process.poll() is None:
                 try:
-                    cli = Cli(self.port)
+                    if legacy_binary:
+                        cli = LegacyAdminCli(self.port)
+                        cli.command('enable')
+                        response = cli.command('upgrade-test-only')
+                        assert '#' in response, f'legacy CLI login failed: {response}'
+                    else:
+                        if not auth_socket.is_socket() or not cli_socket.is_socket():
+                            raise FileNotFoundError
+                        cli = AuthenticatedCli(
+                            Path(binary).with_name('smithproxy-cli'),
+                            auth_socket,
+                            cli_socket,
+                        )
                     break
                 except OSError:
                     time.sleep(.1)
@@ -129,9 +151,6 @@ class Gate:
             else:
                 assert expect_running is not False, 'unexpected CLI admission with invalid native state'
                 assert process.poll() is None, 'proxy exited after opening CLI'
-                cli.command('enable')
-                response = cli.command('upgrade-test-only')
-                assert '#' in response, f'CLI login failed: {response}'
             yield cli
         finally:
             if cli:
@@ -141,7 +160,7 @@ class Gate:
                     except OSError as error:
                         (case / f'{label}.events-error.txt').write_text(str(error))
                 (case / f'{label}.cli.txt').write_bytes(cli.transcript)
-                cli.sock.close()
+                cli.close()
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -190,7 +209,7 @@ class Gate:
         case, cfg = self.fixture('master-save')
         before = cfg.read_bytes()
         with self.process(self.args.master, case, cfg) as cli:
-            for cmd in ['configure terminal', 'edit address_objects', 'add upgrade_marker',
+            for cmd in ['configure engine', 'edit address_objects', 'add upgrade_marker',
                         'edit upgrade_marker', 'set type cidr', 'set value 192.0.2.0/24',
                         'end', 'end', 'end']:
                 cli.command_ok(cmd)
@@ -291,10 +310,15 @@ class Gate:
         def readonly_migration(case, cfg):
             before = snapshot(cfg.parent)
             with self.readonly(cfg.parent):
-                with self.process(self.args.tlc, case, cfg) as cli:
-                    self.marker(cli)
+                with self.process(self.args.tlc, case, cfg, expect_running=None) as cli:
+                    if cli is not None:
+                        self.marker(cli)
+                        self.check_log(case, 'cannot create native configuration archive')
+                    else:
+                        # An older schema must be persisted before activation;
+                        # a read-only filesystem safely prevents that upgrade.
+                        self.check_log(case, 'Configuration upgrade failed: cannot save upgraded configuration')
                 assert snapshot(cfg.parent) == before
-            self.check_log(case, 'cannot create native configuration archive')
             self.native(case, cfg)
         self.case('readonly-migration-and-retry', readonly_migration)
 
@@ -430,12 +454,16 @@ class Gate:
                     except OSError as error:
                         assert error.errno == errno.ENOSPC, error
                 before = active.read_bytes()
-                with self.process(self.args.tlc, case, active) as cli:
-                    self.marker(cli)
+                with self.process(self.args.tlc, case, active, expect_running=None) as cli:
+                    if cli is not None:
+                        self.marker(cli)
+                        self.check_log(case, 'cannot create native configuration archive')
+                    else:
+                        # Schema upgrades fail closed if their save hits ENOSPC.
+                        self.check_log(case, 'Configuration upgrade failed: cannot save upgraded configuration')
                 assert active.read_bytes() == before, 'ENOSPC changed the only legacy config'
                 assert not native_path(active).exists(), 'ENOSPC published an incomplete archive'
                 assert not active.with_name(active.name + '.old').exists()
-                self.check_log(case, 'cannot create native configuration archive')
                 (case / 'enospc-state.json').write_text(json.dumps(snapshot(disk), indent=2))
                 filler.unlink()
                 self.native(case, active)

@@ -159,11 +159,16 @@ bool transaction_set(
         return false;
     }
 
-    // The single-operation convenience form performs both remaining phases:
-    // it prepares and validates an isolated candidate, then atomically applies
-    // it to running config and records the resulting revision.
+    auto prepared = CfgFactory::get()->prepare_operations(
+        *transaction,
+        {tx::Set {path, std::move(value)}});
+    if(!prepared) {
+        error = prepared.error().detail;
+        return false;
+    }
+
     auto committed = transaction->commit(
-        tx::Set {path, std::move(value)}, "set " + path);
+        std::move(*prepared), "set " + path);
     if(!committed) {
         error = committed.error().detail;
         return false;
@@ -320,9 +325,14 @@ std::string policy_description(const libconfig::Setting& policy, const libconfig
 
 }  // namespace
 
-ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
+ConfigCli2Access make_smithproxy_config_access(
+    std::string subscriber_id) {
+
     ConfigCli2Access access;
     access.root = []() -> libconfig::Setting& { return CfgFactory::cfg_root(); };
+    access.prototype = [](std::string_view path) {
+        return CfgFactory::get()->new_entry_prototype(path);
+    };
     access.mutex = &CfgFactory::lock();
     access.collection_kind = collection_kind;
     access.can_add = [](std::string_view path) {
@@ -345,7 +355,15 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
             for (auto value : entry->get().suggestion_generate(section, name)) result.push_back({std::move(value), {}});
         return result;
     };
-    access.set = [subscriber_id](std::string_view path, std::string_view property,
+    access.authorize_mutation = [](
+        std::string_view,
+        std::string_view,
+        ConfigMutation,
+        int session_privilege) {
+        return session_privilege >= 15;
+    };
+    access.set = [subscriber_id](
+        std::string_view path, std::string_view property,
                                        const std::vector<std::string>& values, std::string& error) {
         auto guard = CfgFactory::write_gate()->enter(CfgFactory::lock());
         if(!guard) {
@@ -369,18 +387,34 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
         }
         if (!CfgFactory::cfg_obj().exists(section)) { error = "unknown configuration section"; return false; }
         auto& setting = CfgFactory::cfg_obj().lookup(section);
-        if (!setting.exists(name.c_str())) { error = "unknown property: " + name; return false; }
-        auto& property_setting = setting[name.c_str()];
+        auto* property_setting = setting.exists(name.c_str())
+            ? &setting[name.c_str()] : nullptr;
+
+        if(!property_setting) {
+            const auto* prototype = CfgFactory::get()->new_entry_prototype(path);
+
+            if(prototype && prototype->exists(name.c_str())) {
+                property_setting = &(*prototype)[name.c_str()];
+            }
+        }
+
+        if(!property_setting) {
+            error = "unknown property: " + name;
+            return false;
+        }
+
         if(live_apply == CfgValue::live_apply_t::none &&
-           (property_setting.isScalar() || property_setting.isArray())) {
+           (property_setting->isScalar() || property_setting->isArray())) {
             // CLI arguments are text. Convert them while the referenced
             // libconfig setting is protected, then release the ordinary
             // writer guard before acquiring the transaction lease. Keeping
             // the guard here would recursively acquire the gate's
             // non-recursive writer mutex and deadlock the CLI session.
-            auto value = transaction_value(property_setting, values, error);
+            auto value = transaction_value(*property_setting, values, error);
+
             if(!value) return false;
-            std::string transaction_path = property_setting.getPath();
+
+            std::string transaction_path = section + "." + name;
             guard.reset();
             return transaction_set(
                 subscriber_id,
@@ -389,6 +423,12 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
                 error);
         }
         std::string previous_value;
+
+        if(!setting.exists(name.c_str())) {
+            error = "live setting cannot create this property";
+            return false;
+        }
+
         if (is_worker_action(live_apply))
             previous_value = std::to_string(static_cast<int>(setting[name.c_str()]));
         auto [written, message] = CfgFactory::get()->cfg_write_value(setting, false, name, values);
@@ -448,10 +488,30 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
                                        const std::vector<std::string>& values, std::string& error) mutable {
         std::vector<std::string> current;
         auto toggles = values;
+
         try {
+
             const std::string property_name(property);
-            const auto& setting = CfgFactory::cfg_obj().lookup(std::string(path))[property_name.c_str()];
-            for (int i = 0; i < setting.getLength(); ++i) current.emplace_back(static_cast<const char*>(setting[i]));
+            const auto& parent = CfgFactory::cfg_obj().lookup(std::string(path));
+            const libconfig::Setting* setting = parent.exists(property_name.c_str())
+                ? &parent[property_name.c_str()] : nullptr;
+
+            if(!setting) {
+                const auto* prototype = CfgFactory::get()->new_entry_prototype(path);
+
+                if(prototype && prototype->exists(property_name.c_str())) {
+                    setting = &(*prototype)[property_name.c_str()];
+                }
+            }
+
+            if(!setting || (!setting->isArray() && !setting->isList())) {
+                error = "unknown collection property: " + property_name;
+                return false;
+            }
+
+            for (int i = 0; i < setting->getLength(); ++i) {
+                current.emplace_back(static_cast<const char*>((*setting)[i]));
+            }
         } catch (const libconfig::SettingException& exception) {
             error = exception.what();
             return false;
@@ -463,6 +523,27 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
         const std::string section = unmask(std::string(path));
         const auto kind = collection_kind(section);
         if (kind == ConfigCollectionKind::none) { error = "add is not supported for this section"; return false; }
+
+        if(section == "settings.interfaces") {
+            if(!arguments.empty()) {
+                error = "interface role add does not accept arguments";
+                return false;
+            }
+
+            auto transaction = CfgFactory::make_transaction(subscriber_id);
+            if(!transaction) {
+                error = transaction.error().detail;
+                return false;
+            }
+
+            auto committed = CfgFactory::get()->commit_new_entry(
+                *transaction, section, {}, "add interface role");
+            if(!committed) {
+                error = committed.error().detail;
+                return false;
+            }
+            return true;
+        }
 
         if (kind == ConfigCollectionKind::named_objects || section == "policy") {
             auto transaction = CfgFactory::make_transaction(subscriber_id);
@@ -549,11 +630,15 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
             return false;
         }
         const std::string section = unmask(std::string(path));
-        if (section != "policy") { error = "move is currently supported only for policy"; return false; }
+        const bool movable = section == "policy" || section == "settings.interfaces";
+        if (!movable) {
+            error = "move is not supported for this section";
+            return false;
+        }
         int from = -1;
         int to = -1;
         if (!list_index(source, from)) { error = "invalid source index"; return false; }
-        const int count = CfgFactory::cfg_root().lookup("policy").getLength();
+        const int count = CfgFactory::cfg_root().lookup(section).getLength();
         if (operation == "up") to = from - 1;
         else if (operation == "down") to = from + 1;
         else if (operation == "top") to = 0;
@@ -563,7 +648,7 @@ ConfigCli2Access make_smithproxy_config_access(std::string subscriber_id) {
         const auto position = operation == "after" || operation == "down" || operation == "bottom"
                                 ? tx::Position::after : tx::Position::before;
         const std::string description =
-            "move policy " + std::string(source) + " " + std::string(operation) +
+            "move " + section + " " + std::string(source) + " " + std::string(operation) +
             (target.empty() ? std::string{} : " " + std::string(target));
         auto committed = transaction->commit(
             tx::Move {

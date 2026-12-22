@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <service/cfgapi/cfg_tx.hpp>
+#include <service/interface_roles.hpp>
 
 #include <limits>
 
@@ -13,6 +14,7 @@ settings = {
     enabled = true;
     workers = 2;
     ports = [ 80, 443 ];
+    interfaces = ();
 };
 address_objects = {
     existing = {
@@ -113,6 +115,30 @@ TEST(CfgTxCandidate, MovesListEntry) {
     EXPECT_STREQ(static_cast<char const*>(policy[0]["name"]), "second");
     EXPECT_STREQ(static_cast<char const*>(policy[1]["name"]), "third");
     EXPECT_STREQ(static_cast<char const*>(policy[2]["name"]), "first");
+}
+
+TEST(CfgTxCandidate, PopulatesAnInterfaceRoleFromItsCanonicalTemplate) {
+    auto value = candidate();
+    const tx::Candidate::AddInitializer initializer =
+        [](libconfig::Setting& collection, const std::string&) {
+            return sx::net::detail::add_interface_role_template(collection);
+        };
+
+    ASSERT_TRUE(value.apply(tx::Add {"settings.interfaces", {}}, 0, initializer));
+    ASSERT_TRUE(value.apply(tx::Set {
+        "settings.interfaces.[0].description", std::string {"LAN"}}, 1));
+    ASSERT_TRUE(value.apply(tx::Set {
+        "settings.interfaces.[0].match_type", std::string {"if_name"}}, 2));
+    ASSERT_TRUE(value.apply(tx::Set {
+        "settings.interfaces.[0].match", std::string {"lan0"}}, 3));
+    ASSERT_TRUE(value.apply(tx::Set {
+        "settings.interfaces.[0].role", std::string {"inside"}}, 4));
+
+    const auto rules = sx::net::parse_interface_roles(value.config().lookup("settings"));
+    ASSERT_EQ(rules.size(), 1U);
+    EXPECT_EQ(rules.front().if_name, "lan0");
+    EXPECT_EQ(rules.front().description, "LAN");
+    EXPECT_EQ(rules.front().role, "inside");
 }
 
 TEST(CfgTxCandidate, RejectsMismatchedValueType) {

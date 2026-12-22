@@ -1,3 +1,5 @@
+#include <proxy/quic/client_hello.hpp>
+
 #include <ossl_util.hpp>
 #include "proxy/quic/error_stats.hpp"
 #include "proxy/quic/tls_log.hpp"
@@ -134,9 +136,12 @@ unique_ssl_ctx make_openssl_quic_context(bool server) {
     if (context && !SSLFactory::factory().set_verify_locations(context.get())) {
         return nullptr;
     }
-    if (context && !server && SSLFactory::factory().is_ct_available()
-        && SSL_CTX_set_ctlog_list_file(context.get(), SSLFactory::factory().ctlogfile().c_str()) != 1)
-        return nullptr;
+    const auto ctlog_file = SSLFactory::factory().ctlogfile_snapshot();
+    if (context && !server && !ctlog_file.empty() &&
+        SSLFactory::factory().is_ct_available()) {
+        if (SSL_CTX_set_ctlog_list_file(context.get(), ctlog_file.c_str()) != 1)
+            return nullptr;
+    }
     // Capture only the intercepted/downstream leg. Upstream secrets describe
     // a different QUIC connection and must not be mixed into its wire capture.
     // The callback always runs so production can retain secrets internally;
@@ -410,6 +415,7 @@ int connection_route_index() {
 /** Keep CID routing exact after either side rotates its connection ID. */
 void observe_connection_id(int write, int version, int content_type, void const* data,
                            std::size_t size, SSL* ssl, void* argument) noexcept {
+    ClientHelloCapture::observe(write, version, content_type, data, size, ssl, nullptr);
     try {
         if (*logging::message().level() >= DUM) {
             logging::message().dum("openssl ssl=%p %s version=0x%x type=%d bytes=%zu",

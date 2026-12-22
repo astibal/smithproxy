@@ -29,5 +29,5 @@ if(SMITHPROXY_NETWORKD)
     target_include_directories(smithproxy-networkd PRIVATE
             ${PROJECT_SOURCE_DIR}/src ${NFTABLES_INCLUDE_DIR} ${LIBCONFIGPP_INCLUDE_DIRS})
     target_link_libraries(smithproxy-networkd PRIVATE
-            Smithproxy::CfTar Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
+            sxcftar::sxcftar Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
 endif()

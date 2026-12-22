@@ -257,7 +257,7 @@ private:
         auto snapshot = std::make_unique<certificate_verifier>(policy_);
         snapshot->verify_reset(static_cast<verify_status_t>(verify_get()));
         snapshot->verify_extended_info() = verify_extended_info();
-        snapshot->sslcom_ssl = SSL_new(factory()->default_tls_client_cx());
+        snapshot->sslcom_ssl = factory()->new_default_tls_client();
         if (!snapshot->sslcom_ssl) {
             ++stats.errors.verifier_snapshot_ssl_failed;
             return nullptr;

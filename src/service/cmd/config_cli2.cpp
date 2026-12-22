@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <set>
 
 namespace {
 
@@ -54,52 +55,138 @@ std::string entry_name(const libconfig::Setting& setting) {
     }
 }
 
+std::string document_path(
+    const libconfig::Setting& setting,
+    const ConfigCli2Access& access) {
+    // Mounted adapters may expose a named group instead of the physical
+    // libconfig root. Keep navigation and mutation callbacks document-local.
+    const auto path = setting.getPath();
+    if(!access.root) return path;
+
+    const auto root_path = access.root().getPath();
+    if(root_path.empty()) return path;
+    if(path == root_path) return {};
+
+    const auto descendant_prefix = root_path + ".";
+    const bool is_descendant =
+        path.compare(0, descendant_prefix.size(), descendant_prefix) == 0;
+    return is_descendant ? path.substr(descendant_prefix.size()) : path;
+}
+
 }  // namespace
 
-ConfigCli2Session::ConfigCli2Session(ConfigCli2Access access) : access_(std::move(access)) {}
+ConfigCli2Session::ConfigCli2Session(
+    ConfigCli2Access access,
+    std::vector<ConfigCli2Document> documents)
+    : primary_access_(std::move(access)),
+      documents_(std::move(documents)) {}
+
+void ConfigCli2Session::reset() noexcept {
+    try {
+        if(active_ && access().leave) access().leave();
+    }
+    catch(...) {
+        // A disconnected CLI session must not propagate adapter cleanup errors.
+    }
+    active_ = false;
+    selected_document_.reset();
+    locations_.clear();
+}
+
+ConfigCli2Access& ConfigCli2Session::access() noexcept {
+    return selected_document_
+        ? documents_[*selected_document_].access : primary_access_;
+}
+
+const ConfigCli2Access& ConfigCli2Session::access() const noexcept {
+    return selected_document_
+        ? documents_[*selected_document_].access : primary_access_;
+}
+
+bool ConfigCli2Session::enter_configuration(const std::string_view document) {
+    if(active_) return false;
+
+    selected_document_.reset();
+    if(!document.empty()) {
+        const auto found = std::find_if(
+            documents_.begin(), documents_.end(),
+            [document](const ConfigCli2Document& candidate) {
+                return candidate.name == document;
+            });
+        if(found == documents_.end()) return false;
+        selected_document_ = static_cast<std::size_t>(found - documents_.begin());
+    }
+
+    active_ = true;
+    locations_.assign(1U, {});
+    try {
+        // Refresh only the selected adapter. Long-lived CLI sessions thus see
+        // changes made through HTTP or another administrator session.
+        if(access().enter) access().enter();
+    }
+    catch(...) {
+        active_ = false;
+        selected_document_.reset();
+        locations_.clear();
+        return false;
+    }
+    return true;
+}
+
+std::string ConfigCli2Session::operation_path() const {
+    const auto* setting = current();
+    return setting ? document_path(*setting, access()) : std::string{};
+}
 
 bool ConfigCli2Session::can_mutate(int session_privilege, ConfigMutation mutation,
                                    std::string_view member) const {
     if (!active_) return false;
-    if (access_.authorize_mutation)
-        return access_.authorize_mutation(path(), member, mutation, session_privilege);
+    if (access().authorize_mutation)
+        return access().authorize_mutation(operation_path(), member, mutation, session_privilege);
     return session_privilege >= 15;
 }
 
 std::string ConfigCli2Session::path() const {
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
-    const auto* setting = current();
-    return setting && !setting->isRoot() ? setting->getPath() : std::string{};
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
+    auto local = operation_path();
+    if(!selected_document_) return local;
+    const auto& document = documents_[*selected_document_].name;
+    return local.empty() ? document : document + "/" + local;
+}
+
+std::optional<std::string> ConfigCli2Session::rendered() const {
+    if(!access().render) return std::nullopt;
+    return access().render(operation_path());
 }
 
 bool ConfigCli2Session::enter_path(const std::vector<std::string>& components) {
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     auto* target = resolve(components);
     if (!target || !navigable(*target)) return false;
-    locations_.push_back(target->isRoot() ? std::string{} : target->getPath());
+    locations_.push_back(document_path(*target, access()));
     return true;
 }
 
 std::vector<libcli2::CompletionItem>
 ConfigCli2Session::children_at(const std::vector<std::string>& components) const {
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     const auto* node = resolve(components);
     return node ? children(*node, true) : std::vector<libcli2::CompletionItem>{};
 }
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::current_children() const {
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     const auto* node = current();
     return node ? children(*node) : std::vector<libcli2::CompletionItem>{};
 }
 
 libconfig::Setting* ConfigCli2Session::current() const {
-    if (!access_.root) return nullptr;
-    auto* setting = &access_.root();
+    if (!access().root) return nullptr;
+    auto* setting = &access().root();
     if (locations_.empty() || locations_.back().empty()) return setting;
     try {
         return &setting->lookup(locations_.back());
@@ -109,7 +196,12 @@ libconfig::Setting* ConfigCli2Session::current() const {
 }
 
 libconfig::Setting* ConfigCli2Session::resolve(const std::vector<std::string>& components) const {
-    auto* setting = current();
+    return resolve_from(current(), components);
+}
+
+libconfig::Setting* ConfigCli2Session::resolve_from(
+    libconfig::Setting* setting,
+    const std::vector<std::string>& components) {
     if (!setting) return nullptr;
     try {
         for (const auto& component : components) {
@@ -148,6 +240,13 @@ libconfig::Setting* ConfigCli2Session::resolve(const std::vector<std::string>& c
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::children(const libconfig::Setting& setting,
                                                                  bool navigation_aliases) const {
+    return children(setting, access(), navigation_aliases);
+}
+
+std::vector<libcli2::CompletionItem> ConfigCli2Session::children(
+    const libconfig::Setting& setting,
+    const ConfigCli2Access& source,
+    bool navigation_aliases) const {
     std::vector<libcli2::CompletionItem> result;
     if (!setting.isAggregate()) return result;
     for (int i = 0; i < setting.getLength(); ++i) {
@@ -167,8 +266,9 @@ std::vector<libcli2::CompletionItem> ConfigCli2Session::children(const libconfig
             } catch (const libconfig::SettingTypeException&) {
             }
         }
-        if (access_.describe_entry) {
-            auto custom_description = access_.describe_entry(setting.getPath(), child);
+        if (source.describe_entry) {
+            auto custom_description = source.describe_entry(
+                document_path(setting, source), child);
             if (!custom_description.empty()) description = std::move(custom_description);
         }
         result.push_back({std::move(selector), std::move(description)});
@@ -177,57 +277,131 @@ std::vector<libcli2::CompletionItem> ConfigCli2Session::children(const libconfig
 }
 
 bool ConfigCli2Session::navigable(const libconfig::Setting& setting) const {
+    return navigable(setting, access());
+}
+
+bool ConfigCli2Session::navigable(
+    const libconfig::Setting& setting,
+    const ConfigCli2Access& source) {
     if (setting.isGroup()) return true;
     if (!setting.isList()) return false;  // Arrays are scalar value collections.
     if (setting.getLength() > 0) return setting[0].isAggregate();
-    return access_.collection_kind &&
-           access_.collection_kind(setting.getPath()) != ConfigCollectionKind::none;
+    return source.collection_kind &&
+           source.collection_kind(document_path(setting, source)) !=
+               ConfigCollectionKind::none;
 }
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::properties() const {
+
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     std::vector<libcli2::CompletionItem> result;
     const auto* setting = current();
+
     if (!setting || !setting->isAggregate()) return result;
-    for (int i = 0; i < setting->getLength(); ++i) {
-        const auto& child = (*setting)[i];
-        if (child.isAggregate() && !child.isArray() && !child.isList()) continue;
-        result.push_back({child.getName() ? child.getName() : "[" + std::to_string(i) + "]", {}});
+
+    std::set<std::string, std::less<>> names;
+
+    auto append_properties = [&](libconfig::Setting const& source) {
+
+        for (int i = 0; i < source.getLength(); ++i) {
+            const auto& child = source[i];
+
+            if (child.isGroup() || child.isList()) continue;
+
+            const std::string name = child.getName()
+                ? child.getName() : "[" + std::to_string(i) + "]";
+
+            const bool property_visible = !access().can_set_property ||
+                access().can_set_property(operation_path(), name);
+            if(property_visible && names.insert(name).second)
+                result.push_back({name, {}});
+        }
+    };
+
+    append_properties(*setting);
+
+    if(access().prototype) {
+        const auto* prototype = access().prototype(operation_path());
+
+        if(prototype) append_properties(*prototype);
     }
+
     return result;
 }
 
 std::vector<libcli2::CompletionItem> ConfigCli2Session::toggle_properties() const {
+
     std::unique_lock<std::recursive_mutex> lock;
-    if (access_.mutex) lock = std::unique_lock<std::recursive_mutex>(*access_.mutex);
+    if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
     std::vector<libcli2::CompletionItem> result;
     const auto* setting = current();
+
     if (!setting || !setting->isAggregate()) return result;
-    for (int i = 0; i < setting->getLength(); ++i) {
-        const auto& child = (*setting)[i];
-        if ((child.isArray() || child.isList()) && child.getName()) result.push_back({child.getName(), {}});
+
+    std::set<std::string, std::less<>> names;
+
+    auto append_properties = [&](libconfig::Setting const& source) {
+
+        for (int i = 0; i < source.getLength(); ++i) {
+            const auto& child = source[i];
+
+            if(child.isArray() && child.getName() &&
+               names.insert(child.getName()).second) {
+                result.push_back({child.getName(), {}});
+            }
+        }
+    };
+
+    append_properties(*setting);
+
+    if(access().prototype) {
+        const auto* prototype = access().prototype(operation_path());
+
+        if(prototype) append_properties(*prototype);
     }
+
     return result;
 }
 
 void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
-    cli.command("configure terminal")
+    cli.command("configure")
         .help("Enter configuration mode")
+        .available_if([](const libcli2::Context& context) {
+            return !session(context).active();
+        });
+
+    cli.command("configure engine")
+        .help("Configure the Smithproxy traffic engine")
         .available_if([](const libcli2::Context& context) { return !session(context).active(); })
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
             auto& state = session(context);
-            state.active_ = true;
+            if(!state.enter_configuration()) return -1;
             context.mode = "config";
-            state.locations_.clear();
-            state.locations_.push_back({});
-            if (state.access_.enter) state.access_.enter();
             return 0;
         });
 
+    for(const auto& document : documents_) {
+        const auto name = document.name;
+        cli.command("configure " + name)
+            .help(document.description)
+            .available_if([](const libcli2::Context& context) {
+                return !session(context).active();
+            })
+            .handler([name](libcli2::Context& context, const libcli2::Invocation&) {
+                auto& state = session(context);
+                if(!state.enter_configuration(name)) return -1;
+                context.mode = "config";
+                return 0;
+            });
+    }
+
     cli.command("edit")
         .help("Enter a configuration section")
-        .available_if([](const libcli2::Context& context) { return session(context).active(); })
+        .available_if([](const libcli2::Context& context) {
+            const auto& state = session(context);
+            return state.active() && !state.children_at({}).empty();
+        })
         .argument({"path", "Section name or list index", true, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
                        const auto& state = session(request.context);
@@ -245,32 +419,48 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
     cli.command("set")
         .help("Set a property in the current section")
         .available_if([](const libcli2::Context& context) {
-            return writable(context, ConfigMutation::set);
+            const auto& state = session(context);
+            const bool operation_supported =
+                state.access().set || state.access().secure_set;
+            return operation_supported &&
+                writable(context, ConfigMutation::set) &&
+                !state.properties().empty();
         })
         .argument({"property", "Property name", true, false, {}, {},
                    [](const libcli2::CompletionRequest& request) { return session(request.context).properties(); }})
-        .argument({"value", "New value", true, true, {}, {},
+        .argument({"value", "New value", false, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
                        const auto& state = session(request.context);
-                       if (!state.access_.values || request.arguments.empty())
+                       if (!state.access().values || request.arguments.empty())
                            return std::vector<libcli2::CompletionItem>{};
-                       return state.access_.values(state.path(), request.arguments.front());
+                       return state.access().values(state.operation_path(), request.arguments.front());
                    }})
         .confirm([](const libcli2::Context& context, const libcli2::Invocation& call) {
             const auto& state = session(context);
-            if (!state.access_.set_confirmation || call.arguments.size() < 2) return std::string{};
-            return state.access_.set_confirmation(
-                state.path(), call.arguments.front(),
+            if (!state.access().set_confirmation || call.arguments.size() < 2) return std::string{};
+            return state.access().set_confirmation(
+                state.operation_path(), call.arguments.front(),
                 std::vector<std::string>(call.arguments.begin() + 1, call.arguments.end()));
         }, {"y", "Y"})
         .handler([](libcli2::Context& context, const libcli2::Invocation& call) {
             if (call.arguments.empty() ||
                 !require_write_access(context, ConfigMutation::set, call.arguments.front())) return -1;
             auto& state = session(context);
-            if (!state.access_.set || call.arguments.size() < 2) return -1;
+            const bool secure = static_cast<bool>(state.access().secure_set);
+            if((!state.access().set && !secure) || (!secure && call.arguments.size() < 2))
+                return -1;
             std::vector<std::string> values(call.arguments.begin() + 1, call.arguments.end());
             std::string error;
-            if (!state.access_.set(state.path(), call.arguments.front(), values, error)) {
+            const auto report_success = [&context](const std::string_view message) {
+                context.print(libcli2::Style::success, message);
+            };
+            const bool written = secure
+                ? state.access().secure_set(
+                      state.operation_path(), call.arguments.front(), values,
+                      state.read_secret_, report_success, error)
+                : state.access().set(
+                      state.operation_path(), call.arguments.front(), values, error);
+            if (!written) {
                 context.print(libcli2::Style::error, error.empty() ? "cannot set value" : error);
                 return -1;
             }
@@ -280,25 +470,28 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
     cli.command("toggle")
         .help("Toggle values in a list property")
         .available_if([](const libcli2::Context& context) {
-            return writable(context, ConfigMutation::toggle);
+            const auto& state = session(context);
+            return state.access().toggle &&
+                writable(context, ConfigMutation::toggle) &&
+                !state.toggle_properties().empty();
         })
         .argument({"property", "List property name", true, false, {}, {},
                    [](const libcli2::CompletionRequest& request) { return session(request.context).toggle_properties(); }})
         .argument({"value", "Value to add or remove", true, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
                        const auto& state = session(request.context);
-                       if (!state.access_.values || request.arguments.empty())
+                       if (!state.access().values || request.arguments.empty())
                            return std::vector<libcli2::CompletionItem>{};
-                       return state.access_.values(state.path(), request.arguments.front());
+                       return state.access().values(state.operation_path(), request.arguments.front());
                    }})
         .handler([](libcli2::Context& context, const libcli2::Invocation& call) {
             if (call.arguments.empty() ||
                 !require_write_access(context, ConfigMutation::toggle, call.arguments.front())) return -1;
             auto& state = session(context);
-            if (!state.access_.toggle || call.arguments.size() < 2) return -1;
+            if (!state.access().toggle || call.arguments.size() < 2) return -1;
             std::vector<std::string> values(call.arguments.begin() + 1, call.arguments.end());
             std::string error;
-            if (!state.access_.toggle(state.path(), call.arguments.front(), values, error)) {
+            if (!state.access().toggle(state.operation_path(), call.arguments.front(), values, error)) {
                 context.print(libcli2::Style::error, error.empty() ? "cannot toggle value" : error);
                 return -1;
             }
@@ -309,20 +502,26 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
         .help("Create a new entry from the section template")
         .available_if([](const libcli2::Context& context) {
             const auto& state = session(context);
-            return writable(context, ConfigMutation::add) && static_cast<bool>(state.access_.add) && state.access_.can_add &&
-                   state.access_.can_add(state.path());
+            const bool supported = state.access().add || state.access().secure_add;
+            return writable(context, ConfigMutation::add) && supported && state.access().can_add &&
+                   state.access().can_add(state.operation_path());
         })
         .argument({"arguments", "Optional entry name", false, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
                        const auto& state = session(request.context);
-                       return state.access_.add_arguments ? state.access_.add_arguments(state.path())
+                       return state.access().add_arguments ? state.access().add_arguments(state.operation_path())
                                                           : std::vector<libcli2::CompletionItem>{};
                    }})
         .handler([](libcli2::Context& context, const libcli2::Invocation& call) {
             if (!require_write_access(context, ConfigMutation::add)) return -1;
             auto& state = session(context);
             std::string error;
-            if (!state.access_.add || !state.access_.add(state.path(), call.arguments, error)) {
+            const bool added = state.access().secure_add
+                ? state.access().secure_add(
+                      state.operation_path(), call.arguments, state.read_secret_, error)
+                : state.access().add &&
+                      state.access().add(state.operation_path(), call.arguments, error);
+            if (!added) {
                 context.print(libcli2::Style::error, error.empty() ? "cannot add entry" : error);
                 return -1;
             }
@@ -333,8 +532,8 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
         .help("Remove one or more entries")
         .available_if([](const libcli2::Context& context) {
             const auto& state = session(context);
-            return writable(context, ConfigMutation::remove) && static_cast<bool>(state.access_.remove) && state.access_.collection_kind &&
-                   state.access_.collection_kind(state.path()) != ConfigCollectionKind::none;
+            return writable(context, ConfigMutation::remove) && static_cast<bool>(state.access().remove) && state.access().collection_kind &&
+                   state.access().collection_kind(state.operation_path()) != ConfigCollectionKind::none;
         })
         .argument({"entry", "Entry name or list index", true, true, {}, {},
                    [](const libcli2::CompletionRequest& request) {
@@ -345,7 +544,7 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
             if (!require_write_access(context, ConfigMutation::remove)) return -1;
             auto& state = session(context);
             std::string error;
-            if (!state.access_.remove || !state.access_.remove(state.path(), call.arguments, error)) {
+            if (!state.access().remove || !state.access().remove(state.operation_path(), call.arguments, error)) {
                 context.print(libcli2::Style::error, error.empty() ? "cannot remove entry" : error);
                 return -1;
             }
@@ -356,8 +555,8 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
         .help("Move a list entry")
         .available_if([](const libcli2::Context& context) {
             const auto& state = session(context);
-            return writable(context, ConfigMutation::move) && static_cast<bool>(state.access_.move) && state.access_.can_move &&
-                   state.access_.can_move(state.path());
+            return writable(context, ConfigMutation::move) && static_cast<bool>(state.access().move) && state.access().can_move &&
+                   state.access().can_move(state.operation_path());
         })
         .argument({"source", "Entry to move", true, false, {}, {},
                    [](const libcli2::CompletionRequest& request) {
@@ -380,7 +579,7 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
         .handler([](libcli2::Context& context, const libcli2::Invocation& call) {
             if (!require_write_access(context, ConfigMutation::move)) return -1;
             auto& state = session(context);
-            if (!state.access_.move || call.arguments.size() < 2) return -1;
+            if (!state.access().move || call.arguments.size() < 2) return -1;
             const auto& operation = call.arguments[1];
             const bool needs_target = operation == "before" || operation == "after";
             if (needs_target != (call.arguments.size() == 3)) {
@@ -390,7 +589,7 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
             }
             std::string error;
             const std::string_view target = call.arguments.size() == 3 ? call.arguments[2] : std::string_view{};
-            if (!state.access_.move(state.path(), call.arguments[0], operation, target, error)) {
+            if (!state.access().move(state.operation_path(), call.arguments[0], operation, target, error)) {
                 context.print(libcli2::Style::error, error.empty() ? "cannot move entry" : error);
                 return -1;
             }
@@ -411,14 +610,20 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
         .available_if([](const libcli2::Context& context) { return session(context).active(); })
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
             auto& state = session(context);
-            if (state.locations_.size() > 1)
-                state.locations_.pop_back();
-            else {
-                state.locations_.clear();
-                state.active_ = false;
-                context.mode = "0";
-                if (state.access_.leave) state.access_.leave();
-            }
+            state.leave_level(context);
             return 0;
         });
+}
+
+void ConfigCli2Session::leave_level(libcli2::Context& context) {
+    if(locations_.size() > 1) {
+        locations_.pop_back();
+    }
+    else {
+        if(access().leave) access().leave();
+        locations_.clear();
+        active_ = false;
+        selected_document_.reset();
+        context.mode = "0";
+    }
 }

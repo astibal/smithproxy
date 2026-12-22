@@ -70,6 +70,9 @@ Options:
                      Include benchmark-shaped tests in native/coverage profiles.
   --include-extended Include long-running soak tests in native/coverage profiles.
   --include-platform Include the Docker distro matrix in native/coverage profiles.
+  --full-admin-gui-root DIR
+                     Build this paired GUI checkout and include its API and
+                     WebSocket console security tests in the native P8 gate.
   --preflight-only   Validate target access and required privileges, then exit.
   --skip-build       Use an existing executable BUILD_DIR/smithproxy.
   --quiet            Print only verdict lines. Complete output remains in logs.
@@ -85,6 +88,11 @@ Common environment variables:
   PATCH_TEST_CTEST_JOBS          Native test parallelism. Coverage defaults to
                                  1 to avoid gcov-induced resource contention.
   PATCH_TEST_PARALLEL            Default full-section concurrency (default: 3).
+  PATCH_TEST_LIFECYCLE_PRIVILEGED
+                                 Use the privileged backend for a standalone
+                                 lifecycle profile (default: 0/rootless).
+  PATCH_TEST_FULL_ADMIN_GUI_ROOT  Paired GUI checkout included in the native
+                                 full-admin security gate.
   MATCH                           Comma-separated corpus case-name globs
                                   to include (default: *).
   EXCLUDE                         Comma-separated corpus case-name globs to skip.
@@ -186,6 +194,7 @@ PREFLIGHT_ONLY=0
 TARGETS=()
 REQUESTED_FUZZ_SEED=
 PROXY_NIGHTMARE_ROOT=${PROXY_NIGHTMARE_ROOT:-}
+FULL_ADMIN_GUI_ROOT=${PATCH_TEST_FULL_ADMIN_GUI_ROOT:-}
 
 REMOTE=
 SHARED_BINARY=
@@ -212,6 +221,7 @@ while (($#)); do
         --include-benchmarks) INCLUDE_BENCHMARKS=1; shift ;;
         --include-extended) INCLUDE_EXTENDED=1; shift ;;
         --include-platform) INCLUDE_PLATFORM=1; shift ;;
+        --full-admin-gui-root) FULL_ADMIN_GUI_ROOT=${2:?missing GUI root}; shift 2 ;;
         --preflight-only) PREFLIGHT_ONLY=1; shift ;;
         --env)
             [[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || {
@@ -265,6 +275,24 @@ fi
     echo '--proxy-nightmare-root must be an absolute path' >&2
     exit 2
 }
+if [[ -n $FULL_ADMIN_GUI_ROOT ]]; then
+    [[ $FULL_ADMIN_GUI_ROOT == /* ]] || {
+        echo '--full-admin-gui-root must be an absolute path' >&2
+        exit 2
+    }
+    [[ -f $FULL_ADMIN_GUI_ROOT/CMakeLists.txt ]] || {
+        echo "Not a Smithproxy GUI source root: $FULL_ADMIN_GUI_ROOT" >&2
+        exit 2
+    }
+    [[ $PROFILE == native || $PROFILE == full ]] || {
+        echo '--full-admin-gui-root requires the native or full profile' >&2
+        exit 2
+    }
+    if [[ $PROFILE == full && ! " ${TARGETS[*]} " =~ [[:space:]]local[[:space:]] ]]; then
+        echo '--full-admin-gui-root with full requires a local execution target' >&2
+        exit 2
+    fi
+fi
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || { echo "Invalid job count: $JOBS" >&2; exit 2; }
 [[ $BUILD_TYPE == Debug || $BUILD_TYPE == Release || $BUILD_TYPE == RelWithDebInfo || $BUILD_TYPE == MinSizeRel ]] || {
     echo "Invalid PATCH_TEST_BUILD_TYPE: $BUILD_TYPE" >&2
@@ -298,7 +326,14 @@ profile_needs_lab_privileges() {
 }
 
 profile_is_rootless_lifecycle() {
-    [[ $PROFILE == lifecycle || $ONLY_SUITE == lifecycle || ( $PROFILE == native && $INCLUDE_EXTERNAL == 1 ) ]]
+    local lifecycle_requested=0
+    local privileged_requested=${PATCH_TEST_LIFECYCLE_PRIVILEGED:-0}
+    if [[ $PROFILE == lifecycle || $ONLY_SUITE == lifecycle ]]; then
+        lifecycle_requested=1
+    elif [[ $PROFILE == native && $INCLUDE_EXTERNAL == 1 ]]; then
+        lifecycle_requested=1
+    fi
+    [[ $lifecycle_requested == 1 && $privileged_requested != 1 ]]
 }
 
 preflight_target() {
@@ -537,6 +572,7 @@ run_native_tests() {
     ((INCLUDE_BENCHMARKS == 0)) || native_args+=(--include-benchmarks)
     ((INCLUDE_EXTENDED == 0)) || native_args+=(--include-extended)
     ((INCLUDE_PLATFORM == 0)) || native_args+=(--include-platform)
+    [[ -z $FULL_ADMIN_GUI_ROOT ]] || native_args+=(--full-admin-gui-root "$FULL_ADMIN_GUI_ROOT")
     "$HERE/native-tests.sh" "${native_args[@]}"
 }
 
@@ -617,7 +653,8 @@ run_distributed_sections() {
     cp "$ROOT/tools/wireshark/spquic.lua" "$bundle_local/tools/wireshark/"
     cp "$FUZZ_SEED_REGISTRY" "$bundle_local/tests/docs/covered-seeds"
     cp "$BUILD_DIR/smithproxy" "$bundle_local/build/smithproxy"
-    chmod 0555 "$bundle_local/build/smithproxy"
+    cp "$BUILD_DIR/smithproxy-cli" "$bundle_local/build/smithproxy-cli"
+    chmod 0555 "$bundle_local/build/smithproxy" "$bundle_local/build/smithproxy-cli"
     if [[ " ${sections[*]} " == *" lifecycle "* ]]; then
         mkdir -p "$bundle_local/proxy-nightmare/build"
         cp "$PROXY_NIGHTMARE_ROOT/build/pn" "$bundle_local/proxy-nightmare/build/pn"
@@ -890,6 +927,10 @@ run_distributed_sections() {
 
 BUILD_RC=0
 BUILD_TARGETS=(smithproxy)
+if [[ $PROFILE != quick && $PROFILE != native && $PROFILE != coverage ]]; then
+    # Runtime sections stage the local console client alongside Smithproxy.
+    BUILD_TARGETS+=(smithproxy-cli)
+fi
 CMAKE_PROFILE_ARGS=()
 if [[ $PROFILE == lifecycle || $PROFILE == full || $ONLY_SUITE == lifecycle ]]; then
     if [[ -z $PROXY_NIGHTMARE_ROOT ]]; then
@@ -1000,11 +1041,12 @@ elif [[ ( $PROFILE == full || $PROFILE == sanity || $PROFILE == traffic || $PROF
     run_distributed_sections
 else
     BINARY=$BUILD_DIR/smithproxy
+    CLI_BINARY=$BUILD_DIR/smithproxy-cli
     [[ -x $BINARY ]] || { echo "Missing executable: $BINARY" >&2; exit 1; }
+    [[ -x $CLI_BINARY ]] || { echo "Missing executable: $CLI_BINARY" >&2; exit 1; }
     CONFIG_SCHEMA=$(sed -nE 's/.*\bSCHEMA_VERSION[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*;.*/\1/p' \
         "$ROOT/src/service/cfgapi/cfgapi.hpp")
-    CONFIG_VERSION=$(sed -nE 's/^#define[[:space:]]+SMITH_VERSION[[:space:]]+"([^"]+)".*/\1/p' \
-        "$ROOT/src/main.hpp")
+    CONFIG_VERSION=test-fixture
     [[ $CONFIG_SCHEMA =~ ^[0-9]+$ && $CONFIG_VERSION =~ ^[0-9A-Za-z.+_-]+$ ]] || {
         echo "Cannot determine current configuration schema" >&2
         exit 1
@@ -1042,8 +1084,11 @@ print(*(x.getsockname()[1] for x in s))'
         ssh "${SSH_OPTIONS[@]}" "$REMOTE" "mkdir -p '$LAB_ROOT/bin' '$LAB_ROOT/runner/tests' '$LAB_ROOT/corpus' '$LAB_ROOT/src/etc/msg/en'"
         if [[ -n $SHARED_BINARY ]]; then
             ssh "${SSH_OPTIONS[@]}" "$REMOTE" "test -x '$SHARED_BINARY' && ln -s '$SHARED_BINARY' '$LAB_ROOT/bin/smithproxy'"
+            shared_cli_binary=$(dirname "$SHARED_BINARY")/smithproxy-cli
+            ssh "${SSH_OPTIONS[@]}" "$REMOTE" "test -x '$shared_cli_binary' && ln -s '$shared_cli_binary' '$LAB_ROOT/bin/smithproxy-cli'"
         else
             scp "${SCP_OPTIONS[@]}" "$BINARY" "$REMOTE:$LAB_ROOT/bin/smithproxy" >/dev/null
+            scp "${SCP_OPTIONS[@]}" "$CLI_BINARY" "$REMOTE:$LAB_ROOT/bin/smithproxy-cli" >/dev/null
         fi
         scp "${SCP_OPTIONS[@]}" "$HERE/smithproxy.runner" "$REMOTE:$LAB_ROOT/runner/" >/dev/null
         scp "${SCP_OPTIONS[@]}" -r "$HERE/harness/." "$REMOTE:$LAB_ROOT/runner/tests/" >/dev/null
@@ -1076,8 +1121,12 @@ print(*(x.getsockname()[1] for x in s))'
         if [[ -n $SHARED_BINARY ]]; then
             [[ -x $SHARED_BINARY ]] || { echo "Shared binary is not executable: $SHARED_BINARY" >&2; exit 2; }
             ln -s "$SHARED_BINARY" "$LAB_ROOT/bin/smithproxy"
+            shared_cli_binary=$(dirname "$SHARED_BINARY")/smithproxy-cli
+            [[ -x $shared_cli_binary ]] || { echo "Shared CLI binary is not executable: $shared_cli_binary" >&2; exit 2; }
+            ln -s "$shared_cli_binary" "$LAB_ROOT/bin/smithproxy-cli"
         else
             cp "$BINARY" "$LAB_ROOT/bin/smithproxy"
+            cp "$CLI_BINARY" "$LAB_ROOT/bin/smithproxy-cli"
         fi
         cp "$HERE/smithproxy.runner" "$LAB_ROOT/runner/"
         cp -a "$HERE/harness/." "$LAB_ROOT/runner/tests/"
@@ -1383,7 +1432,7 @@ printf -v NOT_RUN_GROUPS_TEXT '%s, ' "${NOT_RUN_GROUPS[@]}"
 NOT_RUN_GROUPS_TEXT=${NOT_RUN_GROUPS_TEXT%, }
 [[ -n $ONLY_SUITE ]] && SELECTED_SCOPE="$PROFILE/$ONLY_SUITE" || SELECTED_SCOPE=$PROFILE
 if [[ $PROFILE == native || $PROFILE == coverage || ( $PROFILE == full && -z $ONLY_SUITE ) ]]; then
-    OPTIONAL_LAYERS_TEXT="external=$([[ $INCLUDE_EXTERNAL == 1 ]] && echo included || echo not-requested), benchmarks=$([[ $INCLUDE_BENCHMARKS == 1 ]] && echo included || echo not-requested), extended=$([[ $INCLUDE_EXTENDED == 1 ]] && echo included || echo not-requested), platform=$([[ $INCLUDE_PLATFORM == 1 ]] && echo included || echo not-requested)"
+    OPTIONAL_LAYERS_TEXT="external=$([[ $INCLUDE_EXTERNAL == 1 ]] && echo included || echo not-requested), benchmarks=$([[ $INCLUDE_BENCHMARKS == 1 ]] && echo included || echo not-requested), extended=$([[ $INCLUDE_EXTENDED == 1 ]] && echo included || echo not-requested), platform=$([[ $INCLUDE_PLATFORM == 1 ]] && echo included || echo not-requested), full-admin-gui=$([[ -n $FULL_ADMIN_GUI_ROOT ]] && echo included || echo not-requested)"
 else
     OPTIONAL_LAYERS_TEXT='not applicable to the selected scope'
 fi

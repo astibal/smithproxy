@@ -10,17 +10,32 @@ at the socket layer, not a promise of the original physical port or first SYN.
 ```
 settings = {
     interfaces = (
-        { match = { if_name = "enp2s0"; }; role = "Guest"; },
-        { match = { if_address = "10.20.0.0/16"; }; role = "Office"; }
+        {
+            description = "Guest ethernet";
+            match_type = "if_name";
+            match = "enp2s0";
+            role = "Guest";
+        },
+        {
+            description = "Office subnet";
+            match_type = "if_address";
+            match = "10.20.0.0/16";
+            role = "Office";
+        }
     );
 };
 ```
 
-Rules are ordered: first match wins for each interface. If both selectors are
-present, both must match. if_name is an exact system name; if_address is an IP or
-CIDR containing at least one assigned interface address, not a traffic selector
-or a route to that network. IPv4 and IPv6 are supported. Multiple interfaces may
-have the same role. A selector matching no interfaces is valid.
+Rules are ordered: first match wins for each interface. `match_type` is either
+`if_name` or `if_address`. An interface name is matched exactly; an address match
+is an IP or CIDR containing at least one assigned interface address, not a traffic
+selector or route to that network. IPv4 and IPv6 are supported. Multiple interfaces
+may have the same role. A selector matching no interfaces is valid. An explicitly
+added row remains inert until `match_type`, `match`, and `role` are all populated.
+
+Schema upgrade converts the older nested single-selector representation. A rare
+legacy rule containing both name and address selectors keeps its original AND
+semantics and serialization until an administrator replaces it explicitly.
 
 Unmatched loopbacks have role Local; interfaces referenced by unicast default
 routes have role Outside; every other interface, including unaddressed devices,

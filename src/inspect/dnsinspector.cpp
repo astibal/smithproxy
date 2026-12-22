@@ -271,7 +271,7 @@ void DNS_Inspector::update(AppHostCX* cx) {
                 (ptr->question_type_0() == A || ptr->question_type_0() == AAAA)) {
                 auto lc_ = std::scoped_lock(DNS::get_dns_lock());
 
-                auto cached_entry = DNS::get_dns_cache().get(ptr->cache_key_0());
+                auto cached_entry = DNS::get_routing_cache().get(ptr->cache_key_0());
                 if (cached_entry != nullptr) {
                     _dia("DNS answer for %s is already in the cache", cached_entry->question_str_0().c_str());
 
@@ -415,10 +415,8 @@ void DNS_Inspector::update(AppHostCX* cx) {
 
                 _dia("DNS_Inspector::update[%s]: valid response", cx->c_type());
 
-                if (store(ptr_response)) {
-                    stored_ = true;
-                    // DNS response is interesting (A record present) - we stored it , ptr is VALID
-                    _dia("DNS_Inspector::update[%s]: contains interesting info, stored", cx->c_type());
+                if (observe(ptr_response)) {
+                    _dia("DNS_Inspector::update[%s]: contains observation data", cx->c_type());
 
                     if(dns_observer_) {
                         if(auto observation = make_dns_observation(*cx, *ptr_response)) {
@@ -444,7 +442,7 @@ void DNS_Inspector::update(AppHostCX* cx) {
 
 
 
-bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
+bool DNS_Inspector::observe(std::shared_ptr<DNS_Response> const& ptr) {
 
     if(!ptr) return false;
     // cache_key_0() is deliberately a compact single-question cache key. Do
@@ -453,8 +451,9 @@ bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
     // TC means that this wire response is only a prefix. The client may retry
     // over TCP, but the partial address set must never become policy/cache
     // authority in the meantime.
-    if((ptr->flags() & 0x0200U) != 0 || (ptr->flags() & 0x000fU) != 0)
-        return false;
+    const bool truncated = (ptr->flags() & 0x0200U) != 0;
+    const bool failed = (ptr->flags() & 0x000fU) != 0;
+    if(truncated || failed) return false;
 
     const bool is_a_record = !ptr->get_a_anwsers().empty();
 
@@ -469,14 +468,10 @@ bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
 
 
     if(is_a_record) {
-        std::string question = ptr->cache_key_0();
-
         {
-            auto lc_ = std::scoped_lock(DNS::get_dns_lock());
-            DNS::get_dns_cache().set(question, ptr);
+            auto lock = std::scoped_lock(DNS::get_dns_lock());
+            DNS::get_dns_cache().set(ptr->cache_key_0(), ptr);
         }
-        _dia("DNS_Inspector::update: %s added to cache (%d elements of max %d)", ptr->question_str_0().c_str(),
-             DNS::get_dns_cache().cache().size(), DNS::get_dns_cache().max_size());
 
         if(not ptr->questions().empty()) {
             auto const& hostname = ptr->questions().front().rec_str;
@@ -490,45 +485,61 @@ bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
                 hostname_observer_("dns", addresses, hostname);
             }
         }
-
-
-        std::pair<std::string,std::string> dom_pair = split_fqdn_subdomain(question);
-        _deb("topdomain = %s, subdomain = %s",dom_pair.first.c_str(), dom_pair.second.c_str());
-
-        if( (! dom_pair.first.empty()) && (! dom_pair.second.empty()) ) {
-
-            auto ll_ = std::scoped_lock(DNS::get_domain_lock());
-
-            auto subdom_cache = DNS::get_domain_cache().get(dom_pair.first);
-            if(subdom_cache) {
-
-                _dia("Top domain cache entry found for domain %s",dom_pair.first.c_str());
-                if(subdom_cache->get(dom_pair.second) != nullptr) {
-                    _dia("Sub domain cache entry found for subdomain %s",dom_pair.second.c_str());
-                }
-
-
-                // optimized-out in Release
-                _if_deb {
-                    for( auto const& [subdom_str, subdom_exp ]: subdom_cache->cache()) {
-                        _deb("Sub domain cache list: entry %s, expiring in %d", subdom_str.c_str(), subdom_exp->ptr()->expired_at() - ::time(nullptr));
-                    }
-                }
-
-                subdom_cache->set(dom_pair.second,new expiring_int(1,28000));
-            }
-
-            else {
-                _dia("Top domain cache entry NOT found for domain %s",dom_pair.first.c_str());
-                auto new_subdom_cache = DNS::make_domain_entry(dom_pair.first);
-                new_subdom_cache -> set(dom_pair.second, new expiring_int(1, DNS::sub_ttl));
-
-                DNS::get_domain_cache().set(dom_pair.first, new_subdom_cache);
-            }
-        }
     }
 
     return is_a_record;
+}
+
+bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
+
+    if(!observe(ptr)) return false;
+
+    // Recheck the current allowlist under the publication locks. A response
+    // retained across configuration reload must not repopulate revoked data.
+    auto lock = std::scoped_lock(DNS::get_dns_lock(), DNS::get_domain_lock());
+    const bool configured = ptr->provenance() == DNS_Response::Provenance::configured;
+    const bool permitted = configured &&
+        DNS::get().resolvers().contains(ptr->resolver_endpoint());
+    if(!permitted) return false;
+
+    std::string question = ptr->cache_key_0();
+    DNS::get_routing_cache().set(question, ptr);
+
+    std::pair<std::string,std::string> dom_pair = split_fqdn_subdomain(question);
+    _deb("topdomain = %s, subdomain = %s",dom_pair.first.c_str(), dom_pair.second.c_str());
+
+    const bool has_subdomain = !dom_pair.first.empty() && !dom_pair.second.empty();
+    if(has_subdomain) {
+
+        auto subdom_cache = DNS::get_domain_cache().get(dom_pair.first);
+        if(subdom_cache) {
+
+            _dia("Top domain cache entry found for domain %s",dom_pair.first.c_str());
+            if(subdom_cache->get(dom_pair.second) != nullptr) {
+                _dia("Sub domain cache entry found for subdomain %s",dom_pair.second.c_str());
+            }
+
+
+            // optimized-out in Release
+            _if_deb {
+                for( auto const& [subdom_str, subdom_exp ]: subdom_cache->cache()) {
+                    _deb("Sub domain cache list: entry %s, expiring in %d", subdom_str.c_str(), subdom_exp->ptr()->expired_at() - ::time(nullptr));
+                }
+            }
+
+            subdom_cache->set(dom_pair.second,new expiring_int(1,28000));
+        }
+
+        else {
+            _dia("Top domain cache entry NOT found for domain %s",dom_pair.first.c_str());
+            auto new_subdom_cache = DNS::make_domain_entry(dom_pair.first);
+            new_subdom_cache -> set(dom_pair.second, new expiring_int(1, DNS::sub_ttl));
+
+            DNS::get_domain_cache().set(dom_pair.first, new_subdom_cache);
+        }
+    }
+
+    return true;
 }
 
 bool DNS_Inspector::validate_response(std::shared_ptr<DNS_Response> ptr) {
@@ -575,7 +586,7 @@ bool DNS_Inspector::validate_response(std::shared_ptr<DNS_Response> ptr) {
 std::string DNS_Inspector::to_string(int verbosity) const {
     std::string r = Inspector::to_string(verbosity)+"\n  ";
 
-    r += string_format("tcp: %d requests: %d valid responses: %d stored: %d",is_tcp, requests_.size(), responses_,stored_);
+    r += string_format("tcp: %d requests: %d valid responses: %d",is_tcp, requests_.size(), responses_);
 
     return r;
 }

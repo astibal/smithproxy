@@ -65,9 +65,8 @@ def run(args):
         runtime = pathlib.Path(temp)
         config = runtime / "smithproxy.cfg"
         socks_port = free_tcp_udp_port()
-        cli_port = free_port()
         make_config(source / "etc/smithproxy.cfg", config, source, runtime,
-                    socks_port, cli_port)
+                    socks_port)
         # The STARTTLS helper selects source-preserving NAT for its TCP
         # scenario.  A non-privileged UDP relay test must use normal source
         # NAT; transparent source spoofing is covered by privileged lab tests.
@@ -75,7 +74,9 @@ def run(args):
             'nat = "none";', 'nat = "auto";'))
 
         process = subprocess.Popen(
-            [str(executable), "--config-file", str(config), "--diagnose"],
+            [str(executable), "--config-file", str(config), "--diagnose",
+             "--admin-auth-socket", str(runtime / "admin-auth.sock"),
+             "--cli-socket", str(runtime / "cli.sock")],
             cwd=source,
             env={**os.environ,
                  "SMITHPROXY_PID_FILE": str(runtime / "smithproxy.pid")},

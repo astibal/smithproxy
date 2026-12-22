@@ -11,13 +11,12 @@
 
 struct Libcli2SocketOptions {
     std::string banner;
-    std::string enable_password;
     ConfigCli2Access config_access;
+    std::vector<ConfigCli2Document> config_documents;
     std::function<void(libcli2::Cli&)> register_commands;
     std::function<std::string(const libcli2::Context&)> prompt;
-    std::function<int(std::string_view, std::string_view)> authenticate;
     std::function<int(libcli2::Context&)> regular;
-    bool privilege_after_auth = false;
+    std::function<bool()> session_valid;
 };
 
 // Returns zero on a normal disconnect. A regular callback may return 1 to close

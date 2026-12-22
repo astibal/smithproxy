@@ -19,7 +19,8 @@ def publish_config(binary, config):
                 if not member.isfile():
                     continue
                 name = member.name.removeprefix('./')
-                if name != 'smithproxy.startup.cfg' and not name.startswith(('pki/', 'templates/', 'commands/')):
+                is_root_resource = name in ('smithproxy.startup.cfg', 'admin.cfg')
+                if not is_root_resource and not name.startswith(('pki/', 'templates/', 'commands/')):
                     continue
                 payload = directory / str(index)
                 payload.write_bytes(current.extractfile(member).read())

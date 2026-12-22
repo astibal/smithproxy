@@ -48,7 +48,7 @@ def tshark(capture, fields, display_filter, dissector=None, keylog=None):
     # The runner itself needs root for namespaces and captures, so stage only
     # the immutable decoder inputs and execute tshark as the unprivileged
     # nobody account.  Normal developer runs remain entirely unmodified.
-    with tempfile.TemporaryDirectory(prefix="smithproxy-tshark-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="smithproxy-tshark-", dir="/var/tmp") as temporary:
         if os.geteuid() == 0:
             account = pwd.getpwnam("nobody")
             staging = pathlib.Path(temporary)

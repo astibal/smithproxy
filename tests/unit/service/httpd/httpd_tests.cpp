@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <service/httpd/httpd.hpp>
+#include <service/httpd/api_endpoints.hpp>
+#include <service/httpd/handlers/handlers.hpp>
+#include <service/httpd/login_throttle.hpp>
 #include <service/httpd/wh/webhook_lease.hpp>
 
 #include <algorithm>
@@ -13,8 +16,44 @@
 namespace {
 
 using sx::webserver::HttpSessions;
+using sx::webserver::LoginThrottle;
 using sx::webserver::TimedOptional;
 using sx::webserver::WebhookOverrideLease;
+using ServiceAuthDecision =
+    sx::webserver::authorized::detail::ServiceAuthDecision;
+using ServiceCredentialHeaders =
+    sx::webserver::authorized::detail::ServiceCredentialHeaders;
+
+ServiceCredentialHeaders service_headers(
+    std::optional<std::string> runtime = std::nullopt,
+    std::optional<std::string> authorization = std::nullopt,
+    std::optional<std::string> gateway = std::nullopt) {
+
+    return {
+        std::move(runtime),
+        std::move(authorization),
+        std::move(gateway),
+    };
+}
+
+void add_gui_bearer(
+    const std::string& token,
+    const bool service_bound,
+    const bool standard,
+    const bool administrator,
+    const bool archive) {
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    auto& session = HttpSessions::access_keys[token];
+    session[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+        TimedOptional<std::string>(service_bound ? "1" : "0", 60);
+    session[HttpSessions::ATT_STANDARD_ACCESS] =
+        TimedOptional<std::string>(standard ? "1" : "0", 60);
+    session[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+        TimedOptional<std::string>(administrator ? "1" : "0", 60);
+    session[HttpSessions::ATT_ARCHIVE_ACCESS] =
+        TimedOptional<std::string>(archive ? "1" : "0", 60);
+}
 
 std::set<int> listening_sockets() {
     std::set<int> result;
@@ -87,6 +126,8 @@ protected:
         auto lock = std::scoped_lock(HttpSessions::lock);
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
+        HttpSessions::gui_runtime_keys.clear();
+        HttpSessions::gateway_credentials = {};
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = false;
     }
@@ -95,6 +136,8 @@ protected:
         auto lock = std::scoped_lock(HttpSessions::lock);
         HttpSessions::access_keys.clear();
         HttpSessions::api_keys.clear();
+        HttpSessions::gui_runtime_keys.clear();
+        HttpSessions::gateway_credentials = {};
         HttpSessions::archive_keys.clear();
         HttpSessions::extend_on_access = true;
     }
@@ -140,16 +183,263 @@ TEST_F(HttpSessionsTest, InvalidCsrfDoesNotDestroyOtherwiseValidSession) {
     EXPECT_TRUE(HttpSessions::validate_tokens("auth", "token"));
 }
 
-TEST_F(HttpSessionsTest, ArchiveKeysAreExplicitPrivilegedAccessKeys) {
-    HttpSessions::replace_api_keys({"ordinary"});
-    HttpSessions::replace_archive_keys({"backup-admin"});
+TEST(HttpAuthorizationTest, EveryUnsafeMethodRequiresCsrfHeader) {
+    using sx::webserver::authorized::request_requires_csrf_header;
 
-    EXPECT_TRUE(HttpSessions::has_access_key("ordinary"));
+    EXPECT_FALSE(request_requires_csrf_header("GET"));
+    EXPECT_FALSE(request_requires_csrf_header("HEAD"));
+    EXPECT_FALSE(request_requires_csrf_header("OPTIONS"));
+    EXPECT_TRUE(request_requires_csrf_header("POST"));
+    EXPECT_TRUE(request_requires_csrf_header("PUT"));
+    EXPECT_TRUE(request_requires_csrf_header("PATCH"));
+    EXPECT_TRUE(request_requires_csrf_header("DELETE"));
+    EXPECT_TRUE(request_requires_csrf_header("CONNECT"));
+}
+
+TEST(HttpResponderTest, RecognizesEverySupportedBodyBearingMethod) {
+    using lmh::request_method_accepts_body;
+
+    EXPECT_FALSE(request_method_accepts_body("GET"));
+    EXPECT_FALSE(request_method_accepts_body("HEAD"));
+    EXPECT_FALSE(request_method_accepts_body("OPTIONS"));
+    EXPECT_TRUE(request_method_accepts_body("POST"));
+    EXPECT_TRUE(request_method_accepts_body("PUT"));
+    EXPECT_TRUE(request_method_accepts_body("PATCH"));
+    EXPECT_TRUE(request_method_accepts_body("DELETE"));
+    EXPECT_FALSE(request_method_accepts_body("CONNECT"));
+}
+
+TEST(HttpApiEndpointRegistryTest, EveryMethodPathPairIsUniqueAndClassified) {
+    using sx::webserver::api_endpoints;
+    using sx::webserver::ApiEndpointId;
+
+    std::set<std::pair<std::string_view, std::string_view>> routes;
+    for(const auto& endpoint : api_endpoints) {
+        EXPECT_EQ(endpoint.id, static_cast<ApiEndpointId>(routes.size()));
+        EXPECT_TRUE(endpoint.path == "/cacert" || endpoint.path.substr(0, 5) == "/api/");
+        EXPECT_TRUE(routes.emplace(endpoint.method, endpoint.path).second)
+            << endpoint.method << ' ' << endpoint.path;
+    }
+    EXPECT_EQ(routes.size(), static_cast<std::size_t>(ApiEndpointId::count));
+}
+
+TEST_F(HttpSessionsTest, ApiKeyCapabilitiesRemainIndependent) {
+    HttpSessions::replace_api_keys({"ordinary"});
+    HttpSessions::replace_gui_runtime_keys({"management"});
+    HttpSessions::replace_archive_keys({"backup"});
+
+    EXPECT_TRUE(HttpSessions::has_standard_key("ordinary"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("ordinary"));
     EXPECT_FALSE(HttpSessions::has_archive_key("ordinary"));
-    EXPECT_TRUE(HttpSessions::has_access_key("backup-admin"));
-    EXPECT_TRUE(HttpSessions::has_archive_key("backup-admin"));
+
+    EXPECT_TRUE(HttpSessions::has_standard_key("management"));
+    EXPECT_TRUE(HttpSessions::has_gui_runtime_key("management"));
+    EXPECT_FALSE(HttpSessions::has_archive_key("management"));
+
+    EXPECT_FALSE(HttpSessions::has_standard_key("backup"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("backup"));
+    EXPECT_TRUE(HttpSessions::has_archive_key("backup"));
+    EXPECT_TRUE(HttpSessions::has_any_key("backup"));
     EXPECT_EQ(HttpSessions::archive_keys_snapshot(),
-              (std::set<std::string>{"backup-admin"}));
+              (std::set<std::string>{"backup"}));
+}
+
+TEST_F(HttpSessionsTest, GatewayCredentialsRemainIndependentFromRuntimeKeys) {
+    HttpSessions::replace_gui_runtime_keys({"runtime-credential"});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "gateway-credential";
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+
+    EXPECT_TRUE(HttpSessions::has_gui_runtime_key("runtime-credential"));
+    EXPECT_FALSE(HttpSessions::has_gateway_key("runtime-credential"));
+    EXPECT_TRUE(HttpSessions::has_gateway_key("gateway-credential"));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key("gateway-credential"));
+    EXPECT_FALSE(HttpSessions::has_gateway_key("gateway-credential-extra"));
+}
+
+TEST_F(HttpSessionsTest, PreviousGatewayCredentialExpiresAtRequestTime) {
+    const auto deadline = std::chrono::system_clock::now();
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "current-gateway-credential";
+    generation.previous = "previous-gateway-credential";
+    generation.previous_valid_until = deadline;
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+
+    EXPECT_TRUE(HttpSessions::has_gateway_key(
+        "previous-gateway-credential", deadline));
+    EXPECT_FALSE(HttpSessions::has_gateway_key(
+        "previous-gateway-credential", deadline + std::chrono::seconds(1)));
+    EXPECT_TRUE(HttpSessions::has_gateway_key(
+        "current-gateway-credential", deadline + std::chrono::hours(24)));
+}
+
+TEST_F(HttpSessionsTest, ServiceCredentialPlacementMatrixIsFailClosed) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    constexpr std::string_view runtime{"runtime-credential"};
+    constexpr std::string_view bearer{"administrator-bearer"};
+    constexpr std::string_view gateway{"gateway-credential"};
+    HttpSessions::replace_gui_runtime_keys({std::string(runtime)});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = gateway;
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+    add_gui_bearer(std::string(bearer), true, true, true, false);
+
+    struct TestCase {
+        const char* name;
+        ServiceCredentialHeaders headers;
+        ServiceAuthDecision expected;
+    };
+    const std::array cases{
+        TestCase{"no service credentials", service_headers(),
+                 ServiceAuthDecision::direct},
+        TestCase{"ordinary API key remains direct",
+                 service_headers("ordinary-api-key"), ServiceAuthDecision::direct},
+        TestCase{"runtime alone has no authority", service_headers(std::string(runtime)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer without runtime", service_headers({}, "Bearer " + std::string(bearer)),
+                 ServiceAuthDecision::denied},
+        TestCase{"gateway without runtime", service_headers({}, {}, std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"valid bearer", service_headers(
+                     std::string(runtime), "Bearer " + std::string(bearer)),
+                 ServiceAuthDecision::bearer},
+        TestCase{"valid gateway", service_headers(
+                     std::string(runtime), {}, std::string(gateway)),
+                 ServiceAuthDecision::gateway},
+        TestCase{"bad bearer cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Bearer wrong", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"valid bearer ignores invalid gateway", service_headers(
+                     std::string(runtime), "Bearer " + std::string(bearer), "wrong"),
+                 ServiceAuthDecision::bearer},
+        TestCase{"empty authorization cannot fall back to gateway", service_headers(
+                     std::string(runtime), "", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer without token cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Bearer ", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer scheme is strict", service_headers(
+                     std::string(runtime), "bearer " + std::string(bearer),
+                     std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"wrong authorization scheme cannot fall back to gateway", service_headers(
+                     std::string(runtime), "Basic anything", std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"gateway token in bearer slot", service_headers(
+                     std::string(runtime), "Bearer " + std::string(gateway)),
+                 ServiceAuthDecision::denied},
+        TestCase{"bearer token in gateway slot", service_headers(
+                     std::string(runtime), {}, std::string(bearer)),
+                 ServiceAuthDecision::denied},
+        TestCase{"runtime and gateway slots exchanged", service_headers(
+                     std::string(gateway), {}, std::string(runtime)),
+                 ServiceAuthDecision::denied},
+        TestCase{"empty gateway is explicitly invalid", service_headers(
+                     std::string(runtime), {}, ""),
+                 ServiceAuthDecision::denied},
+    };
+
+    for(const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        EXPECT_EQ(
+            authorize_service_credentials(test.headers, Access::administrator),
+            test.expected);
+    }
+}
+
+TEST_F(HttpSessionsTest, BearerCapabilityMatrixMatchesEndpointAccess) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    HttpSessions::replace_gui_runtime_keys({"runtime"});
+    add_gui_bearer("admin", true, true, true, false);
+    add_gui_bearer("standard", true, true, false, false);
+    add_gui_bearer("unbound-admin", false, true, true, true);
+
+    struct TestCase {
+        const char* name;
+        const char* bearer;
+        Access access;
+        ServiceAuthDecision expected;
+    };
+    const std::array cases{
+        TestCase{"admin authenticated endpoint", "admin", Access::authenticated,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin standard endpoint", "admin", Access::standard,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin administrator endpoint", "admin", Access::administrator,
+                 ServiceAuthDecision::bearer},
+        TestCase{"admin lacks archive capability", "admin", Access::archive,
+                 ServiceAuthDecision::denied},
+        TestCase{"standard authenticated endpoint", "standard", Access::authenticated,
+                 ServiceAuthDecision::bearer},
+        TestCase{"standard standard endpoint", "standard", Access::standard,
+                 ServiceAuthDecision::bearer},
+        TestCase{"standard lacks administrator capability", "standard", Access::administrator,
+                 ServiceAuthDecision::denied},
+        TestCase{"standard lacks archive capability", "standard", Access::archive,
+                 ServiceAuthDecision::denied},
+        TestCase{"unbound bearer is rejected", "unbound-admin", Access::authenticated,
+                 ServiceAuthDecision::denied},
+        TestCase{"unknown bearer is rejected", "unknown", Access::authenticated,
+                 ServiceAuthDecision::denied},
+    };
+
+    for(const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto headers = service_headers(
+            "runtime", "Bearer " + std::string(test.bearer));
+        EXPECT_EQ(
+            authorize_service_credentials(headers, test.access),
+            test.expected);
+    }
+}
+
+TEST_F(HttpSessionsTest, GatewayCapabilityMatrixExcludesArchiveAccess) {
+
+    using sx::webserver::authorized::Access;
+    using sx::webserver::authorized::detail::authorize_service_credentials;
+
+    HttpSessions::replace_gui_runtime_keys({"runtime"});
+    HttpSessions::GatewayCredentialGeneration generation;
+    generation.current = "gateway";
+    HttpSessions::replace_gateway_credentials(std::move(generation));
+    const auto headers = service_headers("runtime", {}, "gateway");
+
+    EXPECT_EQ(authorize_service_credentials(headers, Access::authenticated),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::standard),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::administrator),
+              ServiceAuthDecision::gateway);
+    EXPECT_EQ(authorize_service_credentials(headers, Access::archive),
+              ServiceAuthDecision::denied);
+}
+
+TEST_F(HttpSessionsTest, StandardSessionCapabilityIsExplicit) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& ordinary = HttpSessions::access_keys["ordinary"];
+        ordinary["csrf_token"] = TimedOptional<std::string>("ordinary-csrf", 60);
+        ordinary[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& archive = HttpSessions::access_keys["archive"];
+        archive["csrf_token"] = TimedOptional<std::string>("archive-csrf", 60);
+        archive[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+        archive[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_TRUE(HttpSessions::validate_standard_tokens("ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_archive_tokens("ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_standard_tokens("archive", "archive-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_archive_tokens("archive", "archive-csrf"));
 }
 
 TEST_F(HttpSessionsTest, ArchiveCapabilityRequiresValidCsrfAndExplicitGrant) {
@@ -173,6 +463,225 @@ TEST_F(HttpSessionsTest, ArchiveCapabilityRequiresValidCsrfAndExplicitGrant) {
         "archive", "archive-csrf"));
 }
 
+TEST_F(HttpSessionsTest, AdministratorCapabilityIsIndependentFromOrdinaryAccess) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["ordinary"]["csrf_token"] =
+            TimedOptional<std::string>("ordinary-csrf", 60);
+        HttpSessions::access_keys["ordinary"]["administrator_access"] =
+            TimedOptional<std::string>("0", 60);
+        HttpSessions::access_keys["administrator"]["csrf_token"] =
+            TimedOptional<std::string>("administrator-csrf", 60);
+        HttpSessions::access_keys["administrator"]["administrator_access"] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_FALSE(HttpSessions::validate_admin_tokens(
+        "ordinary", "ordinary-csrf"));
+    EXPECT_FALSE(HttpSessions::validate_admin_tokens(
+        "administrator", "wrong-csrf"));
+    EXPECT_TRUE(HttpSessions::validate_admin_tokens(
+        "administrator", "administrator-csrf"));
+}
+
+TEST_F(HttpSessionsTest, GuiBearerRequiresServiceBindingAndRequestedCapabilities) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& bound = HttpSessions::access_keys["bound"];
+        bound[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        bound[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& browser = HttpSessions::access_keys["browser"];
+        browser[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("0", 60);
+        browser[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        browser[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+
+        auto& standard_only = HttpSessions::access_keys["standard-only"];
+        standard_only[HttpSessions::ATT_GUI_SERVICE_BOUND] =
+            TimedOptional<std::string>("1", 60);
+        standard_only[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        standard_only[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+        standard_only[HttpSessions::ATT_ARCHIVE_ACCESS] =
+            TimedOptional<std::string>("0", 60);
+    }
+
+    HttpSessions::AccessCapabilities authenticated;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", authenticated));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", authenticated));
+
+    HttpSessions::AccessCapabilities standard;
+    standard.standard = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", standard));
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("standard-only", standard));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", standard));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("missing", standard));
+
+    HttpSessions::AccessCapabilities administrator;
+    administrator.standard = true;
+    administrator.administrator = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", administrator));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer(
+        "standard-only", administrator));
+
+    HttpSessions::AccessCapabilities archive;
+    archive.archive = true;
+    EXPECT_TRUE(HttpSessions::validate_gui_bearer("bound", archive));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("browser", archive));
+    EXPECT_FALSE(HttpSessions::validate_gui_bearer("standard-only", archive));
+}
+
+TEST_F(HttpSessionsTest, RevokesOnlySessionsForSelectedManagedAdministrator) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["alice-one"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        HttpSessions::access_keys["alice-two"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        HttpSessions::access_keys["bob"][HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("bob", 60);
+        HttpSessions::access_keys["pam-or-boot"]["administrator_access"] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    EXPECT_EQ(HttpSessions::revoke_administrator_sessions("alice"), 2U);
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    EXPECT_EQ(HttpSessions::access_keys.find("alice-one"),
+              HttpSessions::access_keys.end());
+    EXPECT_EQ(HttpSessions::access_keys.find("alice-two"),
+              HttpSessions::access_keys.end());
+    EXPECT_NE(HttpSessions::access_keys.find("bob"), HttpSessions::access_keys.end());
+    EXPECT_NE(HttpSessions::access_keys.find("pam-or-boot"),
+              HttpSessions::access_keys.end());
+}
+
+TEST_F(HttpSessionsTest, DiagnosesAndRevokesManagedAndPamAdministratorSessions) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& managed = HttpSessions::access_keys["managed-secret"];
+        managed[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        managed[HttpSessions::ATT_ADMINISTRATOR_NAME] =
+            TimedOptional<std::string>("alice", 60);
+        managed[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("alice", 60);
+        managed[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("password", 60);
+        managed[HttpSessions::ATT_CSRF_TOKEN] =
+            TimedOptional<std::string>("managed-csrf-secret", 60);
+
+        auto& pam = HttpSessions::access_keys["pam-secret"];
+        pam[HttpSessions::ATT_ADMINISTRATOR_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+        pam[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("operator", 60);
+        pam[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("pam", 60);
+        pam[HttpSessions::ATT_CSRF_TOKEN] =
+            TimedOptional<std::string>("pam-csrf-secret", 60);
+
+        auto& ordinary = HttpSessions::access_keys["ordinary-secret"];
+        ordinary[HttpSessions::ATT_STANDARD_ACCESS] =
+            TimedOptional<std::string>("1", 60);
+    }
+
+    const auto sessions = HttpSessions::administrator_sessions();
+    ASSERT_EQ(sessions.size(), 2U);
+    const auto pam_session = std::find_if(
+        sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.administrator == "operator";
+        });
+    const auto managed_session = std::find_if(
+        sessions.begin(), sessions.end(), [](const auto& session) {
+            return session.administrator == "alice";
+        });
+    ASSERT_NE(pam_session, sessions.end());
+    ASSERT_NE(managed_session, sessions.end());
+    EXPECT_EQ(pam_session->authentication_method, "pam");
+    EXPECT_FALSE(pam_session->managed);
+    EXPECT_EQ(managed_session->authentication_method, "password");
+    EXPECT_TRUE(managed_session->managed);
+
+    EXPECT_EQ(
+        HttpSessions::revoke_administrator_identity_sessions("operator"), 1U);
+    EXPECT_EQ(
+        HttpSessions::revoke_administrator_identity_sessions("alice"), 1U);
+
+    auto lock = std::scoped_lock(HttpSessions::lock);
+    EXPECT_EQ(HttpSessions::access_keys.size(), 1U);
+    EXPECT_NE(HttpSessions::access_keys.find("ordinary-secret"),
+              HttpSessions::access_keys.end());
+}
+
+TEST_F(HttpSessionsTest, CarriesAuthenticatedActorOnlyInsideResponderScope) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        auto& session = HttpSessions::access_keys["managed-session"];
+        session[HttpSessions::ATT_PRINCIPAL] =
+            TimedOptional<std::string>("alice", 60);
+        session[HttpSessions::ATT_AUTHENTICATION_METHOD] =
+            TimedOptional<std::string>("password", 60);
+    }
+
+    const auto actor = sx::webserver::authorized::session_actor("managed-session");
+    EXPECT_EQ(actor.principal, "alice");
+    EXPECT_EQ(actor.authentication_method, "password");
+    EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "<unknown>");
+
+    {
+        const sx::webserver::authorized::ActorScope scope(actor);
+        EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "alice");
+        EXPECT_EQ(
+            sx::webserver::authorized::current_actor().authentication_method,
+            "password");
+        {
+            const sx::webserver::authorized::ActorScope nested(
+                sx::webserver::authorized::api_key_actor());
+            EXPECT_EQ(
+                sx::webserver::authorized::current_actor().principal,
+                "api-key");
+        }
+        EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "alice");
+    }
+    EXPECT_EQ(sx::webserver::authorized::current_actor().principal, "<unknown>");
+}
+
+TEST_F(HttpSessionsTest, DescribesCredentialSessionsWithoutLoggingTheirSecret) {
+    const auto session = sx::webserver::authorized::session_actor("missing-secret");
+    EXPECT_EQ(session.principal, "authenticated-session");
+    EXPECT_EQ(session.authentication_method, "session");
+
+    const auto api_key = sx::webserver::authorized::api_key_actor();
+    EXPECT_EQ(api_key.principal, "api-key");
+    EXPECT_EQ(api_key.authentication_method, "api_key");
+}
+
+TEST_F(HttpSessionsTest, RevokesOneExplicitSessionWithoutTouchingOthers) {
+    {
+        auto lock = std::scoped_lock(HttpSessions::lock);
+        HttpSessions::access_keys["current"]["csrf_token"] =
+            TimedOptional<std::string>("current-csrf", 60);
+        HttpSessions::access_keys["other"]["csrf_token"] =
+            TimedOptional<std::string>("other-csrf", 60);
+    }
+
+    EXPECT_TRUE(HttpSessions::revoke_session("current"));
+    EXPECT_FALSE(HttpSessions::revoke_session("current"));
+    EXPECT_FALSE(HttpSessions::revoke_session(""));
+    EXPECT_TRUE(HttpSessions::validate_tokens("other", "other-csrf"));
+}
+
 TEST_F(HttpSessionsTest, ArchiveKeyLoadsOnceFromEnvironmentAndIsRemoved) {
     const std::string secret(32, 'a');
     ASSERT_EQ(::setenv("SMITHPROXY_ARCHIVE_API_KEY", secret.c_str(), 1), 0);
@@ -180,7 +689,8 @@ TEST_F(HttpSessionsTest, ArchiveKeyLoadsOnceFromEnvironmentAndIsRemoved) {
     EXPECT_TRUE(HttpSessions::load_archive_key_from_environment());
     EXPECT_EQ(::getenv("SMITHPROXY_ARCHIVE_API_KEY"), nullptr);
     EXPECT_TRUE(HttpSessions::has_archive_key(secret));
-    EXPECT_TRUE(HttpSessions::has_access_key(secret));
+    EXPECT_FALSE(HttpSessions::has_standard_key(secret));
+    EXPECT_FALSE(HttpSessions::has_gui_runtime_key(secret));
 }
 
 TEST_F(HttpSessionsTest, ShortArchiveEnvironmentKeyIsRejectedAndRemoved) {
@@ -198,6 +708,93 @@ TEST_F(HttpSessionsTest, GeneratedTokensAreNonEmptyAndIndependent) {
     EXPECT_EQ(auth.size(), 32U);
     EXPECT_EQ(csrf.size(), 32U);
     EXPECT_NE(auth, csrf);
+}
+
+class LoginThrottleTest : public testing::Test {
+protected:
+    void SetUp() override { LoginThrottle::instance().clear(); }
+    void TearDown() override { LoginThrottle::instance().clear(); }
+};
+
+TEST_F(LoginThrottleTest, LimitsOnePrincipalAndResetsAfterTheWindow) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.1", "alice", 1000).allowed);
+    }
+
+    const auto denied = throttle.permit("192.0.2.1", "alice", 1000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
+    EXPECT_TRUE(throttle.permit("192.0.2.1", "alice", 1060).allowed);
+}
+
+TEST_F(LoginThrottleTest, DoesNotLockAPrincipalOutFromAnotherSource) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.10", "alice", 1500).allowed);
+    }
+
+    EXPECT_FALSE(throttle.permit("192.0.2.10", "alice", 1500).allowed);
+    EXPECT_TRUE(throttle.permit("192.0.2.11", "alice", 1500).allowed);
+}
+
+TEST_F(LoginThrottleTest, LimitsRotatingPrincipalsFromOneSource) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::source_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit(
+            "192.0.2.2", "user-" + std::to_string(attempt), 2000).allowed);
+    }
+
+    const auto denied = throttle.permit("192.0.2.2", "another-user", 2000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
+}
+
+TEST_F(LoginThrottleTest, SuccessfulPrincipalDoesNotResetSourceCpuBudget) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::principal_attempt_limit;
+        ++attempt) {
+        EXPECT_TRUE(throttle.permit("192.0.2.3", "alice", 3000).allowed);
+    }
+    throttle.record_success("192.0.2.3", "alice");
+
+    EXPECT_TRUE(throttle.permit("192.0.2.3", "alice", 3000).allowed);
+    const auto counts = throttle.entry_counts(3000);
+    EXPECT_EQ(counts.first, 1U);
+    EXPECT_EQ(counts.second, 1U);
+}
+
+TEST_F(LoginThrottleTest, BoundsRuntimeStateUnderHostileIdentifiers) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t index = 0; index < LoginThrottle::capacity + 50U; ++index) {
+        throttle.permit(
+            "source-" + std::to_string(index),
+            "principal-" + std::to_string(index), 4000);
+    }
+
+    const auto counts = throttle.entry_counts(4000);
+    EXPECT_EQ(counts.first, LoginThrottle::capacity);
+    EXPECT_EQ(counts.second, LoginThrottle::capacity);
+}
+
+TEST_F(LoginThrottleTest, CollapsesOversizedSourceIdentifiersIntoOneBudget) {
+    auto& throttle = LoginThrottle::instance();
+    for(std::size_t attempt = 0; attempt < LoginThrottle::source_attempt_limit;
+        ++attempt) {
+        auto source = std::string(LoginThrottle::maximum_source_key_bytes + 1U, 'a');
+        source += std::to_string(attempt);
+        EXPECT_TRUE(throttle.permit(
+            source, "principal-" + std::to_string(attempt), 5000).allowed);
+    }
+
+    const auto denied = throttle.permit(
+        std::string(LoginThrottle::maximum_source_key_bytes + 2U, 'b'),
+        "another-principal", 5000);
+    EXPECT_FALSE(denied.allowed);
+    EXPECT_EQ(denied.retry_after_seconds, LoginThrottle::window_seconds);
 }
 
 TEST(WebhookOverrideLeaseTest, OwnerCanRenewAndAnotherOwnerCannotReplace) {

@@ -41,10 +41,41 @@
 #define SMITHPROXY_SXSIGNATURE_HPP
 
 #include <signature.hpp>
+#include <inspect/pcre2_match.hpp>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <mutex>
 
 class MyDuplexFlowMatch : public duplexFlowMatch {
 
 public:
+    enum class MatchErrorAction { Continue, Terminate };
+    MatchErrorAction on_match_error = MatchErrorAction::Continue;
+
+    char const* match_error_action_name() const noexcept {
+
+        if(on_match_error == MatchErrorAction::Terminate) return "terminate";
+        return "continue";
+    }
+
+    // Only the owning signature chooses whether a failed inspection may pass.
+    // Propagation aborts evaluation before the proxy forwards this input block.
+    bool match(duplexFlow* flow, RangeResults& results, unsigned int& position) override {
+
+        try {
+            return duplexFlowMatch::match(flow, results, position);
+        }
+        catch(sx::inspect::Pcre2RuntimeError& error) {
+            if(on_match_error == MatchErrorAction::Terminate) {
+                error.signature_name = name().c_str();
+                throw;
+            }
+
+            return false;
+        }
+    }
+
     std::string sig_side;
     std::string sig_category;
     int sig_severity {7};  // set severity to 7: log only if diagnosing
@@ -52,7 +83,82 @@ public:
     std::string sig_enables;
     std::string sig_engine; // start specific engine (ie. http1)
 
+    // A coherent snapshot of completed detections in this loaded instance.
+    struct MatchStats {
+        std::uint64_t matches = 0;
+        std::time_t loaded_at = 0;
+        std::time_t last_match = 0;
+        std::int64_t age_seconds = 0;
+        std::int64_t last_match_seconds_ago = -1;
+    };
+
+    // Count only completed detections; logging settings never affect statistics.
+    void record_match() {
+
+        std::lock_guard<std::mutex> guard(stats_mutex_);
+        ++matches_;
+        last_match_ = std::time(nullptr);
+        last_match_tick_ = std::chrono::steady_clock::now();
+    }
+
+    // Read count and timestamps together; elapsed times ignore wall-clock jumps.
+    MatchStats match_stats() const {
+
+        std::lock_guard<std::mutex> guard(stats_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        MatchStats result;
+        result.matches = matches_;
+        result.loaded_at = loaded_at_;
+        result.last_match = last_match_;
+        result.age_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            now - loaded_tick_).count();
+
+        if(matches_ > 0) {
+            result.last_match_seconds_ago =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    now - last_match_tick_).count();
+        }
+
+        return result;
+    }
+
+    // Aggregate component errors without copying them into another counter.
+    // Components are immutable after loading. Each snapshot is coherent, but
+    // concurrently failing components need not represent the same instant.
+    sx::inspect::Pcre2Match::ErrorStats regex_error_stats() const {
+
+        sx::inspect::Pcre2Match::ErrorStats result;
+
+        for(auto const& component : sig_chain()) {
+            auto const* matcher = dynamic_cast<sx::inspect::Pcre2Match const*>(
+                component.second.get());
+            if(!matcher) continue;
+
+            const auto stats = matcher->error_stats();
+            result.errors += stats.errors;
+            result.limit_hits += stats.limit_hits;
+            result.allocation_failures += stats.allocation_failures;
+
+            if(stats.last_at > result.last_at) {
+                result.last_at = stats.last_at;
+                result.last_code = stats.last_code;
+            }
+        }
+
+        return result;
+    }
+
     ~MyDuplexFlowMatch() override = default;
+
+private:
+    // Reload creates a new instance. Existing flows retain their old counters.
+    const std::time_t loaded_at_ = std::time(nullptr);
+    const std::chrono::steady_clock::time_point loaded_tick_ =
+        std::chrono::steady_clock::now();
+    mutable std::mutex stats_mutex_;
+    std::uint64_t matches_ = 0;
+    std::time_t last_match_ = 0;
+    std::chrono::steady_clock::time_point last_match_tick_ {};
 };
 
 #endif //SMITHPROXY_SXSIGNATURE_HPP

@@ -17,9 +17,13 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'cli'))
+from authenticated_cli import AuthenticatedCli
 
 
 # The H3 metadata case uses a responding origin; revalidation uses held streams.
@@ -164,6 +168,11 @@ threading.Thread(target=hooks.serve_forever, daemon=True).start()
 origin = subprocess.Popen(['unshare', '-n', sys.executable, __file__, 'origin', str(root)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 proxy = None
+socket_runtime = tempfile.TemporaryDirectory(prefix='sx-rv-')
+socket_directory = pathlib.Path(socket_runtime.name)
+auth_socket = socket_directory / 'auth.sock'
+cli_socket = socket_directory / 'cli.sock'
+cli_session = None
 try:
     pid = int(origin.stdout.readline())
     for name, peer, address in [('rv-a', 'rv-ap', '192.0.2.1/30'), ('rv-b', 'rv-bp', '198.51.100.1/30')]:
@@ -195,21 +204,11 @@ try:
     def sessions(**params):
         return api('diag/proxy/session/list', params)
     def cli(command):
-        with socket.create_connection(('127.0.0.1', 50000), timeout=5) as connection:
-            def prompt():
-                data = b''
-                while True:
-                    data += connection.recv(65536)
-                    plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data)
-                    if re.search(rb"smithpr[^\r\n]*[>#] $", plain):
-                        return plain.decode(errors='replace')
-            prompt()
-            connection.sendall(b'enable\r\n'); prompt()
-            result = ''
-            for line in command.splitlines():
-                connection.sendall(line.encode() + b'\r\n')
-                result += prompt()
-            return result
+        global cli_session
+        if cli_session is None:
+            cli_session = AuthenticatedCli(
+                binary.with_name('smithproxy-cli'), auth_socket, cli_socket)
+        return ''.join(cli_session.command(line) for line in command.splitlines())
     def route(family, dev, unknown=False):
         target, gateway = ('203.0.113.10/32', '192.0.2.2' if dev == 'rv-a' else '198.51.100.2') if family == 4 else (
             '2001:db8:ff::10/128', '2001:db8:1::2' if dev == 'rv-a' else '2001:db8:2::2')
@@ -261,7 +260,7 @@ try:
         text = base.replace('accept_socks = FALSE', 'accept_socks = TRUE').replace('accept_http_connect = FALSE', 'accept_http_connect = TRUE')
         text = text.replace('extended_local_destination_protection = TRUE', 'extended_local_destination_protection = FALSE')
         text = text.replace('settings = {', f'''settings = {{
-    interfaces = ( {{ match = {{ if_name = "lo"; }}; role = "Office"; }} {'' if role_change else ', { match = { if_name = "rv-a"; }; role = "Outside"; }, { match = { if_name = "rv-b"; }; role = "Guest"; }'} );
+    interfaces = ( {{ description = "loopback"; match_type = "if_name"; match = "lo"; role = "Office"; }} {'' if role_change else ', { description = "outside"; match_type = "if_name"; match = "rv-a"; role = "Outside"; }, { description = "guest"; match_type = "if_name"; match = "rv-b"; role = "Guest"; }'} );
     socks_port = "1080";
 ''', 1)
         text = re.sub(r'(socks_workers|plaintext_workers|ssl_workers|udp_workers|dtls_workers) = \d+', r'\1 = 1', text)
@@ -282,13 +281,13 @@ try:
             'tls_verify = false; sift = false; api_override = true; };', 1)
         if label.startswith('quic'):
             text = text.replace('quic_workers = -1', 'quic_workers = 1')
-            text = text.replace('interfaces = (', 'interfaces = ( { match = { if_name = "rv-c"; }; role = "Office"; },', 1)
+            text = text.replace('interfaces = (', 'interfaces = ( { description = "office"; match_type = "if_name"; match = "rv-c"; role = "Office"; },', 1)
         if label == 'quic-engine-views':
             text = text.replace('tls_profile = "default";',
                                 'tls_profile = "default"; detection_profile = "detect"; content_profile = "default";')
             text = text.replace('sift = false;', 'sift = true; sift_url = "http://127.0.0.1:18081/sift";')
             text, count = re.subn(r'(content_profiles\s*=\s*\{\s*default\s*=\s*\{)',
-                                  r'\1 webhook_enable = TRUE;', text, count=1)
+                                  r'\1 webhook_enable = TRUE; ja4_tls_ch = TRUE; ja4_http = TRUE;', text, count=1)
             assert count == 1, 'missing content webhook setting'
         if label == 'quic-replacement':
             options = {'failed_certcheck_replacement': 'TRUE',
@@ -307,7 +306,17 @@ try:
         # Each scenario starts with its own legacy-to-native migration.
         cfg.with_suffix('.cftar').unlink(missing_ok=True)
         with (root / f'{label}.log').open('w') as log:
-            proxy = subprocess.Popen([str(binary), '--no-pidfile', '--diagnose', '-c', str(cfg)], stdout=log, stderr=subprocess.STDOUT)
+            proxy = subprocess.Popen([
+                str(binary),
+                '--no-pidfile',
+                '--diagnose',
+                '--admin-auth-socket',
+                str(auth_socket),
+                '--cli-socket',
+                str(cli_socket),
+                '-c',
+                str(cfg),
+            ], stdout=log, stderr=subprocess.STDOUT)
             eventually(lambda: api('status/ping'))
             lease = api('v2/webhook/lease', {
                 'url': 'http://127.0.0.1:18081/', 'tls_verify': False,
@@ -321,6 +330,9 @@ try:
                 else:
                     from quic_revalidation_peer import run_case
                 run_case(root, proxy, Hooks, cfg, eventually, run, sessions, cli)
+                if cli_session is not None:
+                    cli_session.close()
+                    cli_session = None
                 proxy.terminate(); proxy.wait(timeout=15); proxy = None
                 results.append({'case': label, 'result': 'PASS'})
                 (root / 'results.json').write_text(json.dumps(results, indent=2))
@@ -352,10 +364,14 @@ try:
             started_ids = {e['id'] for e in starts}
             assert not [e for e in Hooks.snapshot() if e.get('action') == 'connection-stop']
             if label == 'settings-fail-open-drop':
-                response = cli('configure terminal\nedit settings\nset policy_fail_open false\nend')
+                response = cli(
+                    'configure engine\nedit settings\n'
+                    'set policy_fail_open false\nend\nend')
                 (root / 'settings-apply.txt').write_text(response)
             elif label in ('role-reload-drop', 'policy-reload-drop', 'tls-policy-reload-drop'):
-                changed = text.replace('}; role = "Outside";', '}; role = "Blocked";') if label.startswith('role') else text.replace('action = "accept";', 'action = "deny";')
+                changed = (text.replace('role = "Outside";', 'role = "Blocked";', 1)
+                           if label.startswith('role') else
+                           text.replace('action = "accept";', 'action = "deny";', 1))
                 assert changed != text
                 cfg.write_text(changed)
                 from cftar_fixture import publish_config
@@ -448,14 +464,23 @@ try:
                 assert all(int(item[1]) == 0 for item in summaries), summaries
             connection.close()
             if udp: udp.close()
+            if cli_session is not None:
+                cli_session.close()
+                cli_session = None
             proxy.terminate(); proxy.wait(timeout=15); proxy = None
         results.append({'case': label, 'result': 'PASS'})
         print(label, 'PASS', flush=True)
         (root / 'results.json').write_text(json.dumps(results, indent=2))
 finally:
+    if cli_session is not None:
+        cli_session.close()
+        cli_session = None
+    auth_socket.unlink(missing_ok=True)
+    cli_socket.unlink(missing_ok=True)
     if proxy:
         (root / f'{label}-failure-webhooks.json').write_text(json.dumps(Hooks.snapshot(), indent=2))
         proxy.terminate()
         try: proxy.wait(timeout=10)
         except subprocess.TimeoutExpired: proxy.kill(); proxy.wait()
     origin.terminate(); origin.wait(timeout=5)
+    socket_runtime.cleanup()

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.19)
 
 ## To be set in the (near!) future
 # set(CMAKE_CXX_STANDARD 20)
@@ -24,6 +24,9 @@ include(CTest)
 include(${PROJECT_SOURCE_DIR}/cmake/QuicBackend.cmake)
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}")
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+
 option(SMITHPROXY_COVERAGE "Instrument Smithproxy tests for GCC line coverage" OFF)
 if(SMITHPROXY_COVERAGE)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -40,12 +43,12 @@ set(USE_PYTHON "N")
 set(USE_LMHPP "Y")
 set(USE_UNWIND "Y")
 set(USE_PAM "Y")
-set(USE_LIBSSH "Y")
+set(USE_LIBSSH "Y" CACHE STRING "Build SSH MITM and SSH CLI support (Y/N)")
 
 if("${USE_LIBSSH}" STREQUAL "Y")
     find_package(LibSSH QUIET)
     if(LibSSH_FOUND)
-        message(STATUS "SSH MITM enabled: ${LIBSSH_LIBRARY}")
+        message(STATUS "SSH MITM enabled: libssh ${LIBSSH_VERSION} (${LIBSSH_LIBRARY})")
     else()
         message(FATAL_ERROR
             "SSH MITM is enabled, but libssh development files were not found. "
@@ -116,10 +119,9 @@ add_subdirectory(${SOCLE_DIR} socle_lib)
 add_subdirectory(${SOCLE_COMMON_DIR} socle_common_lib)
 add_subdirectory(src/ext/ls-qpack)
 
-add_library(nlohmann_json INTERFACE)
-add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
-target_include_directories(nlohmann_json INTERFACE
-    "${PROJECT_SOURCE_DIR}/third_party/nlohmann/include")
+add_library(nlohmann_json::nlohmann_json INTERFACE IMPORTED GLOBAL)
+set_target_properties(nlohmann_json::nlohmann_json PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/nlohmann/include")
 
 find_package (LibConfig REQUIRED)
 find_package (LibArchive REQUIRED)
@@ -133,7 +135,7 @@ if("${USE_LMHPP}" STREQUAL "Y")
     if (LIBMICROHTTPD_FOUND)
         include_directories(${LIBMICROHTTPD_INCLUDE_DIR})
         message(">> microhttpd includes: " ${LIBMICROHTTPD_INCLUDE_DIR})
-        # libmicrohttpd/lmhpp use
+        add_subdirectory(src/ext/lmhpp EXCLUDE_FROM_ALL)
         add_definitions(-DUSE_LMHPP)
     else()
         set(USE_LMHPP "N")
@@ -227,71 +229,32 @@ if(UNIX)
 endif()
 
 
-if(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-    execute_process(
-            COMMAND git rev-parse --abbrev-ref HEAD
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_BRANCH
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-    execute_process(
-            COMMAND git log -1 --format=%h
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_COMMIT_HASH
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-    execute_process(
-            COMMAND git describe --tags --dirty
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE SX_GIT_VERSION
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-
-else(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-    set(SX_GIT_BRANCH "")
-    set(SX_GIT_COMMIT_HASH "")
-    set(SX_GIT_VERSION "")
-
-endif(EXISTS "${PROJECT_SOURCE_DIR}/.git")
-
-message(STATUS "Git current smithproxy branch: ${SX_GIT_BRANCH}")
-message(STATUS "Git commit smithproxy hash: ${SX_GIT_COMMIT_HASH}")
-message(STATUS "Git commit smithproxy version: ${SX_GIT_VERSION}")
-
 include(${PROJECT_SOURCE_DIR}/cmake/DependencyInfo.cmake)
 
-message(STATUS "Generating smithproxy_version.h")
-
-configure_file(
-        ${PROJECT_SOURCE_DIR}/src/smithproxy_version.h.in
-        ${PROJECT_SOURCE_DIR}/src/smithproxy_version.h
-)
 message(STATUS "compiler flags: ${CMAKE_CXX_FLAGS}")
 message(STATUS "compiler debug flags: ${CMAKE_CXX_FLAGS_DEBUG}")
 
-add_library(smithproxy_libcli STATIC
-        src/service/libcli/cli.cpp
-        src/service/libcli/fd_transport.cpp
-        src/service/libcli/line_editor.cpp
-)
-target_include_directories(smithproxy_libcli PUBLIC
-        ${PROJECT_SOURCE_DIR}/src
-        ${PROJECT_SOURCE_DIR}/src/service/libcli
-)
-
-include(${PROJECT_SOURCE_DIR}/cmake/SxCfTar.cmake)
+# Shared configuration and CLI engines are pinned source dependencies.
+# Their install rules and standalone targets do not belong to Smithproxy packages.
+foreach(dependency IN ITEMS libsxcftar libsxcli2)
+    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/src/ext/${dependency}/CMakeLists.txt")
+        message(FATAL_ERROR "Missing ${dependency}; run git submodule update --init --recursive")
+    endif()
+endforeach()
+add_subdirectory(src/ext/libsxcftar EXCLUDE_FROM_ALL)
 include(${PROJECT_SOURCE_DIR}/cmake/Networkd.cmake)
+add_subdirectory(src/ext/libsxcli2 EXCLUDE_FROM_ALL)
 
 add_executable(smithproxy-cftar
         src/resources/default_templates.cpp
+        src/utils/crypto.cpp
         src/service/cfgapi/cftar_main.cpp
         src/service/cfgapi/cftar_cli.cpp
 )
 target_include_directories(smithproxy-cftar PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(smithproxy-cftar PRIVATE
-        sxcftar smithproxy_libcli pthread)
+        sxcftar::sxcftar sxcli2::sxcli2 pthread crypto LibArchive::LibArchive
+        nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
 
 # Ship a native configuration from the first installation. The historical
 # files remain package inputs for upgrades and emergency fallback, but a new
@@ -343,6 +306,8 @@ add_executable(smithproxy
 
         src/main.cpp
         src/smithlog.cpp
+        src/utils/crypto.cpp
+        src/utils/input_filter.cpp
         src/resources/default_templates.cpp
         src/service/cfgapi/cfgapi.cpp
         src/service/cfgapi/cfg_lease.cpp
@@ -356,6 +321,19 @@ add_executable(smithproxy
         src/service/cfgapi/cfg_template_files.cpp
         src/service/cfgapi/cfg_template_maintenance.cpp
         src/service/cfgapi/cfg_resource_write.cpp
+        src/service/admin/admin_config.cpp
+        src/service/admin/admin_config_store.cpp
+        src/service/admin/admin_recovery.cpp
+        src/service/admin/admin_recovery_archive.cpp
+        src/service/admin/admin_recovery_command.cpp
+        src/service/admin/password_policy.cpp
+        src/service/admin/access_revocation.cpp
+        src/service/admin/cli_session_registry.cpp
+        src/service/auth/external_authentication.cpp
+        src/service/auth/runtime_credentials.cpp
+        src/service/httpd/administrator_api.cpp
+        src/service/httpd/administrator_request.cpp
+        src/service/httpd/login_request.cpp
         src/service/httpd/cfg/save.cpp
         src/service/httpd/cfg/archive.cpp
         src/service/httpd/cfg/transaction.cpp
@@ -373,6 +351,7 @@ add_executable(smithproxy
         src/inspect/engine/http3_adapter.cpp
         src/inspect/http_diagnostics.cpp
         src/inspect/protocol_views.cpp
+        src/inspect/pcre2_match.cpp
         src/proxy/mitmproxy.cpp
         src/proxy/capture_enrichment.cpp
         src/proxy/capture_protocol_tracer.cpp
@@ -447,6 +426,8 @@ add_executable(smithproxy
         src/service/dnsupd/smithdnsupd.cpp
         src/service/core/smithproxy.hpp
         src/service/core/smithproxy.cpp
+        src/service/ctlog.cpp
+        src/service/file_download.cpp
         src/service/core/smithproxy_objapi.hpp
         src/service/core/smithproxy_objapi.cpp
         src/service/core/sessionlist.hpp
@@ -456,6 +437,7 @@ add_executable(smithproxy
         src/service/reload/file_reload_service.cpp
         src/service/reload/reloadable_resource.hpp
         src/service/reload/README.md
+        src/service/cmd/cli_handoff.cpp
         src/service/cmd/cmdserver.cpp
         src/service/cfgapi/cfgvalue.hpp
         src/service/cfgapi/cfgvalue.cpp
@@ -465,6 +447,7 @@ add_executable(smithproxy
         src/service/core/service.cpp
         src/service/core/service.hpp
         src/service/httpd/httpd.cpp
+        src/service/httpd/handlers/service_authorization.cpp
         src/service/httpd/handlers/handlers.cpp
         src/service/httpd/handlers/dispatchers.cpp
         src/service/http/jsonize.cpp
@@ -490,6 +473,9 @@ add_executable(smithproxy
         src/ext/libcidr/cidr.cpp
         src/ext/nltemplate/nltemplate.cpp
         src/service/cmd/config_cli2.cpp
+        src/service/cmd/config_cli2_admin.cpp
+        src/service/cmd/config_cli2_document.cpp
+        src/service/cmd/config_cli2_gui.cpp
         src/service/cmd/config_cli2_schema.cpp
         src/service/cmd/config_cli2_smithproxy.cpp
         src/service/cmd/libcli2_socket.cpp
@@ -515,6 +501,11 @@ add_executable(smithproxy
         src/proxy/filters/access_filter.cpp
 )
 
+# Also generate during configuration for consumers other than the main target.
+set(SOURCE_DIR "${PROJECT_SOURCE_DIR}")
+set(OUTPUT_FILE "${PROJECT_BINARY_DIR}/generated/status_build_info.hpp")
+include("${PROJECT_SOURCE_DIR}/cmake/StatusVersion.cmake")
+
 add_custom_target(smithproxy-status-version
         COMMAND ${CMAKE_COMMAND}
             "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
@@ -537,14 +528,31 @@ add_executable(smithproxy-cli-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-cli-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-cli-broker pthread)
+target_link_libraries(smithproxy-cli-broker pthread crypto sxcftar::sxcftar)
+if("${USE_LIBSSH}" STREQUAL "Y")
+    target_compile_definitions(smithproxy-cli-broker PRIVATE USE_LIBSSH)
+    target_sources(smithproxy-cli-broker PRIVATE
+            src/service/cli/auth_socket_client.cpp
+            src/service/cli/ssh_cli.cpp)
+    target_link_libraries(smithproxy-cli-broker
+            LibSSH::LibSSH
+            nlohmann_json::nlohmann_json)
+endif()
+
+add_executable(smithproxy-cli
+        src/service/cli/local_cli_main.cpp
+        src/service/cli/local_console.cpp
+        src/service/cli/auth_socket_client.cpp)
+target_include_directories(smithproxy-cli PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(smithproxy-cli PRIVATE
+        nlohmann_json::nlohmann_json pthread crypto)
 
 add_executable(smithproxy-api-broker
         src/service/api/api_broker_main.cpp
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-api-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-api-broker pthread)
+target_link_libraries(smithproxy-api-broker pthread crypto)
 
 add_executable(smithproxy-webhook-broker
         src/service/webhook/webhook_broker_main.cpp
@@ -553,7 +561,7 @@ add_executable(smithproxy-webhook-broker
         src/service/cli/cli_broker.cpp
 )
 target_include_directories(smithproxy-webhook-broker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(smithproxy-webhook-broker pthread)
+target_link_libraries(smithproxy-webhook-broker pthread crypto)
 
 
 # Keep release packages unchanged, but allow an explicitly requested optimized
@@ -561,6 +569,12 @@ target_link_libraries(smithproxy-webhook-broker pthread)
 option(SMITHPROXY_OPTIMIZED_TESTS "Build native tests outside Debug" OFF)
 if(BUILD_TESTING)
         find_program(PATCH_RUNNER_PYTHON NAMES python3 REQUIRED)
+        add_test(NAME integration.local_console
+                COMMAND ${PATCH_RUNNER_PYTHON}
+                ${PROJECT_SOURCE_DIR}/tests/cli/local_console_process.py
+                $<TARGET_FILE:smithproxy-cli>)
+        set_tests_properties(integration.local_console PROPERTIES
+                LABELS "native;integration;cli;security" TIMEOUT 30)
         add_test(NAME unit.cftar_help COMMAND smithproxy-cftar --help)
         set_tests_properties(unit.cftar_help
                 PROPERTIES LABELS "native;unit;config" TIMEOUT 10)
@@ -630,6 +644,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/inspect/protocol_fork.cpp
                 src/inspect/protocol_adapter.cpp
                 src/inspect/protocol_views.cpp
+                src/inspect/pcre2_match.cpp
                 src/inspect/engine/http2_adapter.cpp
                 src/inspect/engine/http3_adapter.cpp
                 src/inspect/http_diagnostics.cpp
@@ -648,16 +663,19 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/netservice.cpp
                 src/service/network_context.cpp
                 src/service/core/authpam.cpp
+                src/service/ctlog.cpp
 
                 tests/unit/utils/str_test.cpp
                 tests/unit/utils/fs_test.cpp
                 tests/unit/utils/atomic_json_tests.cpp
+                src/utils/crypto.cpp
                 tests/unit/utils/crypto_tests.cpp
                 tests/unit/base/staticcontent_tests.cpp
                 tests/unit/ext/nltemplate/nltemplate_tests.cpp
                 tests/unit/inspect/dns_tests.cpp
                 tests/unit/inspect/node_tests.cpp
                 tests/unit/inspect/ja4_tests.cpp
+                tests/unit/inspect/pcre2_match_tests.cpp
                 src/ext/libcidr/cidr.cpp
 
                 src/policy/policy.cpp
@@ -717,23 +735,27 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/ext/hpack/hpack.hpp
                 tests/unit/ext/hpack/hpack_tests.cpp
 
-                tests/unit/service/libcli/cli_tests.cpp
-                tests/unit/service/libcli/fd_transport_tests.cpp
+                src/ext/libsxcli2/tests/unit/service/libcli/cli_tests.cpp
+                src/ext/libsxcli2/tests/unit/service/libcli/fd_transport_tests.cpp
                 src/service/cmd/config_cli2.cpp
                 tests/unit/service/cmd/config_cli2_tests.cpp
+                src/service/cmd/libcli2_socket.cpp
+                tests/unit/service/cmd/cli_socket_transport_tests.cpp
                 src/service/cmd/config_cli2_schema.cpp
                 tests/unit/service/cmd/config_cli2_schema_tests.cpp
                 tests/unit/service/http/jsonize_tests.cpp
                 src/service/http/jsonize_x509.cpp
                 src/service/http/jsonize_config.cpp
-                tests/unit/service/http/webhooks_tests.cpp
                 src/service/core/sessionlist_state.cpp
                 tests/unit/service/core/sessionlist_tests.cpp
                 tests/unit/service/core/smithproxy_objapi_tests.cpp
                 tests/unit/service/core/live_listener_lifecycle_tests.cpp
                 src/service/cfgapi/cfgvalue.cpp
                 tests/unit/service/cfgapi/cfgvalue_tests.cpp
+                tests/unit/service/cfgapi/capture_quota_tests.cpp
+                tests/unit/service/ctlog_tests.cpp
                 tests/unit/service/cfgapi/cfg_serialization_tests.cpp
+                tests/unit/service/cfgapi/tls_ca_config_tests.cpp
                 src/service/cfgapi/cfg_lease.cpp
                 tests/unit/service/cfgapi/cfg_lease_tests.cpp
                 src/service/cfgapi/cfg_write_gate.cpp
@@ -752,6 +774,31 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/cfgapi/cfg_template_maintenance.cpp
                 src/service/cfgapi/cfg_resource_write.cpp
                 tests/unit/service/cfgapi/cfg_resource_write_tests.cpp
+                src/service/admin/admin_config.cpp
+                tests/unit/service/admin/admin_config_tests.cpp
+                src/service/admin/admin_config_store.cpp
+                tests/unit/service/admin/admin_config_store_tests.cpp
+                src/service/admin/admin_recovery.cpp
+                tests/unit/service/admin/admin_recovery_tests.cpp
+                src/service/admin/admin_recovery_archive.cpp
+                tests/unit/service/admin/admin_recovery_archive_tests.cpp
+                src/utils/input_filter.cpp
+                tests/unit/utils/input_filter_tests.cpp
+                tests/unit/utils/fd_io_tests.cpp
+                src/service/admin/password_policy.cpp
+                tests/unit/service/admin/password_policy_tests.cpp
+                src/service/admin/access_revocation.cpp
+                src/service/admin/cli_session_registry.cpp
+                src/service/cmd/cli_handoff.cpp
+                tests/unit/service/admin/cli_handoff_tests.cpp
+                tests/unit/service/admin/cli_session_registry_tests.cpp
+                src/service/auth/runtime_credentials.cpp
+                tests/unit/service/auth/runtime_credentials_tests.cpp
+                src/service/httpd/handlers/service_authorization.cpp
+                src/service/httpd/administrator_request.cpp
+                tests/unit/service/httpd/administrator_api_tests.cpp
+                src/service/httpd/login_request.cpp
+                tests/unit/service/httpd/login_request_tests.cpp
                 src/service/httpd/cfg/save.cpp
                 tests/unit/service/httpd/cfg_save_tests.cpp
                 src/service/httpd/cfg/transaction.cpp
@@ -765,7 +812,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/daemon_tests.cpp
                 tests/unit/service/netservice_tests.cpp
                 tests/unit/service/httpd/httpd_tests.cpp
-                tests/unit/proxy/nbrhood_tests.cpp
 
                 src/inspect/engine.hpp
                 src/inspect/engine/http.cpp
@@ -794,15 +840,31 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 socle/common/tests/biostring_tests.cpp
                 socle/common/tests/cast_tests.cpp
                 )
+        # Both headers instantiate the HTTP worker under Release LTO. Keep
+        # their tests with the real curl transport and isolated daemon runtime.
         add_executable(sx_gtests_webhook_lifetime
+                tests/unit/proxy/nbrhood_tests.cpp
+                tests/unit/service/http/webhooks_tests.cpp
                 tests/unit/service/http/webhook_lifetime_tests.cpp
                 src/service/http/request.cpp)
         target_compile_options(sx_gtests_webhook_lifetime PRIVATE
                 -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
         target_link_libraries(sx_gtests_webhook_lifetime PRIVATE
-                gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
+                sxcftar::sxcftar gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
                 nlohmann_json::nlohmann_json pthread curl crypto ssl)
         add_test(NAME unit.webhook_lifetime COMMAND sx_gtests_webhook_lifetime)
+
+        add_executable(sx_gtests_file_download
+                tests/unit/service/file_download_tests.cpp
+                src/service/file_download.cpp
+                src/service/http/request.cpp)
+        target_compile_options(sx_gtests_file_download PRIVATE
+                -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
+        target_link_libraries(sx_gtests_file_download PRIVATE
+                gtest gtest_main "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
+                pthread curl crypto ssl)
+        add_test(NAME unit.file_download COMMAND sx_gtests_file_download)
+        set_tests_properties(unit.file_download PROPERTIES LABELS "native;unit" TIMEOUT 15)
 
         add_executable(sx_gtests_http1
                 tests/unit/proxy/connection_start_test.cpp
@@ -835,6 +897,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/policy/addrobj.cpp
         )
         add_executable(sx_gtests_startstoptls
+                src/inspect/pcre2_match.cpp
                 tests/unit/proxy/startstoptls_test.cpp
                 tests/unit/proxy/flowmatch_test.cpp
         )
@@ -849,7 +912,25 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/reload/reloadable_resource_test.cpp
         )
 
+        add_executable(sx_gtests_networkd_blackhole
+                src/service/networkd/tenant.cpp
+                tests/unit/service/networkd/tenant_tests.cpp
+                src/service/networkd/config.cpp
+                tests/unit/service/networkd/config_rules_tests.cpp
+                src/service/networkd/control.cpp
+                tests/unit/service/networkd/control_tests.cpp
+                src/service/networkd/interfaces.cpp
+                src/service/networkd/client.cpp
+                src/service/networkd/rules.cpp
+                tests/unit/service/networkd/blackhole_validation_tests.cpp)
+        target_include_directories(sx_gtests_networkd_blackhole PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(sx_gtests_networkd_blackhole PRIVATE
+                sxcftar::sxcftar ${LIBCONFIGPP_LIBRARIES}
+                nlohmann_json::nlohmann_json gtest gtest_main pthread)
+        add_test(NAME unit.networkd_blackhole COMMAND sx_gtests_networkd_blackhole)
+
         add_executable(sx_gtests_cfg_archive_monitor
+                src/utils/crypto.cpp
                 src/service/comm.cpp
                 src/service/privileged_file.cpp
                 src/service/reload/file_reload_service.cpp
@@ -868,23 +949,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 ${PROJECT_SOURCE_DIR}/third_party/nlohmann/include)
         target_compile_options(webhook_control_test PRIVATE -UNDEBUG)
         add_test(NAME unit.webhook_control COMMAND webhook_control_test)
-
-        add_executable(sx_gtests_networkd_blackhole
-                src/service/networkd/tenant.cpp
-                tests/unit/service/networkd/tenant_tests.cpp
-                src/service/networkd/config.cpp
-                tests/unit/service/networkd/config_rules_tests.cpp
-                src/service/networkd/control.cpp
-                tests/unit/service/networkd/control_tests.cpp
-                src/service/networkd/interfaces.cpp
-                src/service/networkd/client.cpp
-                src/service/networkd/rules.cpp
-                tests/unit/service/networkd/blackhole_validation_tests.cpp)
-        target_include_directories(sx_gtests_networkd_blackhole PRIVATE ${PROJECT_SOURCE_DIR}/src)
-        target_link_libraries(sx_gtests_networkd_blackhole PRIVATE
-                Smithproxy::CfTar ${LIBCONFIGPP_LIBRARIES}
-                nlohmann_json::nlohmann_json gtest gtest_main pthread)
-        add_test(NAME unit.networkd_blackhole COMMAND sx_gtests_networkd_blackhole)
 
         add_executable(sx_gtests_privsep
                 socle/tests/privileged_socket_tests.cpp
@@ -908,6 +972,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_executable(sx_gtests_cli_broker
                 src/service/cli/cli_broker.cpp
                 tests/unit/service/cli_broker_tests.cpp
+                tests/unit/service/ssh_policy_tests.cpp
         )
         target_link_options(sx_gtests_cli_broker PRIVATE "-Wl,--wrap=poll")
         add_executable(sx_gtests_api_broker
@@ -932,7 +997,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_atomic_json PRIVATE
                 gtest gtest_main nlohmann_json::nlohmann_json pthread)
         target_link_options(sx_gtests_atomic_json PRIVATE
-                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename)
+                -Wl,--wrap=fsync -Wl,--wrap=fclose -Wl,--wrap=rename
+                -Wl,--wrap=lstat -Wl,--wrap=fstat -Wl,--wrap=fchown)
 
         add_executable(custom_cert_fallback_tests tests/tls/custom_cert_fallback_tests.cpp)
         target_link_libraries(custom_cert_fallback_tests gtest gtest_main socle_lib pthread crypto ssl)
@@ -947,7 +1013,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_compile_definitions(tls_testbed PRIVATE
                 SMITHPROXY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
-        target_link_libraries(sx_gtests sxcftar gtest gtest_main smithproxy_libcli smithproxy_qpack socle_lib pthread crypto ssl crypt
+        target_link_libraries(sx_gtests sxcftar::sxcftar gtest gtest_main sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread crypto ssl crypt
                 LibArchive::LibArchive nlohmann_json::nlohmann_json ${UNWIND_LIB})
         add_executable(sx_gtests_cfg_tar
                 src/ext/nltemplate/nltemplate.cpp
@@ -957,24 +1023,27 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/cfgapi/cfg_revision.cpp
                 src/service/cfgapi/cfg_write_gate.cpp
                 src/service/cfgapi/cfg_lease.cpp
+                tests/unit/service/cfg_runtime_io_tests.cpp
                 tests/unit/service/cfg_template_maintenance_tests.cpp
                 src/resources/default_templates.cpp
                 tests/unit/service/default_templates_tests.cpp
-                tests/unit/service/cfg_tar_tests.cpp
-                tests/unit/service/cfg_archive_tests.cpp
-                tests/unit/service/cfg_archive_session_tests.cpp
-                tests/unit/service/cfg_pack_tests.cpp
-                tests/unit/service/cfg_runtime_tree_tests.cpp)
-        target_link_libraries(sx_gtests_cfg_tar PRIVATE sxcftar gtest gtest_main
-                pthread crypto LibArchive::LibArchive nlohmann_json::nlohmann_json
+                src/utils/crypto.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_tar_tests.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_archive_tests.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_archive_session_tests.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_pack_tests.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_runtime_tree_tests.cpp)
+        target_link_libraries(sx_gtests_cfg_tar PRIVATE sxcftar::sxcftar socle_common_lib gtest gtest_main
+                pthread crypto ssl LibArchive::LibArchive nlohmann_json::nlohmann_json
                 ${LIBCONFIGPP_LIBRARIES})
         target_compile_definitions(sx_gtests_cfg_tar PRIVATE
                 SMITHPROXY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
         add_test(NAME unit.cfg_tar COMMAND sx_gtests_cfg_tar)
 
         add_executable(sx_gtests_cfg_io_faults
-                tests/unit/service/cfg_io_fault_tests.cpp)
-        target_link_libraries(sx_gtests_cfg_io_faults PRIVATE sxcftar gtest gtest_main
+                src/utils/crypto.cpp
+                src/ext/libsxcftar/tests/unit/service/cfg_io_fault_tests.cpp)
+        target_link_libraries(sx_gtests_cfg_io_faults PRIVATE sxcftar::sxcftar gtest gtest_main
                 pthread crypto LibArchive::LibArchive nlohmann_json::nlohmann_json)
         target_link_options(sx_gtests_cfg_io_faults PRIVATE
                 -Wl,--wrap=open -Wl,--wrap=openat
@@ -1006,7 +1075,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_startstoptls
                 gtest gtest_main
                 "$<LINK_GROUP:RESCAN,socle_lib,socle_common_lib>"
-                pthread crypto ssl)
+                PkgConfig::PCRE2 pthread crypto ssl)
         target_link_libraries(sx_gtests_httpconnect gtest gtest_main)
         target_link_libraries(sx_gtests_reloadable gtest gtest_main pthread)
         target_link_libraries(sx_gtests_network_context gtest gtest_main pthread
@@ -1014,14 +1083,14 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_file_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_cfg_archive_monitor PRIVATE
-                sxcftar gtest gtest_main socle_lib pthread crypto ssl
+                sxcftar::sxcftar gtest gtest_main socle_lib pthread crypto ssl
                 LibArchive::LibArchive nlohmann_json::nlohmann_json)
         target_link_libraries(sx_gtests_gre_broker gtest gtest_main socle_lib pthread crypto ssl)
-        target_link_libraries(sx_gtests_cli_broker gtest gtest_main pthread)
-        target_link_libraries(sx_gtests_api_broker gtest gtest_main pthread)
+        target_link_libraries(sx_gtests_cli_broker gtest gtest_main pthread crypto)
+        target_link_libraries(sx_gtests_api_broker gtest gtest_main pthread crypto)
         target_link_libraries(sx_gtests_webhook_broker gtest gtest_main pthread curl crypto ssl)
         if("${USE_LMHPP}" STREQUAL "Y")
-            target_link_libraries(sx_gtests_api_broker microhttpd)
+            target_link_libraries(sx_gtests_api_broker lmhpp::lmhpp)
         endif()
         target_link_libraries(tls_testbed gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(transfer_testbed gtest gtest_main socle_lib pthread crypto ssl)
@@ -1048,6 +1117,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/proxy/quic/spq1_tests.cpp
                 tests/unit/proxy/quic/qpack_vendor_tests.cpp
                 src/proxy/quic/openssl.cpp
+                src/inspect/fp/ja4.cpp
                 src/proxy/quic/transport.cpp
                 src/proxy/quic/hooks.cpp
                 tests/unit/proxy/quic/openssl_tests.cpp
@@ -1078,11 +1148,27 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/service/quic/worker_dispatcher.cpp
                 tests/quic/testbed/quic_test_node.cpp
         )
-        target_link_libraries(quic_test_node smithproxy_qpack nlohmann_json socle_lib pthread crypto ssl)
+        target_link_libraries(quic_test_node smithproxy_qpack nlohmann_json::nlohmann_json socle_lib pthread crypto ssl)
 
         if(BUILD_TESTING)
             add_test(NAME unit.core COMMAND sx_gtests
-                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*)
+                    --gtest_filter=-InetTest.*:PcapExperiments.*:DNS_tests.*:ResolverSetTest.*:DnsCacheTrust.*:OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            # Keep certificate parsing and identity regressions visible in native/full.
+            add_test(NAME unit.crypto COMMAND sx_gtests
+                    --gtest_filter=OpenSSLUtilities.*:Crypto/CertificateIdentity.*)
+            set_tests_properties(unit.crypto PROPERTIES
+                    LABELS "native;unit;crypto"
+                    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120)
+            # Separate processes give Full P8 independent scheduling slots;
+            # these loopback-only cases bind ephemeral ports and share no fixtures.
+            add_test(NAME unit.dns_resolvers COMMAND sx_gtests
+                    --gtest_filter=ResolverSetTest.*)
+            add_test(NAME integration.dns_cache COMMAND sx_gtests
+                    --gtest_filter=DnsCacheTrust.*)
+            set_tests_properties(unit.dns_resolvers PROPERTIES
+                    LABELS "native;unit;dns;security" TIMEOUT 30)
+            set_tests_properties(integration.dns_cache PROPERTIES
+                    LABELS "native;integration;dns;security" TIMEOUT 60)
             add_test(NAME unit.listener_lifecycle COMMAND sx_gtests
                     --gtest_filter=Libcli2.*Confirmation*:ConfigCli2Test.*Confirmation*:CfgValue.CopyAssignment*:CfgValue.LiveListenerMetadata*:CfgValue.LiveWorkerMetadata*:LiveListenerLifecycle.*:ThreadedWorkerLifecycle.*:QuicListenerService.*Drain*)
             # Mandatory regression for CLI log-target churn. Keep this named
@@ -1192,6 +1278,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
             find_package(Python3 COMPONENTS Interpreter)
             if(Python3_Interpreter_FOUND)
+                add_test(NAME unit.core_api_registry
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/httpapi/core_api_registry_test.py
+                        --source ${PROJECT_SOURCE_DIR})
+                set_tests_properties(unit.core_api_registry PROPERTIES
+                        LABELS "native;unit;api;security")
                 add_test(NAME unit.quic_build_defaults
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/packaging/test_quic_build.py)
@@ -1261,9 +1353,20 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         ${PROJECT_SOURCE_DIR}/tests/socks5/socks5_udp_integration.py
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR})
-                add_test(NAME integration.http_api
+                add_test(NAME integration.core-api
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/httpapi/http_api_integration.py
+                        --build-type=$<CONFIG>
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.http_api_no_gui
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/httpapi/no_gui_integration.py
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.http_api_no_api
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/httpapi/no_api_integration.py
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR})
                 add_test(NAME integration.webhook_need_more
@@ -1321,10 +1424,30 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         --source ${PROJECT_SOURCE_DIR} --setup-only)
                 set_tests_properties(integration.connection_start
                         PROPERTIES LABELS "native;integration;webhook" TIMEOUT 180)
-                add_test(NAME integration.libcli2_process
+                add_test(NAME integration.public_unix_cli
                         COMMAND ${Python3_EXECUTABLE}
-                        ${PROJECT_SOURCE_DIR}/tests/cli/libcli2_process_e2e.py
-                        $<TARGET_FILE:smithproxy> --source ${PROJECT_SOURCE_DIR})
+                        ${PROJECT_SOURCE_DIR}/tests/cli/public_unix_cli_integration.py
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.cli_run_as
+                        COMMAND bash ${PROJECT_SOURCE_DIR}/tests/cli/run_as.sh
+                        ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/cli/run_as.py
+                        $<TARGET_FILE:smithproxy> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.cli_run_as PROPERTIES
+                        LABELS "native;integration;security;cli" TIMEOUT 90
+                        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                add_test(NAME integration.systemd_shutdown
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/cli/systemd_shutdown.py
+                        $<TARGET_FILE:smithproxy> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.systemd_shutdown PROPERTIES
+                        LABELS "native;integration;systemd" TIMEOUT 90
+                        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+                add_test(NAME integration.admin_ssh_identity
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/cli/admin_ssh_identity_startup.py
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --native-archive ${SMITHPROXY_DEFAULT_CFTAR})
                 add_test(NAME integration.main_process
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/process/main_process_e2e.py
@@ -1336,6 +1459,13 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         ${PROJECT_SOURCE_DIR}/tests/process/cftar_schema_upgrade.py
                         $<TARGET_FILE:smithproxy>
                         --native-archive ${SMITHPROXY_DEFAULT_CFTAR})
+                add_test(NAME integration.admin_schema_upgrade
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/process/admin_schema_upgrade.py
+                        --smithproxy $<TARGET_FILE:smithproxy>
+                        --native-archive ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.admin_schema_upgrade
+                        PROPERTIES LABELS "native;integration;config;admin" TIMEOUT 60 RUN_SERIAL TRUE)
                 add_test(NAME integration.cftar_capture_schema_upgrade
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/process/cftar_schema_upgrade.py
@@ -1397,14 +1527,23 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tools/wireshark/test_spquic.py)
                 set_tests_properties(
-                        integration.httpconnect integration.starttls_socks integration.socks5_udp integration.http_api
-                        integration.libcli2_process integration.main_process integration.redirect integration.wireshark_spq1
+                        integration.httpconnect integration.starttls_socks integration.socks5_udp integration.core-api integration.http_api_no_gui integration.http_api_no_api
+                        integration.public_unix_cli integration.admin_ssh_identity integration.main_process integration.redirect integration.wireshark_spq1
                         PROPERTIES LABELS "native;integration")
                 set_tests_properties(unit.logging_concurrency PROPERTIES LABELS "native;unit" TIMEOUT 30)
-                set_tests_properties(stress.httpconnect PROPERTIES LABELS "native;integration;stress")
+                # This test already creates its own concurrent load and starts
+                # a full proxy instance. Keep unrelated process tests from
+                # perturbing its startup and shutdown timing.
+                set_tests_properties(stress.httpconnect PROPERTIES
+                        LABELS "native;integration;stress" RUN_SERIAL TRUE)
                 set_tests_properties(
-                        integration.httpconnect stress.httpconnect integration.starttls_socks integration.socks5_udp integration.http_api
-                        integration.libcli2_process integration.main_process integration.redirect PROPERTIES TIMEOUT 120)
+                        integration.httpconnect stress.httpconnect integration.starttls_socks integration.socks5_udp integration.core-api integration.http_api_no_gui integration.http_api_no_api
+                        integration.main_process integration.redirect PROPERTIES TIMEOUT 120)
+                set_tests_properties(integration.public_unix_cli PROPERTIES
+                        LABELS "native;integration;security;cli" TIMEOUT 45)
+                set_tests_properties(integration.admin_ssh_identity PROPERTIES
+                        LABELS "native;integration;security;cli;ssh" TIMEOUT 90
+                        RUN_SERIAL TRUE)
                 set_tests_properties(
                         unit.patch_runner_fuzz_areas unit.patch_runner_fuzz_seeds
                         unit.patch_runner_pplay unit.patch_runner_native_parallel
@@ -1489,11 +1628,13 @@ if(SMITHPROXY_FUZZING)
             -Wno-error=missing-template-arg-list-after-template-kw)
     smithproxy_fuzzer(http2_content_framing_fuzzer)
 
+    # Compile the parser sources directly so libFuzzer instruments the library code.
     add_executable(cfg_tar_fuzzer
-            src/service/cfgapi/cfg_tar.cpp
-            src/service/cfgapi/cfg_archive.cpp
-            tests/fuzz/service/cfg_tar_fuzzer.cpp)
-    target_link_libraries(cfg_tar_fuzzer LibArchive::LibArchive nlohmann_json::nlohmann_json)
+            tests/fuzz/service/cfg_tar_fuzzer.cpp
+            src/ext/libsxcftar/src/service/cfgapi/cfg_schema.cpp
+            src/ext/libsxcftar/src/service/cfgapi/cfg_tar.cpp
+            src/ext/libsxcftar/src/service/cfgapi/cfg_archive.cpp)
+    target_link_libraries(cfg_tar_fuzzer sxcftar::sxcftar LibArchive::LibArchive nlohmann_json::nlohmann_json)
     smithproxy_fuzzer(cfg_tar_fuzzer)
 endif()
 
@@ -1565,40 +1706,57 @@ endif()
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}")
 
 if (LIBCONFIGPP_FOUND)
-    target_link_libraries (smithproxy ${LIBCONFIGPP_LIBRARIES})
+    target_link_libraries (smithproxy sxcftar::sxcftar ${LIBCONFIGPP_LIBRARIES})
 endif (LIBCONFIGPP_FOUND)
 
 target_link_libraries (smithproxy crypt)
 target_link_libraries (smithproxy nlohmann_json::nlohmann_json)
 add_subdirectory(src/service/auth)
 target_link_libraries(smithproxy smithproxy_auth_client)
+target_sources(smithproxy PRIVATE
+        src/service/admin/administrator_authenticator.cpp
+        src/service/admin/auth_socket.cpp)
+if(TARGET sx_gtests)
+    target_sources(sx_gtests PRIVATE
+            src/service/admin/auth_socket.cpp
+            src/service/cli/auth_socket_client.cpp
+            tests/unit/service/cli/auth_socket_client_tests.cpp
+            tests/unit/service/admin/auth_socket_tests.cpp)
+endif()
 target_link_libraries (smithproxy curl)
 
 if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64"))
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxcftar sxnetworkd_client smithproxy_libcli smithproxy_qpack socle_lib pthread ssl crypto rt
+target_link_libraries(smithproxy sxnetworkd_client sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")
     target_compile_definitions(smithproxy PRIVATE USE_LIBSSH)
     target_sources(smithproxy PRIVATE
+            src/service/cli/auth_socket_client.cpp
+            src/service/cli/ssh_identity.cpp
+            src/service/cli/ssh_cli.cpp
             src/proxy/ssh/sshmitm.cpp
             src/proxy/ssh/sshstream.cpp)
     target_link_libraries(smithproxy LibSSH::LibSSH)
     if(TARGET sx_gtests)
+        target_compile_definitions(sx_gtests PRIVATE USE_LIBSSH)
         target_sources(sx_gtests PRIVATE
+                src/service/cli/ssh_cli.cpp
+                src/service/cli/ssh_identity.cpp
                 src/proxy/ssh/sshmitm.cpp
+                tests/unit/service/cli/ssh_identity_tests.cpp
                 tests/unit/proxy/ssh/sshmitm_test.cpp)
         target_link_libraries(sx_gtests LibSSH::LibSSH)
     endif()
 endif()
 
 if("${USE_LMHPP}" STREQUAL "Y")
-    target_link_libraries(smithproxy microhttpd)
+    target_link_libraries(smithproxy lmhpp::lmhpp)
     if(TARGET sx_gtests)
-        target_link_libraries(sx_gtests microhttpd)
+        target_link_libraries(sx_gtests lmhpp::lmhpp)
     endif()
 else()
     message(">> libmicrohttpd not used")
@@ -1651,4 +1809,32 @@ if(SMITHPROXY_ENABLE_NGTCP2)
             LABELS "native;integration;quic;ngtcp2" TIMEOUT 300
             RESOURCE_LOCK quic_runtime)
     endif()
+endif()
+
+# Opt-in integration test links the production configuration loader and writer.
+# Full service sources avoid replacing configuration behavior with test stubs.
+option(SMITHPROXY_SIGNATURE_ROUNDTRIP_TESTS "Build production signature persistence tests" OFF)
+if(SMITHPROXY_SIGNATURE_ROUNDTRIP_TESTS)
+    find_package(GTest REQUIRED)
+    get_target_property(signature_test_sources smithproxy SOURCES)
+    list(REMOVE_ITEM signature_test_sources src/main.cpp)
+    add_executable(sx_gtests_signature_roundtrip ${signature_test_sources}
+            tests/unit/service/cfgapi/signature_roundtrip_tests.cpp
+            tests/unit/inspect/pcre2_match_tests.cpp
+            tests/unit/inspect/signature_error_policy_tests.cpp)
+    add_dependencies(sx_gtests_signature_roundtrip smithproxy-status-version)
+    target_compile_definitions(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,COMPILE_DEFINITIONS>)
+    target_include_directories(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,INCLUDE_DIRECTORIES>)
+    target_link_libraries(sx_gtests_signature_roundtrip PRIVATE
+            $<TARGET_PROPERTY:smithproxy,LINK_LIBRARIES> GTest::gtest_main)
+    # Fault injection is confined to this test executable; production calls PCRE2 directly.
+    target_link_options(sx_gtests_signature_roundtrip PRIVATE
+            "-Wl,--wrap=pcre2_match_8"
+            "-Wl,--wrap=pcre2_match_data_create_from_pattern_8"
+            "-Wl,--wrap=pcre2_match_context_create_8")
+    add_test(NAME integration.signature_roundtrip COMMAND sx_gtests_signature_roundtrip)
+    set_tests_properties(integration.signature_roundtrip PROPERTIES
+            LABELS "native;integration;signatures" TIMEOUT 60)
 endif()

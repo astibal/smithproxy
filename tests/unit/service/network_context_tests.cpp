@@ -2,6 +2,7 @@
 #include <service/core/session_interfaces.hpp>
 #include <service/httpd/diag/diag_network.hpp>
 #include <service/network_context.hpp>
+#include <service/interface_roles.hpp>
 
 #include <gtest/gtest.h>
 
@@ -20,6 +21,47 @@
 #include <vector>
 
 namespace {
+
+TEST(InterfaceRoles, EditableTemplateAcceptsEitherSelectorAfterPopulation) {
+    libconfig::Config by_name;
+    auto& name_settings = by_name.getRoot().add("settings", libconfig::Setting::TypeGroup);
+    auto& name_list = name_settings.add("interfaces", libconfig::Setting::TypeList);
+    ASSERT_TRUE(sx::net::detail::add_interface_role_template(name_list));
+    name_list[0]["description"] = "LAN";
+    name_list[0]["match_type"] = "if_name";
+    name_list[0]["match"] = "lan0";
+    name_list[0]["role"] = "inside";
+
+    const auto name_rules = sx::net::parse_interface_roles(name_settings);
+    ASSERT_EQ(name_rules.size(), 1U);
+    EXPECT_EQ(name_rules.front().if_name, "lan0");
+    EXPECT_TRUE(name_rules.front().if_address.empty());
+
+    libconfig::Config by_address;
+    auto& address_settings = by_address.getRoot().add("settings", libconfig::Setting::TypeGroup);
+    auto& address_list = address_settings.add("interfaces", libconfig::Setting::TypeList);
+    ASSERT_TRUE(sx::net::detail::add_interface_role_template(address_list));
+    address_list[0]["match_type"] = "if_address";
+    address_list[0]["match"] = "192.0.2.0/24";
+    address_list[0]["role"] = "outside";
+
+    const auto address_rules = sx::net::parse_interface_roles(address_settings);
+    ASSERT_EQ(address_rules.size(), 1U);
+    EXPECT_EQ(address_rules.front().if_address, "192.0.2.0/24");
+    EXPECT_TRUE(address_rules.front().if_name.empty());
+}
+
+TEST(InterfaceRoles, EditableTemplateRemainsInactiveUntilPopulated) {
+    libconfig::Config config;
+    auto& settings = config.getRoot().add("settings", libconfig::Setting::TypeGroup);
+    auto& list = settings.add("interfaces", libconfig::Setting::TypeList);
+    ASSERT_TRUE(sx::net::detail::add_interface_role_template(list));
+    list[0]["role"] = "inside";
+
+    const auto rules = sx::net::parse_interface_roles(settings);
+    ASSERT_EQ(rules.size(), 1U);
+    EXPECT_FALSE(rules.front().active);
+}
 
 class NetlinkMessage {
 public:
@@ -257,9 +299,9 @@ TEST(NetworkRoles, EveryInterfaceHasExactlyOneAutomaticRole) {
 TEST(NetworkRoles, OrderedRulesMatchInterfaceAddressesAndRoundTrip) {
     libconfig::Config config;
     config.readString(R"(settings = { interfaces = (
-        { match = { if_name = "guest"; }; role = "Guest"; },
-        { match = { if_address = "10.20.0.0/16"; }; role = "Office"; },
-        { match = { if_address = "2001:db8::/32"; }; role = "V6"; }
+        { description = "guest port"; match_type = "if_name"; match = "guest"; role = "Guest"; },
+        { description = "office v4"; match_type = "if_address"; match = "10.20.0.0/16"; role = "Office"; },
+        { description = "office v6"; match_type = "if_address"; match = "2001:db8::/32"; role = "V6"; }
     ); };)");
     auto rules = sx::net::parse_interface_roles(config.lookup("settings"));
     sx::net::InterfaceSnapshot snapshot;
@@ -288,6 +330,9 @@ TEST(NetworkRoles, OrderedRulesMatchInterfaceAddressesAndRoundTrip) {
     ASSERT_EQ(again.size(), rules.size());
     for(std::size_t i=0; i<rules.size(); ++i) {
         EXPECT_EQ(again[i].role, rules[i].role);
+        EXPECT_EQ(again[i].description, rules[i].description);
+        EXPECT_EQ(again[i].match_type, rules[i].match_type);
+        EXPECT_EQ(again[i].match, rules[i].match);
         EXPECT_EQ(again[i].if_address, rules[i].if_address);
         EXPECT_EQ(again[i].if_name, rules[i].if_name);
     }
@@ -297,10 +342,9 @@ TEST(NetworkRoles, InvalidCandidateHasNoRuntimeSideEffects) {
     auto& context = sx::net::NetworkCtx::instance();
     const auto before = context.snapshot();
     for(const char* text : {
-        "interfaces = ({match={network=\"10.0.0.0/8\";};role=\"Bad\";});",
-        "interfaces = ({match={if_address=\"10.0.0.0/33\";};role=\"Bad\";});",
-        "interfaces = ({match={};role=\"Bad\";});",
-        "interfaces = ({match={if_name=\"x\";};role=\"\";});",
+        "interfaces = ({description=\"\";match_type=\"network\";match=\"10.0.0.0/8\";role=\"Bad\";});",
+        "interfaces = ({description=\"\";match_type=\"if_address\";match=\"10.0.0.0/33\";role=\"Bad\";});",
+        "interfaces = ({description=\"\";match_type=\"if_name\";match=1;role=\"Bad\";});",
         "interfaces = {};"}) {
         libconfig::Config config;
         config.readString(text);
@@ -309,6 +353,23 @@ TEST(NetworkRoles, InvalidCandidateHasNoRuntimeSideEffects) {
     }
     libconfig::Config omitted;
     EXPECT_TRUE(sx::net::parse_interface_roles(omitted.getRoot()).empty());
+}
+
+TEST(NetworkRoles, PreservesLegacyCombinedSelectorSemantics) {
+    libconfig::Config config;
+    config.readString(R"(settings = { interfaces = (
+        { match = { if_name = "uplink"; if_address = "192.0.2.0/24"; }; role = "Outside"; }
+    ); };)");
+
+    const auto rules = sx::net::parse_interface_roles(config.lookup("settings"));
+    ASSERT_EQ(rules.size(), 1U);
+    EXPECT_TRUE(rules.front().legacy_combined_match);
+
+    libconfig::Config copy;
+    auto& settings = copy.getRoot().add("settings", libconfig::Setting::TypeGroup);
+    sx::net::save_interface_roles(settings, rules);
+    EXPECT_TRUE(settings["interfaces"][0]["match"].exists("if_name"));
+    EXPECT_TRUE(settings["interfaces"][0]["match"].exists("if_address"));
 }
 
 
@@ -479,6 +540,7 @@ TEST(NetworkEvents, RoleConfigurationSinkCanReadStateAndFailuresAreContained) {
     sx::net::InterfaceRoleRule rule;
     rule.if_name = "event-test-interface";
     rule.role = "Test";
+    rule.active = true;
     EXPECT_NO_THROW(context.set_role_rules({rule}));
     EXPECT_EQ(events, 1);
     EXPECT_NO_THROW(context.set_role_rules({rule}));

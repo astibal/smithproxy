@@ -20,9 +20,10 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
+
+from admin_cli import AdminCli
 
 from aioquic.asyncio import QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
@@ -175,19 +176,19 @@ def wire_packets(capture):
               "quic.long.packet_type", "quic.scid")
     # The lab directories may be root-only; tshark drops privileges. Decode a
     # disposable readable copy under an isolated profile, as the capture suite does.
-    with tempfile.TemporaryDirectory(prefix="quic-wire-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="quic-wire-", dir="/var/tmp") as temporary:
         staging = Path(temporary)
-        staging.chmod(0o755)
+        account = None
+        if os.geteuid() == 0:
+            account = pwd.getpwnam("nobody")
+            os.chown(staging, account.pw_uid, account.pw_gid)
         staged = staging / "wire.pcap"
         shutil.copyfile(capture, staged)
-        staged.chmod(0o644)
         command = ["tshark", "-o", "tls.keylog_file:", "-r", str(staged),
                    "-Y", "udp", "-T", "fields", "-E", "occurrence=f"]
         for field in fields:
             command += ["-e", field]
-        if os.geteuid() == 0:
-            account = pwd.getpwnam("nobody")
-            os.chown(staging, account.pw_uid, account.pw_gid)
+        if account is not None:
             os.chown(staged, account.pw_uid, account.pw_gid)
             command = ["runuser", "-u", "nobody", "--", "env", f"HOME={staging}"] + command
         result = subprocess.run(command, text=True, capture_output=True)
@@ -235,10 +236,8 @@ def verify_wire(result):
 
 def read_cli():
     """Collect the worker counters from inside the proxy namespace."""
-    with socket.create_connection(("127.0.0.1", 50000), timeout=5) as connection:
-        connection.sendall(b"enable\r\ndiag proxy quic list\r\nquit\r\n")
-        while data := connection.recv(65536):
-            sys.stdout.buffer.write(data)
+    with AdminCli.from_environment() as cli:
+        print(cli.command("diag proxy quic list"), end="")
 
 
 def run_lab(args):

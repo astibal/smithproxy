@@ -406,12 +406,31 @@ std::pair<DNS_Response *, ssize_t> DNSFactory::recv_dns_response(
                 ret = resp;
             }
 
+            if(ret) {
+                ret->cached_packet = std::make_unique<buffer>();
+                ret->cached_packet->append(recv_buffer);
+            }
+
         } else {
             _deb("nothing in socket: %d", l);
         }
 
     } else {
         _dia("synchronous mode: timeout, or an error occurred.");
+    }
+
+    // Only a fully correlated response on our connected resolver socket can
+    // acquire routing provenance. Parsing traffic never grants this authority.
+    const bool correlated = ret && expected_id.has_value() &&
+        !expected_hostname.empty() && expected_type != UNKNOWN;
+    const bool resolvers_available = DNS::get().resolvers().count() != 0;
+    if(correlated && resolvers_available) {
+        auto endpoint = SockOps::peer_endpoint(send_socket);
+        const bool peer_matches = endpoint && DNS::get().resolvers().contains(*endpoint);
+        if(peer_matches) {
+            ret->resolver_endpoint_ = std::move(*endpoint);
+            ret->provenance_ = DNS_Response::Provenance::configured;
+        }
     }
 
     return { ret, l };
@@ -890,5 +909,59 @@ std::vector<std::unique_ptr<CidrAddress>> DNS_Packet::get_a_anwsers() const {
             ret.emplace_back(std::make_unique<CidrAddress>(address));
     }
 
+    return ret;
+}
+
+// returns sleep time for the next cleanup
+unsigned int DNS::cleanup() {
+
+    logan_lite log = logan_lite("com.dns.cleaner");
+
+    auto lc_ = std::scoped_lock(DNS::get_dns_lock());
+
+    int min_ttl = 300;
+    int processed = 0;
+    int removed = 0;
+
+    // Reporting entries expire independently and cannot postpone active refresh.
+    for(auto* current : {&DNS::get_dns_cache(), &DNS::get_routing_cache()}) {
+        auto& cache = *current;
+        auto cache_lock = std::scoped_lock(cache.getlock());
+
+        for(auto it = cache.cache().begin(); it != cache.cache().end(); ) {
+            processed++;
+
+            _deb("dns_cache_cleanup: %s", it->first.c_str());
+
+            auto ttl = it->second->ptr()->current_ttl().value_or(-1);
+            if(ttl < 0) {
+                _deb("dns_cache_cleanup:     ttl %d -- removing", ttl);
+                it = cache.erase(it);
+                removed++;
+            } else {
+                _deb("dns_cache_cleanup:     ttl %d -- keeping", ttl);
+
+                // find time to sleep for a next call
+                if( ttl < min_ttl) {
+                    min_ttl = ttl;
+                    _deb("dns_cache_cleanup:     ttl %d -- setting up new minttl", ttl);
+                }
+
+                ++it;
+            }
+        }
+    }
+
+    // cap max waiting time to ~5 minutes
+    if(min_ttl > 300) {
+        min_ttl = 300;
+    }
+
+    auto ret = 10 + min_ttl;
+
+
+    _dia("dns_cache_cleanup: processed %d entries, removed %d, next scan in %ds", processed, removed, ret);
+
+    // wait at least 10 seconds to next laundry
     return ret;
 }
