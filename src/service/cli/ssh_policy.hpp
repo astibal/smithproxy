@@ -26,7 +26,7 @@ inline bool printable_login(std::string_view value, std::size_t maximum) {
     return true;
 }
 
-// Owned by one tenant's SSH listener worker; no session accesses it concurrently.
+// Owned by one SSH listener worker; no session accesses it concurrently.
 class SshAdmission {
   public:
     static constexpr auto window = std::chrono::minutes(3);

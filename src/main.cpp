@@ -87,7 +87,7 @@
 #include <service/cli/local_console.hpp>
 #include <service/cfgapi/cfg_pack.hpp>
 #include <service/cfgapi/cfgapi.hpp>
-#include <utils/tenants.hpp>
+#include <service/cfgapi/cfg_paths.hpp>
 #include <service/daemon.hpp>
 #include <service/privileged_file.hpp>
 #include <service/network_context.hpp>
@@ -186,16 +186,13 @@ int drop_process_identity(const std::string& run_as) {
     return 0;
 }
 
-std::string cli_socket_path(const unsigned int tenant_index) {
+std::string cli_socket_path() {
     if(::geteuid() == 0) {
-        return sx::comm::cli::local_console_paths(tenant_index).cli_socket.string();
+        return sx::comm::cli::local_console_paths().cli_socket.string();
     }
 
     // Preserve the per-user fallback for directly unprivileged launches.
     const std::string prefix = "/tmp/smithproxy-cli-" + std::to_string(::geteuid());
-    if(tenant_index != 0U) {
-        return prefix + "-tenant-" + std::to_string(tenant_index) + ".sock";
-    }
     return prefix + ".sock";
 }
 
@@ -293,7 +290,7 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
     }
 
     local.unix_socket_path = public_socket.value_or(
-        cli_socket_path(config->tenant_index));
+        cli_socket_path());
     local.allowed_unix_uids = {0, identity->uid};
     local.unix_socket_owner = identity->uid;
     local.unix_socket_group = identity->gid;
@@ -304,17 +301,15 @@ int prepare_cli_transport(const std::optional<std::string>& external_path,
         return sx::comm::cli::start_internal_broker(std::move(local));
     }
 
-    // SSH has its own base port and tenant offset.
+    // SSH has its own base port.
     auto ssh = config->cli_ssh;
-    ssh.tenant_index = config->tenant_index;
     ssh.cli_socket_path = local.unix_socket_path;
     ssh.auth_socket_uid = identity->uid;
     ssh.auth_socket_path = admin_auth_socket.string();
 
-    const bool base_port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
-    const bool port_valid = base_port_valid && ssh.tenant_index <= 65535 - ssh.port_base;
+    const bool port_valid = ssh.port_base > 0 && ssh.port_base <= 65535;
     if(!port_valid) {
-        DaemonFactory::instance()->get_log().fat("invalid SSH CLI base port plus tenant offset");
+        DaemonFactory::instance()->get_log().fat("invalid SSH CLI base port");
         errno = EINVAL;
         return -1;
     }
@@ -353,7 +348,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
 
     // An override of only the auth endpoint must not leave the default
     // CLI directory missing. Never change permissions on a custom CLI parent.
-    const auto defaults = sx::comm::cli::local_console_paths(CfgFactory::get()->tenant_index);
+    const auto defaults = sx::comm::cli::local_console_paths();
     const bool uses_default_cli = ::geteuid() == 0 && !comm_cli && !public_cli_socket;
     const bool separate_directory = admin_auth_socket.parent_path() != defaults.cli_socket.parent_path();
     if(uses_default_cli && separate_directory &&
@@ -412,8 +407,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
                 ? "0.0.0.0" : sx::webserver::HttpSessions::bind_address);
         sx::comm::api::Profile profile{
             api_address,
-            static_cast<std::uint16_t>(sx::webserver::HttpSessions::api_port
-                                       + CfgFactory::get()->tenant_index),
+            static_cast<std::uint16_t>(sx::webserver::HttpSessions::api_port),
             sx::webserver::HttpSessions::allowed_ips,
             sx::webserver::HttpSessions::bind_interface
         };
@@ -491,8 +485,7 @@ void prepare_queue_logger(loglevel const& lev) {
     // create logging thread
     std::thread* log_thread  = create_log_writer();
     if(log_thread != nullptr) {
-        pthread_setname_np(log_thread->native_handle(),string_format("sxy_lwr_%d",
-                                                                     CfgFactory::get()->tenant_index).c_str());
+        pthread_setname_np(log_thread->native_handle(),"sxy_lwr");
     }
 
     Log::get()->level(lev);
@@ -646,110 +639,6 @@ void do_cleanup() {
     EVP_cleanup();
 }
 
-std::optional<sx::cfg::vec_tenants> load_tenant_config() {
-    std::string line;
-    std::ifstream cfg;
-
-    auto const& log = DaemonFactory::instance()->get_log();
-
-    cfg.open("/etc/smithproxy/smithproxy.tenants.cfg");
-
-    if(not cfg.is_open()) {
-        _war("cannot load tenant config");
-        return std::nullopt;
-    }
-
-    std::vector<sx::cfg::TenantConfig> to_ret;
-
-    while(getline(cfg, line)) {
-        sx::cfg::process_tenant_config_line(line, to_ret);
-    }
-
-    return to_ret;
-}
-
-bool prepare_tenanting(bool is_custom_file) {
-
-    auto const& log = DaemonFactory::instance()->get_log();
-
-    auto revert = [] {
-        CfgFactory::get()->tenant_name = "default";
-        CfgFactory::get()->tenant_index = 0;
-    };
-
-    auto this_daemon = DaemonFactory::instance();
-
-    if(not CfgFactory::get()->tenant_name.empty()) {
-
-        // let's resolve non-defaults
-
-        if(CfgFactory::get()->tenant_name != "default") {
-            auto ten_cfg = load_tenant_config();
-            if(not ten_cfg) {
-                _war("... tenant name not default, but cannot load tenant config - bailing");
-                std::cerr << "... tenant name not default, but cannot load tenant config - bailing" << std::endl;
-                revert();
-                return false;
-            }
-            else {
-                auto index = sx::cfg::find_tenant(ten_cfg.value(), CfgFactory::get()->tenant_name);
-                if(not index) {
-                    _war("... tenant name not default, but cannot find index tenant config - bailing");
-                    std::cerr << "... tenant name not default, but cannot find index tenant config - bailing" << std::endl;
-                    revert();
-                    return false;
-                }
-                else {
-                    CfgFactory::get()->tenant_index = index.value();
-                }
-            }
-        }
-        else {
-            _war("... default tenant name, index forced to 0");
-            CfgFactory::get()->tenant_index = 0;
-        }
-
-        _war("Tenant: '%s', index %d",
-             CfgFactory::get()->tenant_name.c_str(),
-             CfgFactory::get()->tenant_index);
-
-
-        // Explicit -c is authoritative, including names containing '%' and
-        // archives with no legacy sibling. Otherwise select the tenant before
-        // the common archive-first loader runs.
-        if(!is_custom_file) {
-            const auto tenant_cfg = "/etc/smithproxy/smithproxy." +
-                                    CfgFactory::get()->tenant_name + ".cfg";
-            const auto present = [](const std::string& path) {
-                struct stat state {};
-                // Dangling symlinks and inspection errors must not revive the
-                // default configuration instead of the selected tenant.
-                return ::lstat(path.c_str(), &state) == 0 || errno != ENOENT;
-            };
-            const bool tenant_source = present(tenant_cfg) ||
-                present(sx::cfg::CfgArchive::native_path_for(tenant_cfg));
-            const bool previously_migrated = present(tenant_cfg + ".old");
-            if(tenant_source || previously_migrated) {
-                CfgFactory::get()->config_file = tenant_cfg;
-                _war("Tenant config: %s", tenant_cfg.c_str());
-            } else {
-                _war("Tenant config: using shared default");
-            }
-        }
-
-        this_daemon->set_tenant("smithproxy", CfgFactory::get()->tenant_name);
-    }
-    else {
-        _war("Starting non-tenant configuration");
-        CfgFactory::get()->tenant_index = 0;
-        this_daemon->set_tenant("smithproxy", "default");
-    }
-
-    SmithProxy::instance().tenant_index(CfgFactory::get()->tenant_index);
-
-    return true;
-}
-
 bool raise_limits() {
 
     bool ret = false;
@@ -779,10 +668,6 @@ void print_help() {
 
     std::cerr << std::endl;
     std::cerr << "Smithproxy " << sx::status_build::smithproxy_version << " - copyleft astib@mag0.net" << std::endl;
-    std::cerr << std::endl;
-    std::cerr << "  Tenant settings (optional):" << std::endl;
-    std::cerr << std::endl;
-    std::cerr << "    --tenant-name :  name of the tenant" << std::endl;
     std::cerr << std::endl;
     std::cerr << "  Startup debugs (optional):" << std::endl;
     std::cerr << std::endl;
@@ -818,7 +703,6 @@ void print_help() {
     std::cerr << "  Notes:" << std::endl;
     std::cerr << std::endl;
     std::cerr << "    Without arguments, smithproxy starts with defaults in the foreground." << std::endl;
-    std::cerr << "    Tenants are completely optional and are not needed at all." << std::endl;
     std::cerr << std::endl;
     std::cerr << std::endl;
 }
@@ -897,9 +781,7 @@ int main(int argc, char *argv[]) {
                     {"cli-socket", required_argument, nullptr, option_cli_socket},
                     {"admin-recovery", no_argument, nullptr, option_admin_recovery},
 
-                    // multi-tenancy support: listening ports will be shifted by number 'i', while 't' controls logging, pidfile, etc.
-                    // both, or none of them have to be set
-                    {"tenant-index", required_argument, nullptr, 'i'},
+                    // Accept the existing default systemd and snap invocation.
                     {"tenant-name", required_argument, nullptr, 't'},
                     {"help", no_argument,nullptr, 'h'},
                     {nullptr, 0, nullptr, 0}
@@ -912,7 +794,6 @@ int main(int argc, char *argv[]) {
     auto const& log = this_daemon->get_log();
 
     CfgFactory::get()->config_file = "/etc/smithproxy/smithproxy.cfg";
-    bool is_custom_config_file = false;
     bool is_dup2cout = false;
     std::optional<std::string> command_line_run_as;
     std::optional<std::string> command_line_comm_gre;
@@ -922,6 +803,7 @@ int main(int argc, char *argv[]) {
     std::optional<std::string> command_line_comm_sift;
     std::optional<std::string> command_line_admin_auth_socket;
     std::optional<std::string> command_line_cli_socket;
+    bool explicit_config = false;
     bool admin_recovery_requested = false;
     std::size_t parsed_option_count = 0;
     std::size_t admin_recovery_option_count = 0;
@@ -941,9 +823,9 @@ int main(int argc, char *argv[]) {
                 break;
                 
             case 'c':
+                explicit_config = true;
                 ++admin_recovery_option_count;
                 CfgFactory::get()->config_file = std::string(optarg);
-                is_custom_config_file = true;
                 break;      
                 
             case 'o':
@@ -956,7 +838,10 @@ int main(int argc, char *argv[]) {
                 break;
 
             case 't':
-                CfgFactory::get()->tenant_name = std::string(optarg);
+                if(std::string_view(optarg) != "default") {
+                    std::cerr << "Named tenants are unsupported" << std::endl;
+                    return EXIT_FAILURE;
+                }
                 break;
 
             case 'h':
@@ -1094,13 +979,20 @@ int main(int argc, char *argv[]) {
         Log::get()->dup2_cout(true);
     }
 
-    // be ready for tenants, or for standalone execution
-    if (not prepare_tenanting(is_custom_config_file)) {
-        return EXIT_FAILURE;
+    if(!explicit_config) {
+        try {
+            const auto factory = CfgFactory::get();
+            factory->config_file = sx::cfg::paths::select(
+                "/etc/smithproxy", factory->config_file_check_only).string();
+        }
+        catch(const std::exception& error) {
+            std::cerr << "Cannot select default configuration: " << error.what() << std::endl;
+            return EXIT_FAILURE;
+        }
     }
+    this_daemon->pid_file = "/var/run/smithproxy.default.pid";
 
-    // Useful for unprivileged runs and process-level integration tests.  Tenant
-    // setup assigns its default pid file, so the explicit override belongs here.
+    // Apply the explicit PID override after the default path is assigned.
     if (const char* pid_file = std::getenv("SMITHPROXY_PID_FILE"); pid_file && *pid_file) {
         this_daemon->pid_file = pid_file;
     }
@@ -1137,7 +1029,7 @@ int main(int argc, char *argv[]) {
         };
 
         // A command-line CfgTar remains native and receives full validation.
-        // Every legacy path, including a custom or tenant path, owns a native
+        // Every legacy path, including a custom path, owns a native
         // sibling and therefore follows the same one-time migration entrance.
         if(selected_archive) {
             archive_paths.explicit_archive = selected_config;
@@ -1170,24 +1062,10 @@ int main(int argc, char *argv[]) {
         bool migrated_to_cftar = false;
         if(migrate_legacy && !CfgFactory::get()->config_file_check_only) {
             try {
-                auto migration_startup = sx::cfg::CfgArchive::startup_path_for(
-                    CfgFactory::get()->config_file);
-                const auto conventional_tenant_config = "/etc/smithproxy/smithproxy." +
-                    CfgFactory::get()->tenant_name + ".cfg";
-                if(CfgFactory::get()->config_file == conventional_tenant_config) {
-                    struct stat state {};
-                    const bool missing_tenant_startup =
-                        ::lstat(migration_startup.c_str(), &state) != 0 && errno == ENOENT;
-                    // Legacy sx_network used the shared startup script for
-                    // tenants. Carry it into their archive instead of an empty entry.
-                    if(missing_tenant_startup) {
-                        migration_startup = "/etc/smithproxy/smithproxy.startup.cfg";
-                    }
-                }
                 sx::cfg::CfgPack::Migration migration {
                     {
                         CfgFactory::get()->config_file,
-                        migration_startup,
+                        sx::cfg::CfgArchive::startup_path_for(CfgFactory::get()->config_file),
                         legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
                         {},
                         true,
@@ -1315,7 +1193,7 @@ int main(int argc, char *argv[]) {
     // Once the default native archive is authoritative, preserve the original
     // /etc layout exactly once and remove its individual files. A failed or
     // interrupted cleanup is retried on the next start against the immutable
-    // memento; explicit tenant and custom configuration paths are untouched.
+    // memento; custom configuration paths are untouched.
     if(CONFIG_LOADED && !CfgFactory::get()->config_file_check_only &&
        CfgFactory::get()->using_native_archive() &&
        CfgFactory::get()->config_file == "/etc/smithproxy/smithproxy.cftar") {
@@ -1370,9 +1248,9 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
     
-    if(!CfgFactory::get()->apply_tenant_config()) {
-        _fat("Failed to apply tenant specific configuration!");
-        std::cerr << "Failed to apply tenant specific configuration!"  << std::endl;
+    if(!CfgFactory::get()->normalize_listener_ports()) {
+        _fat("Invalid listener port configuration");
+        std::cerr << "Invalid listener port configuration" << std::endl;
 
         CfgFactory::get()->cleanup();
         return EXIT_FAILURE;
@@ -1497,8 +1375,7 @@ int main(int argc, char *argv[]) {
     const auto run_as = resolve_run_as(command_line_run_as);
     const auto admin_auth_socket = std::filesystem::path(
         command_line_admin_auth_socket.value_or(
-            sx::auth::admin_auth_socket_path(
-                CfgFactory::get()->tenant_index).string()));
+            sx::auth::admin_auth_socket_path().string()));
     if(command_line_comm_webhook
        && CfgFactory::get()->settings_webhook.sift
        && !command_line_comm_sift) {

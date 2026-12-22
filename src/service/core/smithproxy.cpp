@@ -118,7 +118,7 @@ void SmithProxy::create_log_writer_thread() {
     log_thread  = std::shared_ptr<std::thread>(create_log_writer());
 
     if(log_thread) {
-        pthread_setname_np( log_thread->native_handle(), string_format("sxy_lwr_%d", tenant_index()).c_str());
+        pthread_setname_np( log_thread->native_handle(), "sxy_lwr");
     }
 }
 
@@ -136,7 +136,7 @@ void SmithProxy::create_dns_thread() {
     dns_thread = std::shared_ptr<std::thread>(create_dns_updater());
     if(dns_thread) {
         pthread_setname_np( dns_thread->native_handle(),
-                            string_format("sxy_dns_%d",tenant_index()).c_str());
+                            "sxy_dns");
     }
 }
 
@@ -150,12 +150,12 @@ void SmithProxy::create_api_thread() {
         return;
     }
     api_thread = std::shared_ptr<std::thread>(sx::webserver::create_httpd_thread(
-        sx::webserver::HttpSessions::api_port + tenant_index(),
+        sx::webserver::HttpSessions::api_port,
         listener,
         CfgFactory::get()->gui_enabled));
     if(api_thread) {
         pthread_setname_np( api_thread->native_handle(),
-                            string_format("sxy_api_%d",tenant_index()).c_str());
+                            "sxy_api");
     }
 #endif
 }
@@ -242,15 +242,14 @@ void SmithProxy::launch_tproxy_listeners() {
             threads.push_back(std::move(thread));
         }
     };
-    const auto tenant = CfgFactory::get()->tenant_index;
-    launch(plain_proxies, plain_threads, string_format("sxy_tcp_%d", tenant));
-    launch(ssl_proxies, ssl_threads, string_format("sxy_tls_%d", tenant));
-    launch(udp_proxies, udp_threads, string_format("sxy_udp_%d", tenant));
+    launch(plain_proxies, plain_threads, "sxy_tcp");
+    launch(ssl_proxies, ssl_threads, "sxy_tls");
+    launch(udp_proxies, udp_threads, "sxy_udp");
     for (auto& service : quic_services) {
         auto* service_ptr = service.get();
         auto thread = std::make_shared<std::thread>([service_ptr]() { service_ptr->run(); });
         pthread_setname_np(thread->native_handle(),
-            string_format("q%d_%d_%zu", tenant, service->address_family() == AF_INET ? 4 : 6,
+            string_format("sx_qc_%d_%zu", service->address_family() == AF_INET ? 4 : 6,
                           service->worker_index()).c_str());
         quic_threads.push_back(std::move(thread));
     }
@@ -340,21 +339,19 @@ void drain_live(Proxies& proxies, Threads& threads) {
 }
 
 void SmithProxy::launch_socks_listeners() {
-    const auto tenant = CfgFactory::get()->tenant_index;
-    launch_live(socks_proxies, socks_threads, string_format("sxy_skx_%d", tenant));
-    launch_live(socks_udp_proxies, socks_udp_threads, string_format("sxy_sku_%d", tenant));
+    launch_live(socks_proxies, socks_threads, "sxy_skx");
+    launch_live(socks_udp_proxies, socks_udp_threads, "sxy_sku");
 }
 
 void SmithProxy::launch_http_connect_listeners() {
     launch_live(http_connect_proxies, http_connect_threads,
-                string_format("sxy_hcx_%d", CfgFactory::get()->tenant_index));
+                "sxy_hcx");
 }
 
 void SmithProxy::launch_redirect_listeners() {
-    const auto tenant = CfgFactory::get()->tenant_index;
-    launch_live(redir_plain_proxies, redir_plain_threads, string_format("sxy_rtcp_%d", tenant));
-    launch_live(redir_ssl_proxies, redir_ssl_threads, string_format("sxy_rtls_%d", tenant));
-    launch_live(redir_udp_proxies, redir_udp_threads, string_format("sxy_rudp_%d", tenant));
+    launch_live(redir_plain_proxies, redir_plain_threads, "sxy_rtcp");
+    launch_live(redir_ssl_proxies, redir_ssl_threads, "sxy_rtls");
+    launch_live(redir_udp_proxies, redir_udp_threads, "sxy_rudp");
 }
 
 void SmithProxy::stop_socks_listeners() {
@@ -626,19 +623,19 @@ void SmithProxy::run() {
 
     CRYPTO_set_mem_functions( mempool_alloc, mempool_realloc, mempool_free);
 
-    std::string friendly_thread_name_tcp = string_format("sxy_tcp_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_udp = string_format("sxy_udp_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_tls = string_format("sxy_tls_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_dls = string_format("sxy_dls_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_skx = string_format("sxy_skx_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_sku = string_format("sxy_sku_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_hcx = string_format("sxy_hcx_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_cli = string_format("sxy_cli_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_own = string_format("sxy_own_%d",CfgFactory::get()->tenant_index);
+    std::string friendly_thread_name_tcp = "sxy_tcp";
+    std::string friendly_thread_name_udp = "sxy_udp";
+    std::string friendly_thread_name_tls = "sxy_tls";
+    std::string friendly_thread_name_dls = "sxy_dls";
+    std::string friendly_thread_name_skx = "sxy_skx";
+    std::string friendly_thread_name_sku = "sxy_sku";
+    std::string friendly_thread_name_hcx = "sxy_hcx";
+    std::string friendly_thread_name_cli = "sxy_cli";
+    std::string friendly_thread_name_own = "sxy_own";
 
-    std::string friendly_thread_name_redir_tcp = string_format("sxy_rdt_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_redir_ssl = string_format("sxy_rds_%d",CfgFactory::get()->tenant_index);
-    std::string friendly_thread_name_redir_udp = string_format("sxy_rdu_%d",CfgFactory::get()->tenant_index);
+    std::string friendly_thread_name_redir_tcp = "sxy_rdt";
+    std::string friendly_thread_name_redir_ssl = "sxy_rds";
+    std::string friendly_thread_name_redir_udp = "sxy_rdu";
 
 
     if(not state_load()) {
@@ -694,7 +691,7 @@ void SmithProxy::run() {
             auto* service_ptr = service.get();
             auto thread = std::make_shared<std::thread>([service_ptr]() { service_ptr->run(); });
             pthread_setname_np(thread->native_handle(),
-                string_format("q%d_%d_%zu", CfgFactory::get()->tenant_index,
+                string_format("sx_qc_%d_%zu",
                               service->address_family() == AF_INET ? 4 : 6,
                               service->worker_index()).c_str());
             quic_threads.push_back(std::move(thread));
@@ -896,16 +893,14 @@ void SmithProxy::run() {
 bool SmithProxy::state_save() const {
 
     std::string state_dir;
-    std::string tenant_name = "default";
 
     {
         auto fac = CfgFactory::get();
         auto lc_ = std::scoped_lock(fac->lock());
         state_dir = fac->capture_local.dir;
-        tenant_name = fac->tenant_name;
     }
 
-    auto nbr_file = string_format("%s/nbr-%s.json", state_dir.c_str(), tenant_name.c_str());
+    auto nbr_file = state_dir + "/nbr-default.json";
 
     return state_save_neighbors(nbr_file);
 }
@@ -927,16 +922,14 @@ bool SmithProxy::state_save_neighbors(std::string const& fnm) const {
 
 bool SmithProxy::state_load() {
     std::string state_dir;
-    std::string tenant_name = "default";
 
     {
         auto fac = CfgFactory::get();
         auto lc_ = std::scoped_lock(fac->lock());
         state_dir = fac->capture_local.dir;
-        tenant_name = fac->tenant_name;
     }
 
-    auto nbr_file = string_format("%s/nbr-%s.json", state_dir.c_str(), tenant_name.c_str());
+    auto nbr_file = state_dir + "/nbr-default.json";
     bool nbr_loaded = state_load_neighbors(nbr_file);
 
     if(nbr_loaded) {
@@ -1269,7 +1262,7 @@ bool SmithProxy::apply_config_hooks(bool reload) {
 
                 if(! CfgFactory::get()->log_file.empty()) {
 
-                    CfgFactory::get()->log_file = string_format(CfgFactory::get()->log_file.c_str(), CfgFactory::get()->tenant_name.c_str());
+                    CfgFactory::get()->log_file = string_format(CfgFactory::get()->log_file.c_str(), "default");
                     // prepare custom crashlog file
                     std::string crlog = CfgFactory::get()->log_file + ".crashlog.log";
                     this_daemon->set_crashlog(crlog.c_str());
@@ -1302,7 +1295,7 @@ bool SmithProxy::apply_config_hooks(bool reload) {
                 if(! CfgFactory::get()->sslkeylog_file.empty()) {
 
                     CfgFactory::get()->sslkeylog_file = string_format(CfgFactory::get()->sslkeylog_file.c_str(),
-                                                                     CfgFactory::get()->tenant_name.c_str());
+                                                                     "default");
 
                     auto* o = new std::ofstream(CfgFactory::get()->sslkeylog_file.c_str(),std::ios::app);
                     chmod(CfgFactory::get()->sslkeylog_file.c_str(), 0600);

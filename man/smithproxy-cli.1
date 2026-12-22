@@ -4,7 +4,6 @@ smithproxy-cli \- authenticated local Smithproxy administrator console
 .SH SYNOPSIS
 .B smithproxy-cli
 .RB [ --user " USER" ]
-.RB [ --tenant " INDEX" ]
 .RB [ --auth-socket " PATH" ]
 .RB [ --cli-socket " PATH" ]
 .SH DESCRIPTION
@@ -21,10 +20,6 @@ They cannot be supplied on the command line or through environment variables.
 .BR -u " USER, " --user " USER"
 Use the named Smithproxy administrator.  Without this option the utility asks
 for the administrator name on the controlling terminal.
-.TP
-.BR -t " INDEX, " --tenant " INDEX"
-Use the tenant-specific authentication and CLI sockets.  The default is tenant
-index zero.
 .TP
 .BR --auth-socket " PATH"
 Override the Core-owned administrator authentication socket path.
@@ -47,9 +42,3 @@ Default Core-owned authentication socket.
 .TP
 .I /run/smithproxy/cli.sock
 Default protected CLI socket.
-.TP
-.I /run/smithproxy/tenant-N/admin-auth.sock
-Tenant-specific authentication socket.
-.TP
-.I /run/smithproxy/tenant-N/cli.sock
-Tenant-specific protected CLI socket.

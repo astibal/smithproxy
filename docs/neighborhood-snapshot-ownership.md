@@ -22,7 +22,7 @@ not copied; use ordinary Unix permissions for these snapshots.
 
 ## Deployment and remediation
 
-Prefer provisioning `nbr-<tenant>.json` with the service's user and group, and
+Prefer provisioning `nbr-default.json` with the service's user and group, and
 ensure that the service can create and rename files in the parent directory.
 For a standard installation using user/group `sx`, an administrator can use:
 
@@ -31,7 +31,7 @@ chown sx:sx /var/smithproxy/data/nbr-default.json
 chmod 0664 /var/smithproxy/data/nbr-default.json
 ```
 
-Check the actual configured data directory and tenant first. Do not recursively
+Check the actual configured data directory first. Do not recursively
 change ownership of unrelated data. Metadata remediation also works with the
 old binary and need not truncate or rewrite the snapshot. Confirm a subsequent
 save succeeds, advances the snapshot, and produces valid JSON before restarting;

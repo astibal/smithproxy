@@ -98,6 +98,20 @@ def test_symlink_rejected(build: Path, root: Path) -> None:
     assert target.read_text() == "target sentinel\n"
 
 
+def test_default_instance(build: Path, root: Path) -> None:
+    """Installing over a historical instance must not seed a competing archive."""
+    for suffix in ("cftar", "cfg", "cfg.old"):
+        stage = root / suffix
+        directory = config_dir(stage)
+        original = directory / f"smithproxy.default.{suffix}"
+        original.write_bytes(b"existing default instance")
+
+        install(build, stage)
+
+        assert original.read_bytes() == b"existing default instance"
+        assert not (directory / "smithproxy.cftar").exists()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, required=True)
@@ -109,6 +123,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="smithproxy-cftar-install-") as temporary:
         root = Path(temporary)
         test_fresh_install(build, cftar, root / "fresh")
+        test_default_instance(build, root / "default")
         test_legacy_upgrade(build, root / "legacy")
         test_native_upgrade(build, root / "native")
         test_symlink_rejected(build, root / "symlink")

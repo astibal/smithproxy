@@ -23,7 +23,6 @@ struct SshConfig {
 
     std::string listen_address = "127.0.0.1";
     unsigned port_base = 2200;
-    unsigned tenant_index = 0;
     std::string bind_interface;
     std::string auth_socket_path;
     uid_t auth_socket_uid = ::geteuid();
@@ -35,7 +34,7 @@ struct SshConfig {
     std::size_t max_sessions_per_ip = 8;
 };
 
-// One instance serves one tenant. The caller owns the worker and stop flag.
+// The caller owns the worker and stop flag.
 // Returns only after all sessions and the listener have been closed.
 int run_ssh_listener(const SshConfig& config, const std::string& comm_path,
                      const std::atomic<bool>& stop, stream::SharedStats* stats = nullptr);

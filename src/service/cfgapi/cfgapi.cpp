@@ -5383,33 +5383,20 @@ void CfgFactory::log_version() {
 #endif
 }
 
-int CfgFactoryBase::apply_tenant_index(std::string& what, unsigned int const& idx) const {
-    _deb("apply_index: what=%s idx=%d", what.c_str(), idx);
-    auto const port = cfgapi_detail::offset_transport_port(what, idx);
-    if(!port) {
-        _err("cannot apply tenant index %u to transport port '%s'", idx, what.c_str());
-        return -1;
+// Validate and normalize all listener ports before opening sockets.
+bool CfgFactory::normalize_listener_ports() {
+    for(auto* value : {&listen_tcp_port, &listen_tls_port, &listen_dtls_port,
+                       &listen_quic_port, &listen_udp_port, &listen_socks_port,
+                       &listen_http_connect_port}) {
+        const auto port = cfgapi_detail::parse_transport_port(*value);
+
+        if(!port) {
+            _err("invalid listener port '%s'", value->c_str());
+            return false;
+        }
+        *value = std::to_string(*port);
     }
-    what = std::to_string(*port);
-
-    return 0;
-}
-
-
-bool CfgFactory::apply_tenant_config () {
-    int ret = 0;
-
-    if(not tenant_name.empty()) {
-        ret += apply_tenant_index(listen_tcp_port, tenant_index);
-        ret += apply_tenant_index(listen_tls_port, tenant_index);
-        ret += apply_tenant_index(listen_dtls_port, tenant_index);
-        ret += apply_tenant_index(listen_quic_port, tenant_index);
-        ret += apply_tenant_index(listen_udp_port, tenant_index);
-        ret += apply_tenant_index(listen_socks_port, tenant_index);
-        ret += apply_tenant_index(listen_http_connect_port, tenant_index);
-    }
-
-    return (ret == 0);
+    return true;
 }
 
 
@@ -7626,7 +7613,7 @@ bool CfgFactory::save_config() const {
         // A reload failure must not misreport the already completed save as failed.
         if(archive_storage_.available() && cfg_root().exists("networking")) {
             try {
-                std::string endpoint = sx::networkd::tenant_control_socket(tenant_name);
+                std::string endpoint = sx::networkd::tenant_control_socket("default");
                 cfg_root()["networking"].lookupValue("control_socket", endpoint);
                 sx::networkd::client networkd(endpoint);
                 if(!networkd.reload()) {

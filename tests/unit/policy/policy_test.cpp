@@ -224,18 +224,6 @@ TEST(ProfileTlsTest, ReplacementRedirectFailsClosedWithoutAConnection) {
         std::shared_ptr<ProfileTls>{}, &connection));
 }
 
-TEST(ProfileTlsTest, TenantPortOffsetCannotChangeTheTransportDomain) {
-    EXPECT_EQ(cfgapi_detail::offset_transport_port("0", 0), 0);
-    EXPECT_EQ(cfgapi_detail::offset_transport_port("443", 7), 450);
-    EXPECT_EQ(cfgapi_detail::offset_transport_port("65534", 1), 65535);
-
-    EXPECT_FALSE(cfgapi_detail::offset_transport_port("65535", 1));
-    EXPECT_FALSE(cfgapi_detail::offset_transport_port("65534", 2));
-    EXPECT_FALSE(cfgapi_detail::offset_transport_port("443suffix", 1));
-    EXPECT_FALSE(cfgapi_detail::offset_transport_port("-1", 1));
-    EXPECT_FALSE(cfgapi_detail::offset_transport_port("1", 65535));
-}
-
 TEST(ProfileTlsTest, ApplyingAnEmptyProfileRetiresThePreviousSniBypassFilter) {
     auto active = std::make_shared<std::vector<std::string>>(
         std::initializer_list<std::string>{"*.legacy.example"});

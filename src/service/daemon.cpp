@@ -63,10 +63,6 @@
 
 #endif
 
-void DaemonFactory::set_tenant(const std::string& name, const std::string& tenant_id) {
-    pid_file = string_format("/var/run/%s.%s.pid", name.c_str(), tenant_id.c_str());
-}
-
 // return 0 if returning as master, 1 if slave and ok, otherwise negative
 int DaemonFactory::daemonize () {
 

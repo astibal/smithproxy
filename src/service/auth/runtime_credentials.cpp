@@ -26,11 +26,8 @@ std::chrono::system_clock::time_point modified_time(const struct stat& metadata)
     return std::chrono::system_clock::from_time_t(metadata.st_mtime);
 }
 
-std::filesystem::path tenant_runtime_path(
-    const unsigned int tenant_index, const std::string_view filename) {
+std::filesystem::path runtime_path(const std::string_view filename) {
     auto directory = std::filesystem::path("/run/smithproxy");
-    if(tenant_index != 0U)
-        directory /= "tenant-" + std::to_string(tenant_index);
     return directory / filename;
 }
 
@@ -38,27 +35,23 @@ std::filesystem::path tenant_runtime_path(
 
 namespace sx::auth {
 
-GuiRuntimeCredentialPolicy default_gui_runtime_credentials(const unsigned int tenant_index) {
+GuiRuntimeCredentialPolicy default_gui_runtime_credentials() {
     GuiRuntimeCredentialPolicy policy;
     policy.management_api.enabled = true;
-    policy.management_api.current_path = tenant_runtime_path(
-        tenant_index, "gui-api.key");
-    policy.management_api.previous_path = tenant_runtime_path(
-        tenant_index, "gui-api.previous.key");
+    policy.management_api.current_path = runtime_path("gui-api.key");
+    policy.management_api.previous_path = runtime_path("gui-api.previous.key");
     policy.gateway.enabled = false;
-    policy.gateway.current_path = tenant_runtime_path(
-        tenant_index, "gui-gateway.key");
-    policy.gateway.previous_path = tenant_runtime_path(
-        tenant_index, "gui-gateway.previous.key");
+    policy.gateway.current_path = runtime_path("gui-gateway.key");
+    policy.gateway.previous_path = runtime_path("gui-gateway.previous.key");
     return policy;
 }
 
 GuiRuntimeCredentialPolicy parse_gui_runtime_credentials(
-    const std::string_view source, const unsigned int tenant_index) {
-    auto policy = default_gui_runtime_credentials(tenant_index);
+    const std::string_view source) {
+    auto policy = default_gui_runtime_credentials();
     if(source.empty()) return policy;
 
-    // Parsing starts from secure tenant-aware defaults. Supplied values refine
+    // Parsing starts from secure defaults. Supplied values refine
     // policy and paths but never carry credential material themselves.
     libconfig::Config document;
     document.readString(std::string(source));

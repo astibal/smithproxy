@@ -21,11 +21,8 @@
 #include <unistd.h>
 
 namespace sx::auth {
-std::filesystem::path admin_auth_socket_path(const unsigned int tenant_index) {
+std::filesystem::path admin_auth_socket_path() {
     auto directory = std::filesystem::path("/run/smithproxy");
-    if(tenant_index != 0U) {
-        directory /= "tenant-" + std::to_string(tenant_index);
-    }
     return directory / "admin-auth.sock";
 }
 
@@ -142,18 +139,17 @@ void apply_environment_overrides(ExternalAuthenticationPolicy& policy) {
 ExternalAuthenticationPolicy load_policy(
     const std::optional<std::filesystem::path>& admin_socket_path) {
     // GUI owns runtime API credential policy. The administrator socket uses
-    // its explicit process override or the tenant-aware runtime path.
-    const auto tenant_index = CfgFactory::get()->tenant_index;
+    // its explicit process override or the runtime path.
     ExternalAuthenticationPolicy policy;
-    policy.runtime_credentials = default_gui_runtime_credentials(tenant_index);
+    policy.runtime_credentials = default_gui_runtime_credentials();
     policy.admin_socket_path = admin_socket_path.value_or(
-        admin_auth_socket_path(tenant_index));
+        admin_auth_socket_path());
     if(CfgFactory::get()->using_native_archive()) {
         try {
             const auto gui_config = CfgFactory::get()->archive_config("gui.cfg");
             if(gui_config) {
                 policy.runtime_credentials =
-                    parse_gui_runtime_credentials(*gui_config, tenant_index);
+                    parse_gui_runtime_credentials(*gui_config);
             }
         }
         catch(const std::exception& error) {
@@ -308,7 +304,7 @@ ExternalAuthenticationDiagnostics external_authentication_diagnostics() {
     if(provider) return provider->diagnostics();
 
     ExternalAuthenticationDiagnostics result;
-    result.socket_path = admin_auth_socket_path(CfgFactory::get()->tenant_index);
+    result.socket_path = admin_auth_socket_path();
     return result;
 }
 

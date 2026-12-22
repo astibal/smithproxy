@@ -25,8 +25,8 @@ struct ExternalAuthenticationDiagnostics {
     RuntimeCredentialDiagnostics gateway;
 };
 
-// Return the tenant-aware local endpoint shared by Core and the SSH frontend.
-std::filesystem::path admin_auth_socket_path(unsigned int tenant_index);
+// Return the local endpoint shared by Core and the SSH frontend.
+std::filesystem::path admin_auth_socket_path();
 
 // Create and secure the endpoint directory for the identity that will own the
 // Core process after privilege separation.

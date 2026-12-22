@@ -25,14 +25,6 @@ inline std::optional<unsigned short> parse_transport_port(
     return static_cast<unsigned short>(value);
 }
 
-inline std::optional<unsigned short> offset_transport_port(
-        std::string_view text, unsigned int offset) noexcept {
-    auto const base = parse_transport_port(text);
-    if(!base || offset > 65535U - static_cast<unsigned int>(*base))
-        return std::nullopt;
-    return static_cast<unsigned short>(static_cast<unsigned int>(*base) + offset);
-}
-
 inline bool replacement_redirect_port_matches(
         std::string_view text,
         std::set<int> const* configured_ports = nullptr) noexcept {

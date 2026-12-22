@@ -41,8 +41,7 @@ struct CliGlobals {
     static std::string create_hostname() {
         char hostname[64]{};
         gethostname(hostname, sizeof(hostname) - 1);
-        const auto tenant = "." + CfgFactory::get()->tenant_name;
-        return hostname + (tenant == ".default" ? std::string{} : tenant);
+        return hostname;
     }
     static const std::string& hostname() {
         static const std::string value = create_hostname();

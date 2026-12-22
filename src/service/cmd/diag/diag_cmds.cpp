@@ -1423,7 +1423,7 @@ int cli_diag_sys_ssh_status(DiagCli* cli, const char* command,
     const auto config = CfgFactory::get();
     const auto broker_pid = sx::comm::cli::internal_broker_pid();
     const auto broker_stats = sx::comm::cli::stats();
-    const auto effective_port = config->cli_ssh.port_base + config->tenant_index;
+    const auto effective_port = config->cli_ssh.port_base;
 
     bool host_key_present = false;
     bool host_key_valid = false;

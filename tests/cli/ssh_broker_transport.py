@@ -30,7 +30,7 @@ def free_port(address="127.0.0.1"):
 
 
 class Lab:
-    def __init__(self, key_type="ed25519", tenant=0, default_port=False, address="127.0.0.1",
+    def __init__(self, key_type="ed25519", default_port=False, address="127.0.0.1",
                  ssh_interface=None, omit_key=False):
         self.tmp = tempfile.TemporaryDirectory(prefix='ssh-cli-test-')
         self.path = Path(self.tmp.name)
@@ -86,9 +86,9 @@ class Lab:
         self.auth_thread.start()
         self.front_thread.start()
         self.address = address
-        self.ssh = 2200 + tenant if default_port else free_port(address)
+        self.ssh = 2200 if default_port else free_port(address)
         self.log = open(self.path / 'log', 'w+')
-        args = [BROKER, '--comm-cli', str(self.path / 'core'), '--tenant-index', str(tenant),
+        args = [BROKER, '--comm-cli', str(self.path / 'core'),
                 '--config', str(archive), '--ssh-auth-socket', str(self.path / 'auth'),
                 '--ssh-cli-socket', str(self.path / 'front')]
         if address != '127.0.0.1':
@@ -96,7 +96,7 @@ class Lab:
         if ssh_interface is not None:
             args += ['--ssh-bind-interface', ssh_interface]
         if not default_port:
-            args += ['--ssh-port', str(self.ssh-tenant)]
+            args += ['--ssh-port', str(self.ssh)]
         self.process = subprocess.Popen(args, stdout=self.log, stderr=self.log)
 
     def accept_auth(self):
@@ -535,8 +535,8 @@ class SshBrokerTests(unittest.TestCase):
             finally:
                 thread.join(5)
 
-    def test_tenant_port_and_independent_channels(self):
-        lab = self.lab(tenant=3)
+    def test_configured_port_and_independent_channels(self):
+        lab = self.lab()
         lab.ready()
         with lab.connect() as first, lab.connect() as second:
             a, b = lab.shell(first), lab.shell(second)
@@ -547,19 +547,19 @@ class SshBrokerTests(unittest.TestCase):
             self.assertEqual(b.recv_exit_status(), 0)
             self.assertIn(b'SCCL\x02\x01\0\0', lab.headers)
 
-    def test_default_port_and_next_tenant_coexist(self):
-        for port in (2200, 2201):
-            with socket.socket() as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    probe.bind(('127.0.0.1', port))
-                except OSError:
-                    self.skipTest(f'port {port} is occupied by another listener')
+    def test_default_port_and_custom_port_coexist(self):
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(('127.0.0.1', 2200))
+            except OSError:
+                self.skipTest('port 2200 is occupied by another listener')
         first = self.lab(default_port=True)
-        second = self.lab(default_port=True, tenant=1)
+        second = self.lab()
         first.ready()
         second.ready()
-        self.assertEqual((first.ssh, second.ssh), (2200, 2201))
+        self.assertEqual(first.ssh, 2200)
+        self.assertNotEqual(first.ssh, second.ssh)
         for lab in (first, second):
             with lab.connect() as transport:
                 channel = lab.shell(transport)

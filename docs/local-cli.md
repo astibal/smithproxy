@@ -7,7 +7,6 @@ only admits the process to the sockets; it does not grant administrator access.
 
 ```sh
 smithproxy-cli --user alice
-smithproxy-cli --tenant 2 --user alice
 smithproxy-cli \
   --auth-socket /srv/example/state/admin-auth.sock \
   --cli-socket /srv/example/state/smithproxy-cli.sock
@@ -23,10 +22,10 @@ termination signal.
 
 The client needs read/write access to both of these mode-`0660` Unix sockets:
 
-| tenant | authentication | CLI ingress |
-| --- | --- | --- |
-| 0 | `/run/smithproxy/admin-auth.sock` | `/run/smithproxy/cli.sock` |
-| N | `/run/smithproxy/tenant-N/admin-auth.sock` | `/run/smithproxy/tenant-N/cli.sock` |
+| authentication | CLI ingress |
+| --- | --- |
+| `/run/smithproxy/admin-auth.sock` | `/run/smithproxy/cli.sock` |
+
 
 Both paths can be selected explicitly for isolated or virtualized instances:
 
@@ -41,7 +40,7 @@ smithproxy-cli \
 ```
 
 An explicit path overrides only that endpoint. Any endpoint without an override
-continues to use its tenant-aware default.
+continues to use its default.
 
 With `smithproxy --run-as USER`, both sockets are owned by that account and its
 primary group. Add approved operator accounts to that deployment-controlled

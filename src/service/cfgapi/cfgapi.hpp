@@ -111,14 +111,10 @@ public:
     logan_lite& log = log::config();
 
     std::string config_file;
-    unsigned int tenant_index = 0;
-    std::string tenant_name = "default";
 
     loglevel internal_init_level = INF;
     loglevel cli_init_level = NON;
 
-    virtual bool apply_tenant_config() = 0;
-    int  apply_tenant_index(std::string& what, unsigned int const& idx) const;
 };
 
 struct SignatureTree;
@@ -609,7 +605,7 @@ public:
     std::optional<std::string> archive_config(std::string_view path);
 
     // Report whether the active source is the native archive rather than an
-    // explicitly selected legacy source used during migration or tenant startup.
+    // explicitly selected legacy source used during migration.
     bool using_native_archive() const;
 
     // Serialize the active native archive exactly as it would be persisted.
@@ -680,7 +676,7 @@ public:
     std::shared_ptr<ProfileScript> lookup_prof_script (const char *name);
     std::shared_ptr<ProfileRouting> lookup_prof_routing (const char *name);
 
-    bool apply_tenant_config() override;
+    bool normalize_listener_ports();
 
     bool upgrade_and_save();
     bool upgrade_schema(int upgrade_to_num);

@@ -55,8 +55,7 @@ Core owns the management and gateway credential files after bootstrap. It:
 
 Management credentials are enabled by default. Gateway credentials are
 disabled by default and use the same implementation with an independent path
-and policy. Default runtime paths are isolated below `tenant-N` for non-primary
-tenants; explicitly configured paths remain authoritative.
+and policy. Default runtime paths are under `/run/smithproxy`. Explicit paths remain authoritative.
 
 ## Administrator lifecycle and recovery
 
@@ -91,8 +90,7 @@ managed-admin/PAM ordering and throttling as HTTP login, bounds message size
 and receive/send time, never returns or logs passwords, and fails closed.
 
 The fixed path is `/run/smithproxy/admin-auth.sock`, with mode `0660` inside
-the Core-owned runtime directory. Non-primary tenants use
-`/run/smithproxy/tenant-N/admin-auth.sock`. The path is deliberately not
+the Core-owned runtime directory. The path is deliberately not
 configurable: Core and its local SSH consumer must resolve the same transport
 without another mutable startup input.
 

@@ -102,11 +102,6 @@ SMITHPROXY_CFTAR_CMD="${SMITHPROXY_CFTAR_CMD:-/usr/bin/smithproxy-cftar}"
 SMITHPROXY_CONFIG_DIR="${SMITHPROXY_ETC_DIR}"
 SMITHPROXY_NATIVE_DIR=""
 
-tenant_table="${SMITHPROXY_ETC_DIR}/smithproxy.tenants.cfg"
-tenant_id="default"
-tenant_index="0"
-tenant_range="0.0.0.0/0"
-tenant_range6="::/0"
 
 
 LOGFILE="${SMITHPROXY_NETWORK_LOG:-/var/log/smithproxy/startup.log}"
@@ -135,13 +130,17 @@ function network_watch_log {
 # The temporary directory is private and exists only for this script process.
 function prepare_config_source {
     local legacy="${SMITHPROXY_ETC_DIR}/smithproxy.cfg"
-    local tenant_legacy="${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cfg"
-    local tenant_archive="${SMITHPROXY_ETC_DIR}/smithproxy.${tenant_id}.cftar"
-    if [[ -e "${tenant_legacy}" || -L "${tenant_legacy}" ||
-          -e "${tenant_archive}" || -L "${tenant_archive}" ||
-          -e "${tenant_legacy}.old" || -L "${tenant_legacy}.old" ]]; then
-        legacy="${tenant_legacy}"
-    fi
+    # Networking starts before the core normalizes historical filenames.
+    # A canonical source (even a broken link or retirement marker) wins.
+    local base
+    for base in "${SMITHPROXY_ETC_DIR}"/smithproxy{,.default}; do
+        if [[ -e "$base.cftar" || -L "$base.cftar" ||
+              -e "$base.cfg" || -L "$base.cfg" ||
+              -e "$base.cfg.old" || -L "$base.cfg.old" ]]; then
+            legacy="$base.cfg"
+            break
+        fi
+    done
     local archive="${legacy%.cfg}.cftar"
     SX_CFG="${legacy}"
     SX_STARTUP="${legacy%.cfg}.startup.cfg"
@@ -192,37 +191,12 @@ function cleanup_config_source {
 
 trap cleanup_config_source EXIT
 
-function tenant_apply {
-
+function prepare_network {
     ACTION=$1
 
-    if [[ "$2" != "" ]]; then
-        tenant_id="$2"
-    fi
-
-
-    # set tenant source IP ranges
-    if [[ "$tenant_id" != "0" && "$tenant_id" != "default" ]]; then
-        if [[ ! -f "${tenant_table}" ]]; then
-            logit "ERROR: Tenant table file not found."
-            exit 1
-        else
-            L=`cat ${tenant_table} | grep -v "^#" | grep ";$tenant_id;"`
-            if [[ ${L}  == "" ]]; then
-                logit "ERROR: Tenant '$tenant_id' not found in the table."
-                exit 1;
-            fi
-
-            tenant_index=`echo ${L} | awk -F\; '{ print $1 }'`
-            tenant_range=`echo ${L} | awk -F\; '{ print $3 }'`
-            tenant_range6=`echo ${L} | awk -F\; '{ print $4 }'`
-
-            if [[ "$tenant_id" != "" && "$tenant_range" != "" && "$tenant_index" != "" ]]; then
-                logit "Tenant: $tenant_id with index $tenant_index ipv4 '$tenant_range' ipv6 '$tenant_range6'"
-            else
-                logit "ERROR: configuration error in tenant table, tenant $tenant_id"
-            fi
-        fi
+    if [[ -n "$2" && "$2" != "default" && "$2" != "0" ]]; then
+        logit "ERROR: Named tenants are unsupported"
+        exit 1
     fi
 
     prepare_config_source
@@ -292,19 +266,14 @@ function setup_tproxy {
         return
     fi
 
-    SMITH_CHAIN_NAME="SX.${tenant_id}"
-    DIVERT_CHAIN_NAME="DX.${tenant_id}"
-
-    SMITH_TCP_TPROXY=`expr ${SMITH_TCP_TPROXY} + ${tenant_index}`
-    SMITH_UDP_TPROXY=`expr ${SMITH_UDP_TPROXY} + ${tenant_index}`
-    SMITH_TLS_TPROXY=`expr ${SMITH_TLS_TPROXY} + ${tenant_index}`
-    SMITH_DTLS_TPROXY=`expr ${SMITH_DTLS_TPROXY} + ${tenant_index}`
+    SMITH_CHAIN_NAME="SX.default"
+    DIVERT_CHAIN_NAME="DX.default"
 
 
     case "$1" in
     start)
 
-        logit "Smithproxy iptables chains setup script - start tenant: $tenant_id"
+        logit "Smithproxy iptables chains setup script - start"
         logit
 
         logit "Preparing chain ${SMITH_CHAIN_NAME} capturing traffic on ${SMITH_INTERFACE}"
@@ -480,24 +449,21 @@ function setup_tproxy {
         done;
 
         logit "Applying chains $DIVERT_CHAIN_NAME and $SMITH_CHAIN_NAME into mangle prerouting"
-        iptables -t mangle -A PREROUTING -s ${tenant_range} -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
-        iptables -t mangle -A PREROUTING -s ${tenant_range} -p udp -m socket -j ${DIVERT_CHAIN_NAME}
-        iptables -t mangle -A PREROUTING -d ${tenant_range} -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
-        iptables -t mangle -A PREROUTING -d ${tenant_range} -p udp -m socket -j ${DIVERT_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -s 0.0.0.0/0 -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -s 0.0.0.0/0 -p udp -m socket -j ${DIVERT_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -d 0.0.0.0/0 -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -d 0.0.0.0/0 -p udp -m socket -j ${DIVERT_CHAIN_NAME}
 
-        iptables -t mangle -A PREROUTING -s ${tenant_range} -j ${SMITH_CHAIN_NAME}
-        iptables -t mangle -A PREROUTING -d ${tenant_range} -j ${SMITH_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -s 0.0.0.0/0 -j ${SMITH_CHAIN_NAME}
+        iptables -t mangle -A PREROUTING -d 0.0.0.0/0 -j ${SMITH_CHAIN_NAME}
 
 
-        if [[ "$tenant_range6" != "" ]]; then
-            ip6tables -t mangle -A PREROUTING -s ${tenant_range6} -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
-            ip6tables -t mangle -A PREROUTING -s ${tenant_range6} -p udp -m socket -j ${DIVERT_CHAIN_NAME}
-            ip6tables -t mangle -A PREROUTING -d ${tenant_range6} -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
-            ip6tables -t mangle -A PREROUTING -d ${tenant_range6} -p udp -m socket -j ${DIVERT_CHAIN_NAME}
-
-            ip6tables -t mangle -A PREROUTING -s ${tenant_range6} -j ${SMITH_CHAIN_NAME}
-            ip6tables -t mangle -A PREROUTING -d ${tenant_range6} -j ${SMITH_CHAIN_NAME}
-        fi
+        ip6tables -t mangle -A PREROUTING -s ::/0 -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
+        ip6tables -t mangle -A PREROUTING -s ::/0 -p udp -m socket -j ${DIVERT_CHAIN_NAME}
+        ip6tables -t mangle -A PREROUTING -d ::/0 -p tcp -m socket -j ${DIVERT_CHAIN_NAME}
+        ip6tables -t mangle -A PREROUTING -d ::/0 -p udp -m socket -j ${DIVERT_CHAIN_NAME}
+        ip6tables -t mangle -A PREROUTING -s ::/0 -j ${SMITH_CHAIN_NAME}
+        ip6tables -t mangle -A PREROUTING -d ::/0 -j ${SMITH_CHAIN_NAME}
 
         logit " done"
         logit
@@ -578,7 +544,7 @@ function setup_tproxy {
         ;;
 
     *)
-        logit "setup_tproxy: $0 {start|stop} [tenant ID]"
+        logit "setup_tproxy: $0 {start|stop} [default]"
         exit 1
         ;;
     esac
@@ -587,7 +553,7 @@ function setup_tproxy {
 
 function setup_redirect {
 
-    SMITH_CHAIN_NAME="SX.rdr.${tenant_id}"
+    SMITH_CHAIN_NAME="SX.rdr.default"
 
     IPT_CHECK=`iptables -nvL 2>&1`
     IPT_RET=$?
@@ -794,12 +760,10 @@ function network_check {
     fi
 
     if [[ ${SMITH_RUN_TRANSPARENT} -gt 0 ]]; then
-        SMITH_CHAIN_NAME="SX.${tenant_id}"
-        DIVERT_CHAIN_NAME="DX.${tenant_id}"
-        network_check_family "${IPTABLES_CMD}" ipv4 "${tenant_range}"
-        if [[ -n "${tenant_range6}" ]]; then
-            network_check_family "${IP6TABLES_CMD}" ipv6 "${tenant_range6}"
-        fi
+        SMITH_CHAIN_NAME="SX.default"
+        DIVERT_CHAIN_NAME="DX.default"
+        network_check_family "${IPTABLES_CMD}" ipv4 "0.0.0.0/0"
+        network_check_family "${IP6TABLES_CMD}" ipv6 "::/0"
 
         network_check_sysctl net.ipv4.ip_forward 1
         network_check_sysctl net.ipv4.ip_nonlocal_bind 1
@@ -808,7 +772,7 @@ function network_check {
     fi
 
     if [[ ${SMITH_RUN_REDIRECT} -gt 0 ]]; then
-        SMITH_CHAIN_NAME="SX.rdr.${tenant_id}"
+        SMITH_CHAIN_NAME="SX.rdr.default"
         if ! "${IPTABLES_CMD}" -w 5 -t nat -S "${SMITH_CHAIN_NAME}" \
                 >/dev/null 2>&1; then
             network_check_failure "missing ipv4 redirect chain ${SMITH_CHAIN_NAME}"
@@ -833,8 +797,7 @@ function network_watch {
     status=$?
     digest=$(printf '%s\n%s' "${status}" "${output}" | cksum | awk '{ print $1 }')
 
-    local safe_tenant=${tenant_id//[^A-Za-z0-9_.-]/_}
-    local state_file="${SMITHPROXY_RUN_DIR}/sx-network-${safe_tenant}.state"
+    local state_file="${SMITHPROXY_RUN_DIR}/sx-network-default.state"
     install -d -m 0700 "${SMITHPROXY_RUN_DIR}"
 
     if [[ -f "${state_file}" ]]; then
@@ -844,12 +807,12 @@ function network_watch {
 
     if [[ "${previous}" != "${status} ${digest}" ]]; then
         if [[ ${status} -ne 0 ]]; then
-            network_watch_log "sx_network state drift detected for tenant ${tenant_id}"
+            network_watch_log "sx_network state drift detected"
             while IFS= read -r line; do
                 [[ -n "${line}" ]] && network_watch_log "  ${line}"
             done <<<"${output}"
         elif [[ "${previous_status}" == "1" ]]; then
-            network_watch_log "sx_network state recovered for tenant ${tenant_id}"
+            network_watch_log "sx_network state recovered"
         fi
     else
         return 0
@@ -877,7 +840,7 @@ case "$1" in
     check|watch) NETWORK_DIAGNOSTIC_QUIET=1 ;;
 esac
 
-tenant_apply $1 $2
+prepare_network "$1" "${2:-}"
 
 
 # #### DON'T modify anything below, unless you really know what you are doing ####
@@ -909,7 +872,7 @@ case "$1" in
 
     check)
       if network_check; then
-          echo "sx_network state is healthy for tenant ${tenant_id}"
+          echo "sx_network state is healthy"
       else
           exit 1
       fi
@@ -920,7 +883,7 @@ case "$1" in
       ;;
 
   *)
-    logit "Usage: $0 {start|stop|bypass|unbypass|check|watch} [tenant ID]"
+    logit "Usage: $0 {start|stop|bypass|unbypass|check|watch} [default]"
     exit 1
     ;;
 esac

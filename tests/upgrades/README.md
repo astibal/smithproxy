@@ -72,21 +72,3 @@ This is not a power-loss or storage-controller durability test. SIGKILL tests
 process failure after completed activation, not every individual instruction in
 migration. It also does not exercise package-manager scripts or production
 traffic load. Keep the full P8 gate separate.
-
-## Tenant upgrade matrix
-
-`tenant_upgrade_matrix.py` compares a legacy baseline without the tenant hotfix
-against the candidate, then exercises default/tenant migration order, concurrent
-starts, shared certificates and templates, distinct tenant credentials, repeated
-starts, tenant-local saves, and staged installation of both legacy and native
-layouts. Only the baseline uses the historical plaintext test client; candidate
-and staged-install runs use `smithproxy-cli`.
-It uses private user/network/PID/mount namespaces. Firewall commands are recorded
-by stubs; real proxy processes forward SOCKS traffic. It does not run systemd or a
-distribution package manager.
-
-Pass `--build`, `--baseline` (directory containing the baseline `smithproxy` and
-`smithproxy.startup.sh`), and a fresh `--output` directory. Optional
-`--legacy-config` accepts a configuration saved by an older release; `--only`
-selects one named scenario. The baseline should differ only by the hotfix, and
-both binaries must use compatible dependencies.

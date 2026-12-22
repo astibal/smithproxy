@@ -465,8 +465,6 @@ add_executable(smithproxy
         src/utils/str.cpp
         src/utils/mem.hpp
         src/utils/mem.cpp
-        src/utils/tenants.hpp
-        src/utils/tenants.cpp
 
         socle/common/mempool/malloc_allocator.hpp
 
@@ -685,7 +683,6 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/policy/profile_routing_test.cpp
                 tests/unit/policy/profile_types_test.cpp
 
-                src/utils/tenants.cpp
                 tests/unit/base/test_misc.cpp
 
                 tests/unit/proxy/multiflow/fake_tests.cpp

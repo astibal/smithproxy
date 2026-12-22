@@ -1,5 +1,5 @@
 [Unit]
-Description=Check Smithproxy Networking - tenant %i
+Description=Check Smithproxy Networking - %i
 After=sx-network@%i.service
 
 [Service]
