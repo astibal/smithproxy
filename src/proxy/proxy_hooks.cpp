@@ -10,6 +10,7 @@
 #include <proxy/httpconnect/httpconnectreply.hpp>
 #include <proxy/directional_content.hpp>
 #include <service/http/webhooks.hpp>
+#include <service/event_log.hpp>
 #include <service/http/jsonize.hpp>
 #include <socle/common/base64.hpp>
 
@@ -18,6 +19,12 @@
 using namespace socle;
 
 namespace sx::proxy {
+
+static const logan_lite& hooks_log() {
+
+    static const logan_lite logger{"proxy.hooks"};
+    return logger;
+}
 
 using HttpApplication = sx::engine::http::app_HttpRequest;
 
@@ -559,8 +566,13 @@ bool ProxyHooks::start_reply(MitmProxy& proxy, const StartReplyArgs& args) {
         args.reply->response.first, args.reply->response.second);
     proxy.webhook_control_->apply(result.body);
 
+    auto& log = hooks_log();
+    const auto http = args.reply->response.first;
+
     switch(result.action) {
         case setup_action::accept: {
+            _deb("connection=%s hook=connection-start http=%ld decision=accept",
+                 proxy.to_connection_ID().c_str(), http);
             // Older receivers may use strict content control without knowing
             // this newer synchronous lifecycle contract. Require version 1.
             const auto control = result.body.find("control");
@@ -602,14 +614,20 @@ bool ProxyHooks::start_reply(MitmProxy& proxy, const StartReplyArgs& args) {
             return true;
         }
         case setup_action::drop:
+            _deb("connection=%s hook=connection-start http=%ld decision=drop",
+                 proxy.to_connection_ID().c_str(), http);
             proxy.state().dead(true);
             return true;
         case setup_action::not_interested:
+            _deb("connection=%s hook=connection-start http=%ld decision=not-interested",
+                 proxy.to_connection_ID().c_str(), http);
             // Strict mode requires continued content delivery.
             if(proxy.webhook_control_->strict()) return false;
             proxy.webhook_content_wanted_ = false;
             return true;
         case setup_action::invalid:
+            _deb("connection=%s hook=connection-start http=%ld decision=invalid",
+                 proxy.to_connection_ID().c_str(), http);
             return false;
     }
     return false;
@@ -639,9 +657,14 @@ bool ProxyHooks::start(MitmProxy& proxy, const StartArgs&) {
                 valid_reply = start_reply(proxy, reply_args);
             });
         if (delivery.synchronous && !valid_reply) {
+            const bool strict = proxy.webhook_control_->strict();
+
+            if (strict) proxy.state().dead(true);
             _war("synchronous connection-start: missing or invalid setup reply (%s)",
-                 proxy.webhook_control_->strict() ? "fail-closed" : "fail-open");
-            if (proxy.webhook_control_->strict()) proxy.state().dead(true);
+                 strict ? "fail-closed" : "fail-open");
+            sx::event_log::write(WAR, "connection-start hook did not return valid setup",
+                                 "connection=" + proxy.to_connection_ID() +
+                                     (strict ? " effect=close mode=strict" : " effect=continue mode=regular"));
         }
     }
     sx::http::webhooks::send_sift_action(
@@ -774,8 +797,12 @@ sx::auth::Result ProxyHooks::authentication(const baseHostCX& client,
         });
 
     // Even a valid acceptance cannot override rejected/unavailable AAA.
-    if(args.baseline.status != sx::auth::Status::accepted) return args.baseline;
-    return observed;
+    const auto& final_result = args.baseline.status == sx::auth::Status::accepted ? observed : args.baseline;
+
+    auto& log = hooks_log();
+    _deb("exchange=%s hook=proxy-authentication baseline=%s final=%d",
+         id.c_str(), status.c_str(), static_cast<int>(final_result.status));
+    return final_result;
 }
 
 
@@ -1215,7 +1242,11 @@ void ProxyHooks::content_action(MitmProxy& proxy, const ContentActionArgs& args)
     if(!body.contains("action")) return;
 
     const auto& action = body["action"];
+    const auto& hooks = hooks_log();
+    const char* source = input.sift ? "sift" : "webhook";
+
     if(action == "drop") {
+        xdeb(hooks)("connection=%s source=%s effect=close", proxy.to_connection_ID().c_str(), source);
         proxy.state().dead(true);
         return;
     }
@@ -1233,6 +1264,7 @@ void ProxyHooks::content_action(MitmProxy& proxy, const ContentActionArgs& args)
     const bool changes_stream = action == "replace" || action == "discard" ||
         action == "need-more" || body.contains("content");
     if(changes_stream && (input.sift || (!proxy.webhook_rewrite_allowed_ && !same_size_replace))) {
+        xdeb(hooks)("connection=%s source=%s effect=rewrite-denied", proxy.to_connection_ID().c_str(), source);
         _err("content mutation requires setup rewrite permission or a same-size replace");
         proxy.state().dead(true);
         return;
@@ -1240,12 +1272,15 @@ void ProxyHooks::content_action(MitmProxy& proxy, const ContentActionArgs& args)
 
     if(input.regular_webhook && action == "not-interested" && !proxy.webhook_control_->strict()) {
         proxy.webhook_content_wanted_ = false;
+        xdeb(hooks)("connection=%s source=%s effect=disable-content", proxy.to_connection_ID().c_str(), source);
         _dia("webhook content: peer declined future content for this connection");
         return;
     }
     if(action == "discard" || (input.regular_webhook && action == "need-more")) {
         // need-more consumes this chunk too, but keeps future callbacks enabled.
         // The receiver may return the accumulated bytes in a later replacement.
+        xdeb(hooks)("connection=%s source=%s effect=%s bytes=%zu", proxy.to_connection_ID().c_str(),
+                    source, action == "need-more" ? "need-more" : "discard", static_cast<std::size_t>(data.size()));
         data.size(0);
         exchange.modified = true;
         if(action == "need-more")
@@ -1261,9 +1296,11 @@ void ProxyHooks::content_action(MitmProxy& proxy, const ContentActionArgs& args)
     _dia("webhook content-replace: received %dB of replacement data", decoded.size());
     {
         auto& log = proxy.log_content_dump;
-        _deb("webhook content-replace: replacement: %s\r\n",
+        _dum("webhook content-replace: replacement: %s\r\n",
              hex_dump((unsigned char*)decoded.data(), decoded.size(), 4, 0, true).c_str());
     }
+    xdeb(hooks)("connection=%s source=%s effect=replace before=%zu after=%zu",
+                proxy.to_connection_ID().c_str(), source, static_cast<std::size_t>(data.size()), decoded.size());
     data.assign(decoded.data(), decoded.size());
     exchange.modified = true;
 }

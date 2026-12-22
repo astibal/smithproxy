@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include <resources/default_templates.hpp>
 #include <service/helper_log.hpp>
 /*
@@ -1569,7 +1570,14 @@ int main(int argc, char *argv[]) {
 
     auto& network_context = sx::net::NetworkCtx::instance();
     network_context.set_event_sink([](bool warning, const std::string& message) {
-        Log::get()->events().insert(warning ? WAR : INF, "NetworkCtx: %s", message.c_str());
+        constexpr std::string_view retry = "synchronization failed; retrying: ";
+
+        if (warning && std::string_view(message).substr(0, retry.size()) == retry) {
+            sx::event_log::write(WAR, "NetworkCtx: synchronization failed; retrying",
+                                 std::string_view(message).substr(retry.size()));
+        } else {
+            sx::event_log::write(warning ? WAR : INF, "NetworkCtx: " + message);
+        }
     });
     if(network_context.start()) {
         const auto interfaces = network_context.snapshot();

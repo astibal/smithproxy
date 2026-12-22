@@ -70,7 +70,7 @@ const char* DNSFactory::dns_record_type_str(int a) {
 
 unsigned int DNSFactory::skip_qname(const unsigned char* ptr, unsigned long maxlen, std::string* str_storage) const {
     if(ptr == nullptr || maxlen == 0) return 0;
-    _deb("skip_qname:\r\n%s",hex_dump(ptr, static_cast<int>(maxlen), 4, 0, true).c_str());
+    _dum("skip_qname:\r\n%s",hex_dump(ptr, static_cast<int>(maxlen), 4, 0, true).c_str());
 
     unsigned int pos = 0;
     while(pos < maxlen) {
@@ -486,7 +486,7 @@ std::optional<size_t> DNS_Packet::load(const buffer *src) {
             _dia("DNS_Packet::load: processing [0x%x] Q: %d, A: %d, AU: %d, AD: %d  (buffer length=%d)", id_,
                  questions_,
                  answers_, authorities_, additionals_, src->size());
-            _deb("DNS Packet dump:\r\n%s", hex_dump(src->data(), src->size(), 4, 0, true).c_str());
+            _dum("DNS Packet dump:\r\n%s", hex_dump(src->data(), src->size(), 4, 0, true).c_str());
 
             unsigned int mem_counter = DNS_HEADER_SZ;
 

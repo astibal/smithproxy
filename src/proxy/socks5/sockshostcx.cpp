@@ -1164,6 +1164,9 @@ std::size_t socksServerCX::process_socks_reply_v5() {
     }
 
 reply_ready:
+    _deb("SOCKS5 phase=reply-queued command=%u status=%u request_error=%d",
+         static_cast<unsigned>(req_cmd), static_cast<unsigned>(response[1]),
+         static_cast<int>(socks_error_));
     writebuf()->append(response.data(), cur_data_ptr);
     state_ = socks5_state::REQRES_SENT;
 
@@ -1287,8 +1290,10 @@ void ExplicitProxyCX::pre_write() {
     if(state_ == socks5_state::HELLO_SENT) {
         // HELLO_SENT is retained for terminal method/authentication
         // failures. Close after the response has actually left the buffer.
-        if(writebuf()->empty())
+        if(writebuf()->empty()) {
+            _deb("explicit proxy phase=terminal-reply-flushed effect=close");
             error(true);
+        }
     }
     else if(state_ == socks5_state::REQRES_SENT ) {
         if(writebuf()->empty()) {
@@ -1298,6 +1303,8 @@ void ExplicitProxyCX::pre_write() {
             auto const* socks = dynamic_cast<socksServerCX const*>(this);
             bool const udp_association = socks != nullptr &&
                 socks->request_command() == socks5_cmd::UDP_ASSOCIATE;
+            _deb("explicit proxy phase=reply-flushed result=%s",
+                 udp_association ? "udp-association" : "stream-handoff");
             waiting_for_peercom(!udp_association);
             state(socks5_state::HANDOFF);
             if(udp_association)

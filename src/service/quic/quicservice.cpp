@@ -813,7 +813,8 @@ bool listener_service::accept_connections() {
         // Refuse excess work before allocating session/proxy state.
         if (sessions_.size() >= limits_.max_sessions) {
             ++session_limit_rejections_;
-            log().war("session rejected: listener limit %zu reached", limits_.max_sessions);
+            report_capacity(worker_index_, "sessions", session_capacity_report_.add(1),
+                            sessions_.size(), limits_.max_sessions);
             if (auto binding = dispatcher_bindings_.find(connection->handle_native());
                 binding != dispatcher_bindings_.end()) {
                 pending_captures_.erase(binding->second.association);
@@ -1163,7 +1164,10 @@ void listener_service::progress_active(
     // counter without counting an old rejection more than once.
     auto const rejected = value.proxy->limit_rejections();
     if (rejected > value.reported_stream_limit_rejections) {
-        stream_limit_rejections_ += rejected - value.reported_stream_limit_rejections;
+        const auto delta = rejected - value.reported_stream_limit_rejections;
+        stream_limit_rejections_ += delta;
+        report_capacity(worker_index_, "streams-per-session", stream_capacity_report_.add(delta),
+                        value.proxy->pair_count(), limits_.max_streams_per_session);
         value.reported_stream_limit_rejections = rejected;
     }
 
@@ -1789,8 +1793,8 @@ int listener_service::prepare_verified_certificate(SSL* downstream) {
     }
     if (certificate_jobs_.size() >= limits_.max_certificate_jobs) {
         ++certificate_job_limit_rejections_;
-        log().war("certificate job rejected: listener limit %zu reached",
-                  limits_.max_certificate_jobs);
+        report_capacity(worker_index_, "certificate-jobs", certificate_capacity_report_.add(1),
+                        certificate_jobs_.size(), limits_.max_certificate_jobs);
         return 0;
     }
     logging::mitm().deb("starting certificate job sni='%s' peer=%s target=%s",

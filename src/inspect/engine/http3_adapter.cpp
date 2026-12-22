@@ -233,6 +233,8 @@ std::unique_ptr<EngineCtx> fork_context(EngineCtx const& source) {
          original.history.size(), original.history_bytes);
 
     if (!original.replayable) {
+        _deb("ctx=%p phase=fork reason=qpack-history-limit effect=fork-unavailable",
+             static_cast<void const*>(&source));
         throw std::runtime_error("HTTP/3 fork unavailable: QPACK replay history limit exceeded");
     }
 
@@ -322,7 +324,7 @@ void publish_connection_status(EngineCtx& ctx, ProtocolInput const& input) {
     // once, before publishing the resulting metadata for each affected stream.
     if (status == "invalid") {
         auto const& log = log::http3;
-        _war("ctx=%p sender=%s connection decode=invalid",
+        _war("ctx=%p sender=%s connection decode=invalid effect=connection-inspection-invalid",
              static_cast<void*>(&ctx), input.sender == E::Client ? "client" : "server");
     }
 
@@ -466,9 +468,10 @@ public:
             // invalid means inspection failed and must be visible without debug.
             const bool invalid = snapshot["flow.http3.decode"].value("state", "") == "invalid";
             log.log(invalid ? WAR : DEB, log.topic(),
-                    "ctx=%p sender=%s stream=%llu decode=%s",
+                    "ctx=%p sender=%s stream=%llu effect=%s decode=%s",
                     static_cast<void*>(&ctx), endpoint,
-                    static_cast<unsigned long long>(input.stream->id), current_status.c_str());
+                    static_cast<unsigned long long>(input.stream->id),
+                    invalid ? "stream-inspection-invalid" : "metadata-updated", current_status.c_str());
             publish(ctx, input, input.stream->id, side(input.sender), "decode-status");
         }
 

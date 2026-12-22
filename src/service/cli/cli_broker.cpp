@@ -1,6 +1,7 @@
 #include <service/cli/ssh_handoff.hpp>
 #include <service/cli/cli_broker.hpp>
 #include <utils/crypto.hpp>
+#include <service/helper_debug.hpp>
 
 #include <algorithm>
 #include <array>
@@ -424,6 +425,7 @@ class SharedStats {
     std::atomic<std::uint64_t> accepted{0};
     std::atomic<std::uint64_t> rejected{0};
     std::atomic<std::uint64_t> core_connect_errors{0};
+    std::atomic<std::uint64_t> capacity_rejected{0};
     std::atomic<std::uint64_t> active{0};
     std::atomic<std::uint64_t> peak_active{0};
     std::atomic<std::uint64_t> completed{0};
@@ -932,6 +934,7 @@ int BrokerServer::run(int stop_fd, const std::atomic<bool> *stop) {
         if(active_sessions.load(std::memory_order_relaxed) >= config_.max_active_sessions) {
             if(stats_) {
                 stats_->rejected.fetch_add(1);
+                stats_->capacity_rejected.fetch_add(1);
             }
             ::close(client);
             continue;
@@ -1074,6 +1077,9 @@ void monitor_broker(pid_t child) {
     // while the kernel still reserves the child's PID against reuse.
     siginfo_t child_info{};
     std::uint64_t ban_event_cursor = 0;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next_report{};
+    std::uint64_t reported_failures = 0;
     int observed = 0;
     while(true) {
         child_info = {};
@@ -1081,6 +1087,25 @@ void monitor_broker(pid_t child) {
         if(observed < 0 && errno == EINTR) continue;
 
         try {
+            // Read cumulative counters in the parent. The broker has no logging backend.
+            const bool running = shared_stats && !broker_stopping.load(std::memory_order_relaxed);
+            if (running && Clock::now() >= next_report) {
+                const auto capacity = shared_stats->capacity_rejected.load();
+                const auto connect = shared_stats->core_connect_errors.load();
+                const auto relay = shared_stats->relay_errors.load();
+                const auto failures = capacity + connect + relay;
+
+                if (failures != reported_failures) {
+                    reported_failures = failures;
+                    next_report = Clock::now() + std::chrono::minutes(1);
+                    helper_debug::emit(helper_debug::Service::relay, helper_debug::next_id(), "relay-errors",
+                                       "totals capacity_rejected=" + std::to_string(capacity) +
+                                       " core_connect_errors=" + std::to_string(connect) +
+                                       " relay_errors=" + std::to_string(relay) +
+                                       " active=" + std::to_string(shared_stats->active.load()));
+                }
+            }
+
             for(const auto& event : stream::ssh_ban_events(shared_stats, ban_event_cursor)) {
                 std::function<void(const stream::SshBanEvent&)> handler;
                 {

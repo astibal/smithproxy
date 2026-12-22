@@ -4,6 +4,7 @@
 #include <utils/input_filter.hpp>
 
 #include <service/cfgapi/cfg_archive.hpp>
+#include <service/event_log.hpp>
 #include <utils/crypto.hpp>
 
 #include <algorithm>
@@ -393,6 +394,14 @@ ChangeResult ConfigStore::apply_change(
     if(!persistence.ok() && change_status == ChangeStatus::written) {
         change_status = ChangeStatus::persistence_error;
     }
+
+    const bool persistence_failed = !persistence.ok() &&
+                                    change_status == ChangeStatus::persistence_error;
+
+    if (persistence_failed)
+        sx::event_log::write(socle::log::level::ERR, "administrator configuration change failed",
+                             "operation=persist result=" +
+                                 std::to_string(static_cast<int>(persistence.status)));
 
     const auto detail = persistence.detail.empty()
         ? detail_for(change_status)

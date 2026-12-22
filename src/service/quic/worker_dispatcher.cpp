@@ -3,6 +3,7 @@
 
 #if SMITHPROXY_OPENSSL_QUIC
 #include "proxy/quic/socket_io_detail.hpp"
+#include "service/quic/capacity_log.hpp"
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
@@ -25,6 +26,8 @@ struct worker_dispatcher::inbox {
     socle::raw::var<int> wake {::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), close_descriptor};
     bool retired = false;
     std::atomic_uint64_t dropped {0};
+    DiagThrottle packets_full;
+    DiagThrottle bytes_full;
 };
 
 worker_dispatcher::worker_dispatcher(std::size_t workers, std::size_t max_packets,
@@ -165,22 +168,39 @@ std::size_t worker_dispatcher::enqueue_batch(datagram_packet* packets, std::size
         auto worker = owners[first];
         if (worker == inboxes_.size()) continue;
         auto& queue = *inboxes_[worker];
-        std::lock_guard lock(queue.lock);
-        bool const was_empty = queue.packets.empty();
-        for (std::size_t i = first; i < count; ++i) {
-            if (owners[i] != worker) continue;
-            owners[i] = inboxes_.size();
-            auto& packet = packets[i];
-            if (queue.retired || queue.packets.size() >= max_packets_
-                || packet.data.size() > max_bytes_ - queue.bytes) {
-                ++queue.dropped;
-                continue;
+        std::uint64_t packet_drops = 0, byte_drops = 0;
+        std::size_t packets_used, bytes_used;
+        {
+            std::lock_guard lock(queue.lock);
+            bool const was_empty = queue.packets.empty();
+
+            for (std::size_t i = first; i < count; ++i) {
+                if (owners[i] != worker) continue;
+                owners[i] = inboxes_.size();
+                auto& packet = packets[i];
+                const bool packets_full = queue.packets.size() >= max_packets_;
+                const bool bytes_full = packet.data.size() > max_bytes_ - queue.bytes;
+                const bool capacity_reached = packets_full || bytes_full;
+
+                if (queue.retired || capacity_reached) {
+                    if (!queue.retired) {
+                        if (packets_full) ++packet_drops;
+                        if (bytes_full) ++byte_drops;
+                    }
+                    ++queue.dropped;
+                    continue;
+                }
+                queue.bytes += packet.data.size();
+                queue.packets.push_back(std::move(packet));
+                ++accepted;
             }
-            queue.bytes += packet.data.size();
-            queue.packets.push_back(std::move(packet));
-            ++accepted;
+
+            if (was_empty && !queue.packets.empty()) (void)::eventfd_write(queue.wake.value, 1);
+            packets_used = queue.packets.size();
+            bytes_used = queue.bytes;
         }
-        if (was_empty && !queue.packets.empty()) (void)::eventfd_write(queue.wake.value, 1);
+        report_capacity(worker, "inbox-packets", queue.packets_full.add(packet_drops), packets_used, max_packets_);
+        report_capacity(worker, "inbox-bytes", queue.bytes_full.add(byte_drops), bytes_used, max_bytes_);
     }
     return accepted;
 }

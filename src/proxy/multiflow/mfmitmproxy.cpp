@@ -2,6 +2,7 @@
 #include <common/meter.hpp>
 
 #include "proxy/mitmhost.hpp"
+#include "proxy/lifecycle_log.hpp"
 #include "proxy/mitmproxy.hpp"
 #include "proxy/proxymaker.hpp"
 #include "proxy/master_policy.hpp"
@@ -300,9 +301,19 @@ private:
             }
             auto* match = find_pair(from_left, *current.flow);
             if (!match) continue;
+            const auto& log = sx::proxy::lifecycle_log();
+            using socle::log::level::DEB;
+            const char* side = from_left ? "client" : "upstream";
+
             if (current.type == event_type::peer_fin) {
-                (from_left ? match->left_fin : match->right_fin) = true;
+                auto& fin = from_left ? match->left_fin : match->right_fin;
+
+                if (!fin) {
+                    _deb("stream=%llu side=%s result=fin", static_cast<unsigned long long>(match->wire_id), side);
+                }
+                fin = true;
             } else if (current.type == event_type::reset) {
+                _deb("stream=%llu side=%s result=reset", static_cast<unsigned long long>(match->wire_id), side);
                 auto& destination = from_left ? upstream_ : downstream_;
                 destination->reset(from_left ? match->right : match->left,
                                    current.protocol_error);

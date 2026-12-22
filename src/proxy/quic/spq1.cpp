@@ -1,4 +1,5 @@
 #include "proxy/quic/spq1.hpp"
+#include "proxy/capture_log.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -320,6 +321,7 @@ void stream_log::emit(socle::side_t side, unsigned char const* data,
     } catch (std::exception const&) {
         // Capture must never break the proxied data path. Invalid metadata or
         // allocation failure drops only this synthetic export record.
+        sx::proxy::report_capture_loss(sx::proxy::CaptureLoss::spq1_data);
     }
 }
 
@@ -331,6 +333,7 @@ void stream_log::emit(h3_headers_record const& record) {
         write_synthetic(*output_, record.side, packet);
     } catch (std::exception const&) {
         // As above, semantic capture is never allowed to affect proxy traffic.
+        sx::proxy::report_capture_loss(sx::proxy::CaptureLoss::spq1_headers);
     }
 }
 

@@ -172,6 +172,7 @@ std::size_t HttpConnectServerCX::process_in() {
     auto const headers_end = data.find("\r\n\r\n");
     if(headers_end == std::string_view::npos) {
         if(data.size() >= max_connect_header_size) {
+            _deb("CONNECT phase=parse reason=header-limit bytes=%zu status=431", data.size());
             send_error(431, "Request Header Fields Too Large");
             return data.size();
         }
@@ -180,6 +181,7 @@ std::size_t HttpConnectServerCX::process_in() {
 
     auto const request_size = headers_end + 4;
     if(request_size >= max_connect_header_size) {
+        _deb("CONNECT phase=parse reason=header-limit bytes=%zu status=431", request_size);
         send_error(431, "Request Header Fields Too Large");
         return request_size;
     }
@@ -187,6 +189,7 @@ std::size_t HttpConnectServerCX::process_in() {
     auto const line_end = data.find("\r\n");
     auto request = HttpConnectRequest::parse(data.substr(0, line_end + 2));
     if(not request) {
+        _deb("CONNECT phase=parse reason=invalid-request-line status=400");
         send_error(400, "Bad Request");
         return request_size;
     }
@@ -194,6 +197,8 @@ std::size_t HttpConnectServerCX::process_in() {
     // Authentication and CONNECT observation are separate decisions. Even a
     // rejected request reaches the hook, but the native AAA result stays final.
     auto authentication = authenticate_request(data.substr(0, request_size), *request);
+    _deb("CONNECT phase=authentication accepted=%d terminal_reply=%d",
+         authentication.accepted, !authentication.response.empty());
 
     if(auto* proxy = dynamic_cast<HttpConnectProxy*>(parent_proxy())) {
         const auto decision = proxy->connect_request(
@@ -202,6 +207,7 @@ std::size_t HttpConnectServerCX::process_in() {
 
         using Action = sx::proxy::ProxyHooks::HttpConnectDecision::Action;
         if(proxy->state().dead()) {
+            _deb("CONNECT phase=hook effect=close");
             error(true);
             return request_size;
         }
@@ -212,11 +218,13 @@ std::size_t HttpConnectServerCX::process_in() {
         }
 
         if(decision.action == Action::local_response) {
+            _deb("CONNECT phase=hook effect=local-response");
             send_response(decision.response);
             return request_size;
         }
 
         if(decision.action == Action::proceed) {
+            _deb("CONNECT phase=hook effect=proceed");
             request = HttpConnectRequest{decision.host, decision.port};
         }
     } else if(!authentication.response.empty()) {
@@ -230,7 +238,11 @@ std::size_t HttpConnectServerCX::process_in() {
     req_hdr_size = request_size;
     request_error_ = prepare_connect_target(request->host, request->port);
     if(request_error_ != explicit_request_error::NONE) {
-        if(request_error_ == explicit_request_error::LOCAL_DESTINATION)
+        const bool local_destination = request_error_ == explicit_request_error::LOCAL_DESTINATION;
+        _deb("CONNECT phase=target reason=%s status=%d",
+             local_destination ? "local-destination" : "setup-failed", local_destination ? 403 : 502);
+
+        if(local_destination)
             send_error(403, "Forbidden");
         else
             send_error(502, "Bad Gateway");
@@ -342,6 +354,7 @@ void HttpConnectProxy::connect_response(std::string& response, bool connected) {
     if(!connect_observed_ || connect_finished_)
         return;
     connect_finished_ = true;
+    _deb("CONNECT phase=upstream result=%s", connected ? "connected" : "failed");
 
     sx::proxy::ProxyHooks::HttpConnectArgs args;
     args.event = connected ? "connected" : "error";
