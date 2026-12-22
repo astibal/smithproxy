@@ -346,7 +346,7 @@ void CfgValueHelp::init() {
             .value_filter(VALUE_UINT_RANGE<0,8>);
 
     add("settings.log_file", "log file")
-            .help_quick("<filename template> file for logging. Must include '^s' for tenant name expansion.")
+            .help_quick("<filename template> file for logging. Must include '^s' for default instance name expansion.")
             .may_be_empty(false)
             .value_filter(CfgValue::VALUE_BASEDIR)
             .value_filter([](std::string const& v) -> CfgValue::filter_retval {
@@ -358,7 +358,7 @@ void CfgValueHelp::init() {
                 auto where = base.find("^s");
                 if(where == v.npos) {
 
-                    return CfgValue::filter_retval::reject("filename must contain '^s' for tenant name expansion.");
+                    return CfgValue::filter_retval::reject("filename must contain '^s' for default instance name expansion.");
                 }
 
                 sx::str::string_replace_all(orig, "^s", "%s");

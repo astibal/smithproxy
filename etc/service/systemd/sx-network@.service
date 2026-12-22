@@ -1,5 +1,5 @@
 [Unit]
-Description=Smithproxy Networking - tenant %i
+Description=Smithproxy Networking - %i
 After=network.target remote-fs.target nss-lookup.target
 Wants=sx-network-check@%i.timer
 Before=sx-network-check@%i.timer

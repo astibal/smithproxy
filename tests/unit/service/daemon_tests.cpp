@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <service/daemon.hpp>
+#include <service/cfgapi/cfg_paths.hpp>
 
 #include <filesystem>
 #include <fcntl.h>
@@ -51,6 +52,67 @@ protected:
     std::filesystem::path directory_;
     std::filesystem::path pidfile_;
 };
+
+namespace cfg_paths = sx::cfg::paths;
+
+TEST_F(DaemonPidfile, DefaultArchiveIsNormalizedOnceAndCheckIsReadOnly) {
+    const auto old = directory_ / "smithproxy.default.cftar";
+    const auto archive = directory_ / "smithproxy.cftar";
+    const auto backup = directory_ / "smithproxy.cftar.default.cftar.bak";
+    std::ofstream(old) << "original";
+
+    EXPECT_EQ(cfg_paths::select(directory_, true), directory_ / "smithproxy.default.cfg");
+    EXPECT_FALSE(std::filesystem::exists(backup));
+    EXPECT_FALSE(std::filesystem::exists(archive));
+
+    EXPECT_EQ(cfg_paths::select(directory_, false), directory_ / "smithproxy.cfg");
+    EXPECT_FALSE(std::filesystem::exists(old));
+    EXPECT_EQ(contents(archive), "original");
+    std::ofstream(archive) << "new";
+    std::ofstream(old) << "stale";
+    EXPECT_EQ(cfg_paths::select(directory_, false), directory_ / "smithproxy.cfg");
+    EXPECT_EQ(contents(backup), "original");
+    EXPECT_EQ(contents(archive), "new");
+    EXPECT_EQ(contents(old), "stale");
+}
+
+TEST_F(DaemonPidfile, LegacyPairIsNormalizedBeforeFormatMigration) {
+    const auto old = directory_ / "smithproxy.default.cfg";
+    const auto startup = directory_ / "smithproxy.default.startup.cfg";
+    std::ofstream(old) << "settings";
+    std::ofstream(startup) << "startup";
+
+    EXPECT_EQ(cfg_paths::select(directory_, false), directory_ / "smithproxy.cfg");
+    EXPECT_EQ(contents(directory_ / "smithproxy.cfg"), "settings");
+    EXPECT_EQ(contents(directory_ / "smithproxy.startup.cfg"), "startup");
+    EXPECT_EQ(contents(cfg_paths::backup_path(old)), "settings");
+    EXPECT_EQ(contents(cfg_paths::backup_path(startup)), "startup");
+}
+
+TEST_F(DaemonPidfile, ConflictingBackupOrStartupLeavesBothSourcesAlone) {
+    const auto old = directory_ / "smithproxy.default.cfg";
+    const auto startup = directory_ / "smithproxy.default.startup.cfg";
+    std::ofstream(old) << "settings";
+    std::ofstream(startup) << "startup";
+    std::ofstream(cfg_paths::backup_path(old)) << "earlier";
+
+    EXPECT_THROW(cfg_paths::select(directory_, false), std::filesystem::filesystem_error);
+    EXPECT_EQ(contents(cfg_paths::backup_path(old)), "earlier");
+    std::filesystem::remove(cfg_paths::backup_path(old));
+    std::ofstream(directory_ / "smithproxy.startup.cfg") << "shared";
+    EXPECT_THROW(cfg_paths::select(directory_, false), std::filesystem::filesystem_error);
+    EXPECT_EQ(contents(old), "settings");
+    EXPECT_EQ(contents(startup), "startup");
+    EXPECT_FALSE(std::filesystem::exists(directory_ / "smithproxy.cfg"));
+}
+
+TEST_F(DaemonPidfile, BrokenCanonicalLinkBlocksFallback) {
+    const auto current = directory_ / "smithproxy.cftar";
+    std::filesystem::create_symlink("missing", current);
+    std::ofstream(directory_ / "smithproxy.default.cfg") << "old";
+    EXPECT_EQ(cfg_paths::select(directory_, false), directory_ / "smithproxy.cfg");
+    EXPECT_TRUE(std::filesystem::is_symlink(current));
+}
 
 TEST_F(DaemonPidfile, ClaimsPathOnceWithoutOverwritingOwner) {
     DaemonFactory first;
@@ -116,10 +178,9 @@ TEST_F(DaemonPidfile, CrashWriterHandlesCompleteAndEmptyMessages) {
 
 TEST_F(DaemonPidfile, MetadataExistenceAndForcedCleanupAreObservable) {
     DaemonFactory daemon;
-    daemon.set_tenant("smithproxy-test", "tenant-7");
-    EXPECT_EQ(daemon.pid_file, "/var/run/smithproxy-test.tenant-7.pid");
+    daemon.pid_file = "/var/run/smithproxy-test.default.pid";
     EXPECT_EQ(daemon.class_name(), "DaemonFactory");
-    EXPECT_NE(daemon.hr().find("smithproxy-test.tenant-7.pid"), std::string::npos);
+    EXPECT_NE(daemon.hr().find("smithproxy-test.default.pid"), std::string::npos);
     EXPECT_GT(daemon.get_limit_fd(), 0U);
 
     daemon.pid_file = pidfile_;

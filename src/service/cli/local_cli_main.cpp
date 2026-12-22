@@ -11,13 +11,12 @@
 namespace {
 
 void usage(std::ostream& output) {
-    output << "usage: smithproxy-cli [--user USER] [--tenant INDEX]\n"
+    output << "usage: smithproxy-cli [--user USER]\n"
               "                      [--auth-socket PATH] [--cli-socket PATH]\n"
               "\n"
               "  Common options:\n"
               "\n"
               "    --user USER          use this administrator name\n"
-              "    --tenant INDEX       use the tenant-aware default sockets\n"
               "    --help               show this help\n"
               "\n"
               "  Advanced deployment overrides:\n"
@@ -27,17 +26,6 @@ void usage(std::ostream& output) {
               "\n"
               "    --auth-socket PATH   override the authentication socket path\n"
               "    --cli-socket PATH    override the protected CLI socket path\n";
-}
-
-std::optional<unsigned> tenant_index(const char* value) {
-    if(!value || !*value) return std::nullopt;
-    unsigned result = 0;
-    const std::string text(value);
-    const auto parsed = std::from_chars(
-        text.data(), text.data() + text.size(), result);
-    const bool valid = parsed.ec == std::errc{} &&
-        parsed.ptr == text.data() + text.size() && result <= 65535U;
-    return valid ? std::optional<unsigned>(result) : std::nullopt;
 }
 
 bool valid_socket_path(const char* value) {
@@ -56,10 +44,8 @@ int main(int argc, char* argv[]) {
     std::optional<std::string> username;
     std::optional<std::filesystem::path> auth_socket;
     std::optional<std::filesystem::path> cli_socket;
-    unsigned tenant = 0;
     static option options[] = {
         {"user", required_argument, nullptr, 'u'},
-        {"tenant", required_argument, nullptr, 't'},
         {"auth-socket", required_argument, nullptr, option_auth_socket},
         {"cli-socket", required_argument, nullptr, option_cli_socket},
         {"help", no_argument, nullptr, 'h'},
@@ -67,18 +53,9 @@ int main(int argc, char* argv[]) {
     };
 
     int selected = 0;
-    while((selected = ::getopt_long(argc, argv, "u:t:h", options, nullptr)) != -1) {
+    while((selected = ::getopt_long(argc, argv, "u:h", options, nullptr)) != -1) {
         switch(selected) {
             case 'u': username = optarg; break;
-            case 't': {
-                const auto parsed = tenant_index(optarg);
-                if(!parsed) {
-                    std::cerr << "smithproxy-cli: invalid tenant index\n";
-                    return 2;
-                }
-                tenant = *parsed;
-                break;
-            }
             case 'h': usage(std::cout); return 0;
             case option_auth_socket:
                 if(!valid_socket_path(optarg)) {
@@ -104,7 +81,7 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    auto paths = sx::comm::cli::local_console_paths(tenant);
+    auto paths = sx::comm::cli::local_console_paths();
     if(auth_socket) paths.auth_socket = std::move(*auth_socket);
     if(cli_socket) paths.cli_socket = std::move(*cli_socket);
     return sx::comm::cli::run_local_console({

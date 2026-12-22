@@ -174,7 +174,7 @@ struct Bind {
 int make_listener(const SshConfig &config) {
     sockaddr_storage address{};
     socklen_t length = 0;
-    const unsigned port = config.port_base + config.tenant_index;
+    const unsigned port = config.port_base;
     auto *v4 = reinterpret_cast<sockaddr_in *>(&address);
     auto *v6 = reinterpret_cast<sockaddr_in6 *>(&address);
     if(::inet_pton(AF_INET, config.listen_address.c_str(), &v4->sin_addr) == 1) {
@@ -1104,8 +1104,8 @@ int accept_clients(int listener, ssh_bind bind, ssh_event event, const SshConfig
         if(session->attach(bind, fd, event)) {
             sessions.push_back(std::move(session));
         } else {
-            ::syslog(LOG_DEBUG, "SSH CLI tenant=%u peer=%s: SSH setup rejected",
-                     config.tenant_index, ip.c_str());
+            ::syslog(LOG_DEBUG, "SSH CLI peer=%s: SSH setup rejected",
+                     ip.c_str());
         }
     }
 
@@ -1150,8 +1150,7 @@ void reap_sessions(Sessions &sessions) {
 
 int run_ssh_listener(const SshConfig &config, const std::string &comm_path,
                      const std::atomic<bool> &stop, stream::SharedStats *stats) {
-    const bool port_ok = config.port_base > 0 && config.port_base <= 65535 &&
-                         config.tenant_index <= 65535 - config.port_base;
+    const bool port_ok = config.port_base > 0 && config.port_base <= 65535;
     const bool limits_ok = config.max_sessions > 0 && config.max_sessions <= 1024 &&
                            config.max_sessions_per_ip > 0 &&
                            config.max_sessions_per_ip <= config.max_sessions;
@@ -1184,8 +1183,7 @@ int run_ssh_listener(const SshConfig &config, const std::string &comm_path,
     SshAdmission admission([&config, stats](const std::string_view address,
                                            const std::string_view reason) {
         ::syslog(LOG_NOTICE,
-                 "SSH CLI tenant=%u peer=%.*s: banned for 180 seconds (%.*s)",
-                 config.tenant_index,
+                 "SSH CLI peer=%.*s: banned for 180 seconds (%.*s)",
                  static_cast<int>(address.size()), address.data(),
                  static_cast<int>(reason.size()), reason.data());
         stream::publish_ssh_ban_event(stats, address, reason);

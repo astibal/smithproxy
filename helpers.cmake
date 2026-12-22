@@ -82,6 +82,10 @@ function(install_native_config_if_no_legacy src dest native_name legacy_name)
         set(legacy_path \"\$ENV{DESTDIR}${dest}/${legacy_name}\")
         if(IS_SYMLINK \"\${native_path}\")
             message(FATAL_ERROR \"Refusing native configuration symlink: \${native_path}\")
+        elseif(EXISTS \"\$ENV{DESTDIR}${dest}/smithproxy.default.cftar\"
+               OR EXISTS \"\$ENV{DESTDIR}${dest}/smithproxy.default.cfg\"
+               OR EXISTS \"\$ENV{DESTDIR}${dest}/smithproxy.default.cfg.old\")
+            message(STATUS \"Deferring native configuration to default instance migration\")
         elseif(EXISTS \"\${native_path}\")
             execute_process(COMMAND \"${chmod_program}\" 0600 -- \"\${native_path}\"
                             RESULT_VARIABLE chmod_result ERROR_VARIABLE chmod_error)

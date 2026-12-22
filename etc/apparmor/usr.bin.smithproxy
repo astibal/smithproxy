@@ -32,6 +32,7 @@
   /etc/smithproxy/** r,
   /etc/smithproxy/*.cfg rw,
   /etc/smithproxy/*.cftar rw,
+  /etc/smithproxy/smithproxy.cftar.default.{cfg,startup.cfg,cftar}.bak rw,
 
   # Private filesystem view for libraries that still consume path-based
   # certificate and template resources from the active CFtar generation.
@@ -54,8 +55,6 @@
   /run/smithproxy* rw,
   /run/smithproxy/ rw,
   /run/smithproxy/{admin-auth,cli}.sock rw,
-  /run/smithproxy/tenant-*/ rw,
-  /run/smithproxy/tenant-*/{admin-auth,cli}.sock rw,
 
   # write logs
   /var/log/smithproxy* rw,

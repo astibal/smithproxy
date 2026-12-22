@@ -1,5 +1,5 @@
 [Unit]
-Description=Smithproxy Core - tenant %i
+Description=Smithproxy Core - %i
 Requires=sx-network@%i.service
 After=network.target remote-fs.target nss-lookup.target sx-network@%i.service
 

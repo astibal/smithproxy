@@ -1,5 +1,5 @@
 [Unit]
-Description=Monitor Smithproxy Networking - tenant %i
+Description=Monitor Smithproxy Networking - %i
 After=sx-network@%i.service
 PartOf=sx-network@%i.service
 

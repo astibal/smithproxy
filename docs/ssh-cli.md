@@ -35,14 +35,12 @@ ssh = {
 };
 ```
 
-The effective port is `port + tenant_index`: 2200 for the default instance,
-2201 for tenant index 1, and so on. Tenant selection uses the existing
-Smithproxy tenant configuration. `address` accepts a numeric IPv4 or IPv6
+The SSH listener uses the configured port directly (default 2200). `address` accepts a numeric IPv4 or IPv6
 address; use `127.0.0.1` for a local-only trial.
 
 SSH verifies a password or public-key signature against the Core-owned
 administrative SOCK_SEQPACKET socket. The built-in broker resolves the endpoint from
-`admin.cfg` (including tenant defaults and the startup environment override).
+`admin.cfg` (including defaults and the startup environment override).
 Wrong credentials, malformed replies, unavailable service and timeouts deny
 login. The Core managed-administrator/PAM policy and throttling remain authoritative;
 the SSH listener also retains its per-IP failure budget. No credentials are embedded.
@@ -142,7 +140,7 @@ smithproxy-cli-broker --comm-cli /path/to/core.sock \
     --cli-socket /path/to/public-cli.sock \
     --ssh-cli-socket /path/to/public-cli.sock \
     --ssh-auth-socket /run/smithproxy/admin-auth.sock \
-    --ssh-port 2200 --tenant-index 0
+    --ssh-port 2200
 ```
 
 The default SSH address is `127.0.0.1`; `--ssh-address ::1` selects IPv6
@@ -164,7 +162,7 @@ Transport regression tests (Python Paramiko and an OpenSSH client required):
 python3 tests/cli/ssh_broker_transport.py /path/to/smithproxy-cli-broker
 ```
 
-The default-port test uses loopback ports 2200 and 2201 and is skipped if either is occupied. The suite
-covers tenant coexistence, host keys, multiple clients, input filtering, bans,
+The default-port test uses loopback port 2200 and is skipped if it is occupied. The suite
+covers independent listeners, host keys, multiple clients, input filtering, bans,
 shutdown, rekey and unsupported channel requests. One credential-NUL test is
 explicitly marked as an expected failure pending authentication work.

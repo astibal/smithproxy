@@ -44,7 +44,7 @@ def main() -> None:
         invoke(binary, source, runtime,
                ["--tenant-name", "missing-test-tenant", "--config-check-only",
                 "--config-file", str(source / "etc/smithproxy.cfg")],
-               1, "cannot load tenant config")
+               1, "Named tenants are unsupported")
         invoke(binary, source, runtime,
                ["--config-check-only", "--config-file", str(runtime / "missing.cfg")],
                1, "Failed to load config file")

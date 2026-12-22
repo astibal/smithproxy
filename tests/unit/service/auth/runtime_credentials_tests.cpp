@@ -318,29 +318,25 @@ TEST(RuntimeCredentialConfigTest, ParsesIndependentCredentialPolicies) {
     EXPECT_EQ(policy.gateway.overlap, std::chrono::minutes(2));
 }
 
-TEST(RuntimeCredentialConfigTest, IsolatesDefaultRuntimePathsByTenant) {
-    const auto primary = sx::auth::default_gui_runtime_credentials(0);
-    const auto tenant = sx::auth::default_gui_runtime_credentials(7);
+TEST(RuntimeCredentialConfigTest, UsesDefaultRuntimePaths) {
+    const auto primary = sx::auth::default_gui_runtime_credentials();
 
     EXPECT_EQ(primary.management_api.current_path, "/run/smithproxy/gui-api.key");
     EXPECT_EQ(
-        tenant.management_api.current_path,
-        "/run/smithproxy/tenant-7/gui-api.key");
-    EXPECT_EQ(
-        tenant.gateway.previous_path,
-        "/run/smithproxy/tenant-7/gui-gateway.previous.key");
+        primary.gateway.previous_path,
+        "/run/smithproxy/gui-gateway.previous.key");
 }
 
-TEST(RuntimeCredentialConfigTest, KeepsTenantDefaultsForUnspecifiedPaths) {
+TEST(RuntimeCredentialConfigTest, KeepsDefaultsForUnspecifiedPaths) {
     const auto policy = sx::auth::parse_gui_runtime_credentials(R"(
         gui = {
           smithproxy = { credential_rotation_seconds = 7200L; };
         };
-    )", 3);
+    )");
 
     EXPECT_EQ(
         policy.management_api.current_path,
-        "/run/smithproxy/tenant-3/gui-api.key");
+        "/run/smithproxy/gui-api.key");
 }
 
 TEST(RuntimeCredentialConfigTest, DerivesPreviousGenerationBesideCustomCurrentPath) {

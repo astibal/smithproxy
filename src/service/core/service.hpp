@@ -50,7 +50,7 @@ class Service {
 
 protected:
 
-    explicit Service() : tenant_index_(0), tenant_name_("default"), log(service_log()) {
+    explicit Service() : log(service_log()) {
 
         self() = this;
 
@@ -60,8 +60,6 @@ protected:
 
         ts_sys_started = ::time(nullptr);
     }
-    unsigned int tenant_index_;
-    std::string  tenant_name_;
 
 public:
 
@@ -73,11 +71,7 @@ public:
 
     [[nodiscard]] static bool abort_sleep(unsigned int steps, time_t step=1);
 
-    unsigned int tenant_index () const { return tenant_index_; }
-    void tenant_index (unsigned int tenantIndex) { tenant_index_ = tenantIndex; }
 
-    const std::string& tenant_name () const { return tenant_name_;  }
-    void tenant_name (const std::string &tenantName) { tenant_name_ = tenantName;  }
 
     bool cfg_daemonize = false;
     std::time_t ts_sys_started{0};

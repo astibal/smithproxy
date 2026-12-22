@@ -20,7 +20,7 @@ TEST(SshAdmission, FifthFailureBansAndExpiryResetsWithoutExtension) {
     EXPECT_FALSE(guard.blocked("127.0.0.1", now+184s));
 }
 
-TEST(SshAdmission, SlidingWindowAndTenantIsolation) {
+TEST(SshAdmission, SlidingWindowAndListenerIsolation) {
     SshAdmission first, second;
     const auto now = SshClock::time_point{} + 1h;
     ASSERT_TRUE(first.admit("peer", now));

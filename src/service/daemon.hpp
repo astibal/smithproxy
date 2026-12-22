@@ -64,7 +64,6 @@ struct DaemonFactory : public LoganMate {
         static std::shared_ptr<DaemonFactory> d = std::make_shared<DaemonFactory>();
         return d;
     }
-    void set_tenant(const std::string& name, const std::string& tenant_id);
 
     int daemonize ();
     bool write_pidfile();

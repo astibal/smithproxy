@@ -23,7 +23,6 @@ enum Option {
     ssh_address = 1000,
     ssh_port,
     ssh_interface,
-    tenant,
     config_archive,
     ssh_auth_socket,
     ssh_cli_socket,
@@ -34,18 +33,18 @@ void usage(const char *program) {
     std::cerr << "Usage: " << program
               << " --comm-cli <path> [--config <CFtar>] [--cli-socket <path>]\n"
               << "  [--ssh-address <IP>] [--ssh-port <base>] [--ssh-bind-interface <name>]\n"
-              << "  [--tenant-index <offset>] [--ssh-auth-socket <path>] [--ssh-cli-socket <path>]\n";
+              << "  [--ssh-auth-socket <path>] [--ssh-cli-socket <path>]\n";
 }
 
-bool parse_port(const char *argument, bool allow_zero, unsigned &result) {
+bool parse_port(const char *argument, unsigned &result) {
     const std::string_view input(argument);
     unsigned parsed = 0;
     const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), parsed);
 
     const bool fully_parsed = error == std::errc{} && end == input.data() + input.size();
-    const bool in_range = parsed <= 65535 && (allow_zero || parsed > 0);
+    const bool in_range = parsed <= 65535 && parsed > 0;
     if(!fully_parsed || !in_range) {
-        std::cerr << "Invalid port or tenant offset: " << input << '\n';
+        std::cerr << "Invalid port: " << input << '\n';
         return false;
     }
 
@@ -53,22 +52,13 @@ bool parse_port(const char *argument, bool allow_zero, unsigned &result) {
     return true;
 }
 
-bool set_port(Options &options, int option, const char *argument) {
+bool set_port(Options &options, const char *argument) {
     unsigned number = 0;
-    if(!parse_port(argument, option == tenant, number)) {
+    if(!parse_port(argument, number)) {
         return false;
     }
 
-    switch(option) {
-        case ssh_port:
-            options.ssh.port_base = number;
-            break;
-
-        case tenant:
-            options.ssh.tenant_index = number;
-            break;
-    }
-
+    options.ssh.port_base = number;
     options.ssh_requested = true;
     return true;
 }
@@ -98,7 +88,6 @@ int main(int argc, char **argv) {
         {"ssh-address", required_argument, nullptr, ssh_address},
         {"ssh-port", required_argument, nullptr, ssh_port},
         {"ssh-bind-interface", required_argument, nullptr, ssh_interface},
-        {"tenant-index", required_argument, nullptr, tenant},
         {"cli-socket", required_argument, nullptr, cli_socket},
         {"ssh-auth-socket", required_argument, nullptr, ssh_auth_socket},
         {"ssh-cli-socket", required_argument, nullptr, ssh_cli_socket},
@@ -156,8 +145,7 @@ int main(int argc, char **argv) {
                 break;
 
             case ssh_port:
-            case tenant:
-                if(!set_port(options, selected, optarg)) {
+                if(!set_port(options, optarg)) {
                     return EXIT_FAILURE;
                 }
                 break;
@@ -182,12 +170,6 @@ int main(int argc, char **argv) {
             std::cerr << "SSH requires --ssh-auth-socket and --ssh-cli-socket\n";
             return EXIT_FAILURE;
         }
-        const bool port_valid = options.ssh.tenant_index <= 65535 - options.ssh.port_base;
-        if(!port_valid) {
-            std::cerr << "Invalid SSH base port plus tenant offset\n";
-            return EXIT_FAILURE;
-        }
-
         if(!load_host_key(options)) {
             return EXIT_FAILURE;
         }
