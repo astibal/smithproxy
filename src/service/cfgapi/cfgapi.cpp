@@ -5023,7 +5023,8 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
 
                     if(use_pcre2) {
                         matcher = new sx::inspect::Pcre2Match(
-                            sigtext, bytes_start, bytes_max, pcre2_limits);
+                            sigtext, bytes_start, bytes_max, pcre2_limits,
+                            newsig->name() + "/" + std::to_string(j));
                     } else {
                         matcher = new regexMatch(
                             sigtext, bytes_start, bytes_max);
@@ -7729,8 +7730,9 @@ sx::cfg::tx::Result<void> CfgFactory::apply_snapshot(std::string const& candidat
     if(applied) return {};
 
     _err("transaction configuration apply failed; restoring previous running snapshot");
+    bool restored = false;
     try {
-        const bool restored = replace_config(*previous) && apply_config(true) && !LOAD_ERRORS;
+        restored = replace_config(*previous) && apply_config(true) && !LOAD_ERRORS;
         if(!restored) {
             _fat("previous running configuration snapshot could not be restored completely");
         }
@@ -7744,6 +7746,7 @@ sx::cfg::tx::Result<void> CfgFactory::apply_snapshot(std::string const& candidat
         "runtime_apply_failed",
         {},
         "Candidate could not be applied to the running configuration",
+        restored ? sx::cfg::tx::Issue::Rollback::restored : sx::cfg::tx::Issue::Rollback::incomplete,
     };
 }
 

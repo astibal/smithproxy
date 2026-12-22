@@ -2,6 +2,7 @@
 #include <inspect/engine/http3_response.hpp>
 #include <inspect/engine/http3_constants.hpp>
 #include <inspect/engine/http3_wire.hpp>
+#include <inspect/engine/http.hpp>
 #include <array>
 #include <algorithm>
 
@@ -158,7 +159,15 @@ bool h3_replacement::pump_stream_once(stream& value, std::size_t chunk_size,
         if (input.status == io_status::eof || input.status == io_status::reset) {
             value.peer_finished = true;
 
-            if (decoder_.critical_stream(socle::side_t::LEFT, value.wire_id)) {
+            const bool critical = decoder_.critical_stream(socle::side_t::LEFT, value.wire_id);
+            const auto& log = sx::engine::http::log::http3;
+            using socle::log::level::DEB;
+            _deb("phase=replacement sender=client stream=%llu event=%s effect=%s",
+                 static_cast<unsigned long long>(value.wire_id),
+                 input.status == io_status::reset ? "reset" : "fin",
+                 critical ? "close-connection" : "finish-stream-input");
+
+            if (critical) {
                 client_->close(h3_error::closed_critical_stream);
                 return false;
             }

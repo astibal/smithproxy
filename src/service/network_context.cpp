@@ -1,3 +1,4 @@
+#include <log/logan.hpp>
 #include <service/network_context.hpp>
 #include <service/network_events.hpp>
 #include <service/network_route.hpp>
@@ -868,15 +869,23 @@ std::optional<std::uint32_t> sx::net::NetworkCtx::route_lookup(const std::string
     // A mismatch (including invalidation while querying) returns unknown instead
     // of attaching a new route to old role metadata. The cache releases its lock
     // before invoking this resolver, so the netlink wait cannot stall cache hits.
-    return route_cache_.lookup(key, [&]() -> std::optional<std::uint32_t> {
+    static const logan_lite log{"net.route"};
+    bool queried = false;
+    const auto index = route_cache_.lookup(key, [&]() -> std::optional<std::uint32_t> {
+        queried = true;
         const auto result = detail::query_routes(&key);
         // Policy needs one output interface. Failed or ambiguous replies must
         // remain unknown; selecting an arbitrary nexthop could authorize traffic.
         if(!result || result->size() != 1) {
+            _deb("kernel lookup failed=%d routes=%zu", !result, result ? result->size() : 0);
             return std::nullopt;
         }
         return *result->begin();
     }, generation);
+
+    _deb("expected_generation=%llu kernel_query=%d ifindex=%u",
+         static_cast<unsigned long long>(generation.value_or(0)), queried, index.value_or(0));
+    return index;
 }
 
 void sx::net::InterfaceSnapshot::assign_automatic_roles(const std::set<std::uint32_t>& defaults) {

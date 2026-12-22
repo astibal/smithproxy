@@ -393,14 +393,14 @@ namespace sx::http {
                 if (res == CURLE_OK) {
                     if (do_log) {
                         auto ts = make_ts();
-                        auto s = string_format("%s: attempt #%d OK.\r\n", ts.c_str(), attempts);
+                        auto s = string_format("%s: attempt #%u curl=OK.\r\n", ts.c_str(), attempts);
 
                         *debug.log << s;
                     }
                     break;
                 } else if (do_log) {
                     auto ts = make_ts();
-                    auto s = string_format("%s: attempt #%d failed.\r\n", ts.c_str(), attempts);
+                    auto s = string_format("%s: attempt #%u curl=failed.\r\n", ts.c_str(), attempts);
 
                     *debug.log << s;
                 }

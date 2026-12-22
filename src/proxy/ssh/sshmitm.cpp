@@ -213,6 +213,8 @@ class mitm_transport::impl {
         std::uint32_t upstream_exit_code = 0;
         std::string upstream_exit_signal;
         int upstream_exit_core_dumped = 0;
+        std::uint64_t bytes_from_client = 0;
+        std::uint64_t bytes_from_server = 0;
         bool closing = false;
         channel_mode mode = channel_mode::none;
         ssh_channel_callbacks_struct upstream_callbacks{};
@@ -1269,14 +1271,19 @@ public:
             return drive_result::failed;
         }
 
-        auto read = [this, &progress](ssh_channel channel, std::string& pending,
+        auto read = [this, &progress, &channel](ssh_channel source, std::string& pending,
                                      bool stderr_stream, char const* direction,
                                      std::uint64_t& byte_counter, bool upstream_direction,
                                      channel_mode mode) {
-            auto const result = read_channel(channel, pending, stderr_stream, direction,
+            auto const result = read_channel(source, pending, stderr_stream, direction,
                                              byte_counter, upstream_direction, mode);
             if (result == SSH_ERROR) {
                 return false;
+            }
+
+            if (result > 0) {
+                auto& bytes = upstream_direction ? channel.bytes_from_client : channel.bytes_from_server;
+                bytes += static_cast<std::uint64_t>(result);
             }
             progress = progress || result > 0;
             return true;
@@ -1410,6 +1417,21 @@ public:
             auto const closed = ssh_channel_is_closed(channel->upstream)
                 && ssh_channel_is_closed(channel->downstream);
             if (channel->closing && drained && closed) {
+                const char *mode = "other";
+
+                switch (channel->mode) {
+                    case channel_mode::none: break;
+                    case channel_mode::shell: mode = "shell"; break;
+                    case channel_mode::exec: mode = "exec"; break;
+                }
+
+                // Both peers closed and the pending relay buffers are empty.
+                using socle::log::level::DEB;
+                const auto& log = transport_log();
+                _deb("phase=channel-close type=%d mode=%s result=drained bytes_up=%llu bytes_down=%llu",
+                     channel->type, mode,
+                     static_cast<unsigned long long>(channel->bytes_from_client),
+                     static_cast<unsigned long long>(channel->bytes_from_server));
                 emit_event(false, "ssh event=channel-close");
                 retired_channels_.push_back(std::move(*iterator));
                 iterator = channels_.erase(iterator);
@@ -1453,6 +1475,9 @@ public:
     }
 
     void set_error(std::string error) {
+        using socle::log::level::DEB;
+        const auto& log = transport_log();
+        _deb("phase=transport result=failed active_channels=%zu", channels_.size());
         error_ = std::move(error);
         fsm_.fail(error_);
     }

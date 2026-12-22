@@ -1,6 +1,7 @@
 #ifndef SMITHPROXY_QUICSERVICE_HPP
 #define SMITHPROXY_QUICSERVICE_HPP
 
+#include <service/quic/capacity_log.hpp>
 #include "proxy/quic/resource.hpp"
 
 #include "proxy/quic/transport.hpp"
@@ -287,6 +288,9 @@ private:
     std::atomic_uint64_t idle_timeouts_ = 0;
     std::atomic_uint64_t upstream_failures_ = 0;
     std::atomic_uint64_t alpn_failures_ = 0;
+    DiagThrottle session_capacity_report_;
+    DiagThrottle stream_capacity_report_;
+    DiagThrottle certificate_capacity_report_;
     std::atomic_uint64_t session_limit_rejections_ = 0;
     std::atomic_uint64_t stream_limit_rejections_ = 0;
     std::atomic_uint64_t certificate_job_limit_rejections_ = 0;

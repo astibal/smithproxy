@@ -47,7 +47,7 @@ public:
     explicit Pcre2Match(std::string& expression,
                         Pcre2Limits limits = {});
     Pcre2Match(std::string& expression, unsigned int offset,
-               unsigned int bytes, Pcre2Limits limits = {});
+               unsigned int bytes, Pcre2Limits limits = {}, std::string diagnostic_name = {});
     ~Pcre2Match() override;
 
     Pcre2Match(Pcre2Match const&) = delete;
@@ -84,6 +84,7 @@ private:
 
     pcre2_code* code_ = nullptr;
     Pcre2Limits limits_;
+    const std::string diagnostic_name_;
     bool jit_enabled_ = false;
     mutable std::mutex error_mutex_;
     ErrorStats error_stats_;

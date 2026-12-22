@@ -6,12 +6,15 @@
 #include <inspect/engine/http.hpp>
 #include <inspect/dnsinspector.hpp>
 #include <proxy/mitmproxy.hpp>
+#include <proxy/lifecycle_log.hpp>
+#include <proxy/capture_log.hpp>
 #include <proxy/socks5/socksproxy.hpp>
 #ifdef USE_LIBSSH
 #include <proxy/ssh/sshmitm.hpp>
 #endif
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/quic/quiclog.hpp>
+#include <service/quic/capacity_log.hpp>
 
 #include <socle.hpp>
 #include <sslcertstore.hpp>
@@ -86,7 +89,15 @@ std::string proxy_levels() {
 void register_smithproxy_cli2_debug(libcli2::Cli& cli) {
     // Register the topic even when QUIC is disabled by the linked OpenSSL.
     // This keeps `debug set com.quic <level>` stable across installations.
+    (void)logan_lite{"policy.roles"}.level();
+    (void)logan_lite{"net.route"}.level();
+    (void)logan_lite{"config.tx"}.level();
+    (void)logan_lite{"proxy.hooks"}.level();
+    (void)logan_lite{"admin.auth"}.level();
+    (void)sx::proxy::lifecycle_log().level();
+    (void)sx::proxy::capture_log().level();
     (void)sx::quic::log();
+    (void)sx::quic::capacity_log().level();
     (void)sx::engine::http::log::http3.level();
 #ifdef USE_LIBSSH
     // Register these topics before the first SSH session so `debug set` and

@@ -1,9 +1,13 @@
 #include "cfg_tx_validate.hpp"
 
+#include <chrono>
 #include <utility>
+#include <service/event_log.hpp>
+#include <service/helper_debug.hpp>
 
 #include <utils/crypto.hpp>
 
+#include "cfg_log.hpp"
 #include "cfg_update.hpp"
 #include "cfg_write_gate.hpp"
 
@@ -197,31 +201,76 @@ Result<Committed> Transaction::commit(Add operation,
 }
 
 Result<Committed> Transaction::commit(Prepared prepared, std::string description) {
+    using socle::log::level::DEB;
+    static const logan_lite log{"config.tx"};
+    std::uint64_t id = 0;
+    _if_deb {
+        id = helper_debug::next_id();
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+
+    _deb("transaction=%llu phase=begin operations=%zu base=%s",
+         static_cast<unsigned long long>(id), prepared.operation_count,
+         lease_.base_revision.c_str());
+
     if(prepared.transaction_token != lease_.token) {
-        return transaction_issue(
-            "foreign_candidate", "Prepared candidate belongs to another transaction");
+        _deb("transaction=%llu phase=rejected reason=foreign_candidate",
+             static_cast<unsigned long long>(id));
+
+        return transaction_issue("foreign_candidate", "Prepared candidate belongs to another transaction");
     }
     if(!apply_snapshot_) {
-        return transaction_issue(
-            "apply_unavailable", "Running configuration apply function is not configured");
+        _deb("transaction=%llu phase=rejected reason=apply_unavailable",
+             static_cast<unsigned long long>(id));
+
+        return transaction_issue("apply_unavailable", "Running configuration apply function is not configured");
     }
 
     auto hash = sx::crypto::sha256(prepared.snapshot);
     if(!hash || prepared.content_hash != "sha256:" + *hash) {
-        return transaction_issue(
-            "candidate_changed", "Prepared candidate content no longer matches its hash");
+        _deb("transaction=%llu phase=rejected reason=candidate_changed",
+             static_cast<unsigned long long>(id));
+
+        return transaction_issue("candidate_changed", "Prepared candidate content no longer matches its hash");
     }
 
     // enter() validates the token and base revision while taking the same
     // writer/config locks used by ordinary configuration mutations.
     auto guard = gate_.enter(config_mutex_, lease_.token, lease_.base_revision);
     if(!guard || board_.revision_current() != lease_.base_revision) {
-        return transaction_issue(
-            "lease_expired", "Commit lease or base revision is no longer valid");
+        _deb("transaction=%llu phase=rejected reason=lease_expired",
+             static_cast<unsigned long long>(id));
+
+        return transaction_issue("lease_expired", "Commit lease or base revision is no longer valid");
     }
 
+    const auto applying = Clock::now();
     auto applied = apply_snapshot_(prepared.snapshot);
-    if(!applied) return applied.error();
+    const auto completed = Clock::now();
+
+    if(!applied) {
+        guard.reset();
+        const auto &issue = applied.error();
+        const bool incomplete = issue.rollback == Issue::Rollback::incomplete;
+        const char *rollback = "not-attempted";
+
+        switch (issue.rollback) {
+            case Issue::Rollback::not_attempted: break;
+            case Issue::Rollback::restored: rollback = "restored"; break;
+            case Issue::Rollback::incomplete: rollback = "incomplete"; break;
+        }
+
+        // Publish the operational outcome after releasing the configuration lock.
+        sx::event_log::write(incomplete ? socle::log::level::CRI : socle::log::level::ERR,
+                            std::string("configuration commit failed rollback=") + rollback,
+                            "phase=apply reason=" + issue.code + " base=" + lease_.base_revision +
+                                " operations=" + std::to_string(prepared.operation_count));
+
+        _deb("transaction=%llu phase=apply-failed reason=%s rollback=%s",
+             static_cast<unsigned long long>(id), issue.code.c_str(), rollback);
+        return issue;
+    }
 
     if(description.empty()) {
         description = "commit " + std::to_string(prepared.operation_count) +
@@ -236,6 +285,12 @@ Result<Committed> Transaction::commit(Prepared prepared, std::string description
     guard.reset();
     (void)gate_.release(lease_.token);
     owns_lease_ = false;
+
+    using Milliseconds = std::chrono::milliseconds;
+    _deb("transaction=%llu phase=committed revision=%s before_apply_ms=%lld apply_ms=%lld",
+         static_cast<unsigned long long>(id), revision.id.c_str(),
+         static_cast<long long>(std::chrono::duration_cast<Milliseconds>(applying - started).count()),
+         static_cast<long long>(std::chrono::duration_cast<Milliseconds>(completed - applying).count()));
 
     return Committed {std::move(revision.id), content_hash};
 }

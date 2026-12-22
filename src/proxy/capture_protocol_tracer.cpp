@@ -1,4 +1,5 @@
 #include <proxy/capture_protocol_tracer.hpp>
+#include <proxy/capture_log.hpp>
 
 #include <buffer.hpp>
 #include <traflog/pcapapi.hpp>
@@ -113,6 +114,9 @@ void CaptureProtocolTracer::write(record const& entry, identity const& value) {
 
 void CaptureProtocolTracer::trace(
     socle::protocol_trace_event const& event) noexcept {
+    using sx::proxy::CaptureLoss;
+    std::optional<CaptureLoss> pending_loss;
+    bool webhook_loss = false;
     try {
         std::scoped_lock lock(mutex_);
         auto const wall_now = std::chrono::system_clock::now();
@@ -152,15 +156,23 @@ void CaptureProtocolTracer::trace(
             pending_detail_bytes_ += entry.detail.size();
         } else if(writer_) {
             ++capture_dropped_;
+            pending_loss = pending_capture_records_.size() >= maximum_pending_records
+                ? CaptureLoss::pending_records : CaptureLoss::pending_bytes;
         }
 
         if(records_.size() < maximum_webhook_records)
             records_.push_back(std::move(entry));
-        else
+        else {
             ++dropped_records_;
+            webhook_loss = true;
+        }
     } catch(...) {
         // Diagnostics must never affect the proxied connection.
     }
+
+    if(pending_loss) sx::proxy::report_capture_loss(*pending_loss);
+
+    if(webhook_loss) sx::proxy::report_capture_loss(CaptureLoss::webhook_records);
 }
 
 CaptureProtocolTracer::snapshot CaptureProtocolTracer::records(

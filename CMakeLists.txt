@@ -454,6 +454,7 @@ add_executable(smithproxy
         src/service/http/jsonize_config.cpp
         src/service/http/request.hpp
         src/service/http/request.cpp
+        src/service/http/async_request.cpp
         src/service/http/async_request.hpp
         src/service/http/webhooks.hpp
         src/service/http/webhooks.cpp
@@ -845,6 +846,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/proxy/nbrhood_tests.cpp
                 tests/unit/service/http/webhooks_tests.cpp
                 tests/unit/service/http/webhook_lifetime_tests.cpp
+                src/service/http/async_request.cpp
+                src/service/webhook/webhook_broker.cpp
                 src/service/http/request.cpp)
         target_compile_options(sx_gtests_webhook_lifetime PRIVATE
                 -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
@@ -1060,7 +1063,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 PkgConfig::PCRE2 pthread crypto ssl)
         target_link_libraries(sx_gtests_httpconnect gtest gtest_main)
         target_link_libraries(sx_gtests_reloadable gtest gtest_main pthread)
-        target_link_libraries(sx_gtests_network_context gtest gtest_main pthread
+        target_link_libraries(sx_gtests_network_context gtest gtest_main pthread socle_common_lib
                 nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_file_privsep gtest gtest_main socle_lib pthread crypto ssl)

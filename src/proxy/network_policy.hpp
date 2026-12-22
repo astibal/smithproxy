@@ -30,16 +30,33 @@ inline bool prepare_network_policy(const std::vector<std::shared_ptr<PolicyRule>
     if(!ingress && !egress) {
         return true;
     }
-    if(!snapshot.valid || !snapshot.roles_valid) {
+    using socle::log::level::DEB;
+    static const logan_lite log{"policy.roles"};
+    const auto generation = static_cast<unsigned long long>(snapshot.generation);
+    const bool snapshot_ready = snapshot.valid && snapshot.roles_valid;
+
+    if(!snapshot_ready) {
+        _deb("generation=%llu result=metadata-unavailable reason=snapshot-invalid", generation);
         return false;
     }
+
     if(ingress) {
         for(auto* cx : left) {
-            if(!cx || !cx->com() || !snapshot.interface_role(cx->com()->ingress_ifindex())) {
+            const bool ingress_known = cx && cx->com() &&
+                                       snapshot.interface_role(cx->com()->ingress_ifindex()).has_value();
+
+            if(!ingress_known) {
+                _deb("generation=%llu result=metadata-unavailable reason=ingress-role-unknown", generation);
                 return false;
             }
         }
     }
-    return !egress || routes_known;
+
+    if(egress && !routes_known) {
+        _deb("generation=%llu result=metadata-unavailable reason=egress-role-unknown", generation);
+        return false;
+    }
+
+    return true;
 }
 }

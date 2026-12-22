@@ -1,5 +1,6 @@
 #include "administrator_authenticator.hpp"
 #include <service/admin/admin_config.hpp>
+#include <log/logan.hpp>
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/core/authpam.hpp>
 #include <service/httpd/httpd.hpp>
@@ -45,10 +46,23 @@ LoginResult authenticate_password(
         return {LoginStatus::rejected, {}, {}, false, 0};
     }
 
+    static const logan_lite log{"admin.auth"};
+    const char *via = "http";
+
+    switch (transport) {
+        case PasswordTransport::http: break;
+        case PasswordTransport::ssh: via = "ssh"; break;
+        case PasswordTransport::local: via = "local"; break;
+    }
+
+    // Keep diagnostic fields independent of credentials and account names.
+    using socle::log::level::DEB;
+
     // Charge the attempt before doing any expensive password-verifier or PAM work.
     auto& throttle = sx::webserver::LoginThrottle::instance();
     const auto throttle_decision = throttle.permit(source, username);
     if(!throttle_decision.allowed) {
+        _deb("transport=%s method=password result=throttled", via);
         return {
             LoginStatus::throttled,
             {},
@@ -65,12 +79,14 @@ LoginResult authenticate_password(
         managed_status = CfgFactory::authenticate_admin_password(username, password, transport);
     }
     catch(...) {
+        _deb("transport=%s method=managed result=unavailable", via);
         return {LoginStatus::unavailable, {}, {}, false, 0};
     }
 
     const bool managed_authenticated =
         managed_status == AuthenticationStatus::authenticated;
     if(managed_authenticated) {
+        _deb("transport=%s method=managed result=accepted", via);
         throttle.record_success(source, username);
         return {
             LoginStatus::accepted,
@@ -84,6 +100,7 @@ LoginResult authenticate_password(
     const bool password_change_required =
         managed_status == AuthenticationStatus::password_change_required;
     if(password_change_required) {
+        _deb("transport=%s method=managed result=password-change-required", via);
         return {
             LoginStatus::password_change_required,
             std::string(username),
@@ -119,8 +136,11 @@ LoginResult authenticate_password(
 #else
     const bool pam_authenticated = false;
 #endif
-    if(!pam_authenticated)
+    if(!pam_authenticated) {
+        _deb("transport=%s method=%s result=rejected", via, pam_enabled && pam_candidate ? "pam" : "managed");
         return {LoginStatus::rejected, {}, {}, false, 0};
+    }
+    _deb("transport=%s method=pam result=accepted", via);
 
     throttle.record_success(source, username);
     return {
