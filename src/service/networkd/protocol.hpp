@@ -17,6 +17,7 @@ enum operation : std::uint16_t {
     operation_check = 5,
     operation_pause = 6,
     operation_resume = 7,
+    operation_event_read = 8,
 
     // Blackhole commands occupy the 10000 range.
     operation_blackhole_add = 10001,
@@ -64,8 +65,28 @@ struct wire_response {
     char message[response_message_size];
 };
 
+// Event reads reuse the 56-byte request envelope: source_address carries the
+// daemon generation and destination_address[0..7] the last sequence (big endian).
+// All remaining payload fields must be zero. Other operations retain v1 framing.
+constexpr std::size_t event_message_size = 256;
+enum event_flags : std::uint16_t {
+    event_present = 1U << 0,
+    event_restarted = 1U << 1,
+    event_gap = 1U << 2
+};
+struct wire_event_response {
+    wire_response header;
+    std::uint8_t generation[16];
+    std::uint8_t sequence[8];
+    std::uint8_t timestamp_ms[8];
+    std::uint16_t flags;
+    std::uint16_t level;
+    char message[event_message_size];
+};
+
 #pragma pack(pop)
 
+static_assert(sizeof(wire_event_response) == 436, "wire_event_response layout changed");
 static_assert(sizeof(wire_request) == 56, "wire_request layout changed");
 static_assert(sizeof(wire_response) == 144, "wire_response layout changed");
 
