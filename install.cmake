@@ -3,13 +3,9 @@ if(UNIX)
     install(TARGETS smithproxy smithproxy-cftar smithproxy-cli DESTINATION bin)
     install(FILES etc/fwmark-policy-rule.py DESTINATION libexec/smithproxy)
     if(TARGET smithproxy-networkd)
-        install(TARGETS smithproxy-networkd DESTINATION bin COMPONENT networkd)
-        install(FILES etc/service/systemd/sx-networkd-host.service
-                      etc/service/systemd/sx-networkd@.service
+        install(TARGETS smithproxy-networkd smithproxy-network-config DESTINATION bin COMPONENT networkd)
+        install(FILES etc/service/systemd/smithproxy.service
                 DESTINATION /usr/lib/systemd/system COMPONENT networkd)
-        # Opt-in example: installation must not silently replace the existing network service.
-        install(FILES etc/service/systemd/sx-core@.networkd.service
-                DESTINATION share/smithproxy/networkd COMPONENT networkd)
     endif()
     install(FILES man/smithproxy.1 DESTINATION share/man/man1)
     install(FILES man/smithproxy-cftar.1 DESTINATION share/man/man1)
@@ -28,28 +24,30 @@ if(UNIX)
 
     install_if_not_exists(etc/logrotate.d/smithproxy /etc/logrotate.d)
 
-    install(FILES etc/smithproxy.startup.sh DESTINATION bin
-            PERMISSIONS
-            OWNER_READ OWNER_WRITE OWNER_EXECUTE
-            GROUP_READ GROUP_EXECUTE
-            WORLD_READ WORLD_EXECUTE
-            RENAME sx_network
-            )
-    install(FILES etc/service/systemd/sx-core@.service DESTINATION /usr/lib/systemd/system
-            PERMISSIONS
-            OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+    # The legacy units would apply a second firewall before the broker starts.
+    if(NOT TARGET smithproxy-networkd)
+        install(FILES etc/smithproxy.startup.sh DESTINATION bin
+                PERMISSIONS
+                OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                GROUP_READ GROUP_EXECUTE
+                WORLD_READ WORLD_EXECUTE
+                RENAME sx_network
+                )
+        install(FILES etc/service/systemd/sx-core@.service DESTINATION /usr/lib/systemd/system
+                PERMISSIONS
+                OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 
-    install(FILES etc/service/systemd/sx-network@.service DESTINATION /usr/lib/systemd/system
-            PERMISSIONS
-            OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+        install(FILES etc/service/systemd/sx-network@.service DESTINATION /usr/lib/systemd/system
+                PERMISSIONS
+                OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 
-    install(FILES
-            etc/service/systemd/sx-network-check@.service
-            etc/service/systemd/sx-network-check@.timer
-            DESTINATION /usr/lib/systemd/system
-            PERMISSIONS
-            OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-
+        install(FILES
+                etc/service/systemd/sx-network-check@.service
+                etc/service/systemd/sx-network-check@.timer
+                DESTINATION /usr/lib/systemd/system
+                PERMISSIONS
+                OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+    endif()
 
     install(FILES etc/smithproxy_cli.sh DESTINATION bin
             PERMISSIONS

@@ -5,7 +5,7 @@ Wants=sx-network-check@%i.timer
 Before=sx-network-check@%i.timer
 
 [Service]
-Type=OneShot
+Type=oneshot
 ExecStart=/usr/bin/sx_network start %i
 ExecStop=/usr/bin/sx_network stop %i
 RemainAfterExit=yes

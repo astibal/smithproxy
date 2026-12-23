@@ -1,0 +1,15 @@
+[Unit]
+Description=Smithproxy
+After=network.target remote-fs.target nss-lookup.target
+Conflicts=sx-core@default.service sx-network@default.service sx-network-check@default.timer
+After=sx-core@default.service sx-network@default.service sx-network-check@default.timer
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/smithproxy
+KillMode=mixed
+Restart=on-failure
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1280,6 +1280,45 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
             find_package(Python3 COMPONENTS Interpreter)
             if(Python3_Interpreter_FOUND)
+                if(TARGET smithproxy-networkd)
+                    add_test(NAME integration.networkd_service_validation
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/service_validation_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>)
+                    set_tests_properties(integration.networkd_service_validation PROPERTIES
+                            LABELS "native;integration;networkd;config" TIMEOUT 60)
+                    foreach(case IN ITEMS events migration_preview migration_write)
+                        add_test(NAME integration.networkd_${case}
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/integration/networkd/${case}_test.py
+                                $<TARGET_FILE_DIR:smithproxy-networkd>)
+                        set_tests_properties(integration.networkd_${case} PROPERTIES
+                                LABELS "native;integration;networkd" TIMEOUT 60)
+                    endforeach()
+                    # Read-only document checks and migration preservation need no
+                    # privileged networking; keep them in the normal regression suite.
+                    add_test(NAME integration.networkd_config_documents
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/config_documents_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>)
+                    add_test(NAME integration.networkd_migration_inputs
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/migration_input_matrix_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>
+                            ${CMAKE_BINARY_DIR}/networkd-migration-input-results.json)
+                    set_tests_properties(integration.networkd_config_documents
+                            integration.networkd_migration_inputs PROPERTIES
+                            LABELS "native;integration;networkd;config;migration" TIMEOUT 120)
+                    find_program(SYSTEMD_ANALYZE_EXECUTABLE systemd-analyze)
+                    if(SYSTEMD_ANALYZE_EXECUTABLE)
+                        add_test(NAME install.networkd
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/install/networkd_install.py
+                                --build ${CMAKE_BINARY_DIR} --source ${PROJECT_SOURCE_DIR})
+                        set_tests_properties(install.networkd PROPERTIES
+                                LABELS "native;install;networkd;systemd" TIMEOUT 120)
+                    endif()
+                endif()
                 add_test(NAME unit.core_api_registry
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/httpapi/core_api_registry_test.py
