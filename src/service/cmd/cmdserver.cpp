@@ -182,8 +182,13 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     options.config_access = make_smithproxy_config_access(cli_id());
     if(CfgFactory::get()->using_native_archive()) {
         options.config_documents.push_back(make_admin_config_document());
-        options.config_documents.push_back(
-            make_gui_config_document());
+        options.config_documents.push_back(make_gui_config_document());
+
+        // Reuse the engine transaction so listener and network edits can
+        // be validated and saved together in one archive generation.
+        options.config_documents.push_back({
+            "network", "Network configuration (network.cfg)",
+            options.config_access, true});
     }
     options.prompt = prompt;
     options.regular = regular;

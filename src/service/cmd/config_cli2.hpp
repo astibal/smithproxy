@@ -93,6 +93,11 @@ struct ConfigCli2Document {
     std::string name;
     std::string description;
     ConfigCli2Access access;
+
+    // A document backed by the running engine revision starts at its namesake section.
+    // Its callbacks keep engine-relative paths for transactions and validation.
+    bool engine_section = false;
+
 };
 
 // Presents independently selectable configuration documents through one CLI.

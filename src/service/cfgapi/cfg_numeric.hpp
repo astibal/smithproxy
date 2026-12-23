@@ -21,7 +21,10 @@ std::optional<Number> parse_number(std::string_view text) {
 inline bool integer_array_path(std::string_view path) noexcept {
     constexpr std::string_view quick_ports = "settings.udp_quick_ports";
     constexpr std::string_view warning_ports = ".redirect_warning_ports";
-    return path == quick_ports ||
+    const bool network_ports = path == "network.tcp_ports" || path == "network.tls_ports" ||
+        path == "network.udp_ports" || path == "network.dtls_ports" ||
+        path == "network.drop_udp_ports" || path == "network.redirect_exempt_uids";
+    return network_ports || path == quick_ports ||
            (path.size() >= warning_ports.size() &&
             path.substr(path.size() - warning_ports.size()) == warning_ports);
 }

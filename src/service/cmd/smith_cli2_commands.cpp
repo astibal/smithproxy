@@ -330,7 +330,14 @@ std::string render(libconfig::Config& config) {
 
 std::string render_engine_config() {
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
-    return render(CfgFactory::cfg_obj());
+    auto& engine = CfgFactory::cfg_obj();
+    if(!engine.exists("network")) return render(engine);
+
+    // Keep the output split on the same document boundaries as the archive.
+    libconfig::Config copy;
+    CfgFactory::cfg_clone_setting(copy.getRoot(), engine.getRoot(), -1);
+    copy.getRoot().remove("network");
+    return render(copy);
 }
 
 void append_config_document(
@@ -347,10 +354,19 @@ void append_config_document(
     output << '\n';
 }
 
+std::string render_section(std::string_view name, int index);
+
 std::string render_all_config_documents() {
     std::ostringstream output;
     append_config_document(output, "engine configuration", "smithproxy.cfg",
                            render_engine_config());
+    {
+        std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
+        if(CfgFactory::cfg_obj().exists("network")) {
+            append_config_document(output, "network configuration", "network.cfg",
+                                   render_section("network", -1));
+        }
+    }
     append_config_document(output, "administrator configuration", "admin.cfg",
                            render_admin_config_document());
     append_config_document(output, "GUI configuration", "gui.cfg",
@@ -549,7 +565,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
 
     cli.command("show config full")
         .reset_definition()
-        .help("Show engine, administrator and GUI configuration documents")
+        .help("Show engine, network, administrator and GUI configuration documents")
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
             context.print(render_all_config_documents());
             return 0;
@@ -604,6 +620,14 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             context.print(render_section("proto_objects"));
             context.print(render_section("port_objects"));
             context.print(render_section("address_objects"));
+            return 0;
+        });
+
+    cli.command("show config network")
+        .reset_definition()
+        .help("Show network configuration")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            context.print(render_section("network"));
             return 0;
         });
 
@@ -863,8 +887,9 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
                               " to discard invalid parts.");
                 return 0;
             }
-            const int result = CfgFactory::get()->save_config();
-            if (result < 0) {
+            std::string application_status;
+            const bool result = CfgFactory::get()->save_config(&application_status);
+            if (!result) {
                 context.print(context.decor().error(std::string(force ? "enforced: " : "") +
                                                     "error writing config file!"));
                 return -1;
@@ -874,6 +899,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             if (refresh_prompt) refresh_prompt();
             context.print(context.decor().success(std::string(force ? "enforced: " : "") +
                                                   "config saved successfully."));
+            if(!application_status.empty()) context.print(application_status);
             return 0;
         });
 
