@@ -16,6 +16,9 @@ if(SMITHPROXY_NETWORKD)
     if(NOT NFTABLES_INCLUDE_DIR OR NOT NFTABLES_LIBRARY)
         message(FATAL_ERROR "smithproxy-networkd requires libnftables development files")
     endif()
+    add_executable(smithproxy-network-config src/service/networkd/config_tool.cpp
+            src/service/networkd/migration.cpp)
+    target_link_libraries(smithproxy-network-config PRIVATE sxnetworkd_config sxcftar::sxcftar)
     add_executable(smithproxy-networkd
             src/service/networkd/main.cpp
             src/service/networkd/backend.cpp

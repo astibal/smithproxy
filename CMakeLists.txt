@@ -914,6 +914,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/networkd/events_tests.cpp
                 src/service/networkd/editor.cpp
                 tests/unit/service/networkd/editor_tests.cpp
+                src/service/networkd/migration.cpp
+                tests/unit/service/networkd/migration_tests.cpp
                 src/service/networkd/config.cpp
                 tests/unit/service/networkd/config_rules_tests.cpp
                 src/service/networkd/control.cpp
