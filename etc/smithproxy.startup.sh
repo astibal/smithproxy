@@ -254,6 +254,12 @@ function smith_interfaces4 {
     fi
 }
 
+# Track both families together so stop preserves borrowed routes and rules.
+function setup_policy_routes {
+    python3 "${SMITH_POLICY_HELPER}" both "${DIVERT_RULE_PRIORITY}" \
+        "${DIVERT_FWMARK}" "${DIVERT_FWMASK}" "${DIVERT_IP_RULE}" "$1"
+}
+
 function setup_tproxy {
 
 
@@ -469,13 +475,7 @@ function setup_tproxy {
         logit
 
         logit "Applying local lookup for sockets"
-        python3 "${SMITH_POLICY_HELPER}" 4 "${DIVERT_RULE_PRIORITY}" \
-            "${DIVERT_FWMARK}" "${DIVERT_FWMASK}" "${DIVERT_IP_RULE}" || return 1
-        ip route add local 0.0.0.0/0 dev lo table ${DIVERT_IP_RULE}
-
-        python3 "${SMITH_POLICY_HELPER}" 6 "${DIVERT_RULE_PRIORITY}" \
-            "${DIVERT_FWMARK}" "${DIVERT_FWMASK}" "${DIVERT_IP_RULE}" || return 1
-        ip -6 route add local ::/0 dev lo table ${DIVERT_IP_RULE}
+        setup_policy_routes --start || return 1
 
         logit " done"
         logit
@@ -527,6 +527,7 @@ function setup_tproxy {
         ip6tables -t mangle -X ${DIVERT_CHAIN_NAME}
         ip6tables -t mangle -X ${SMITH_CHAIN_NAME}
 
+        setup_policy_routes --stop || return 1
         logit "Smithproxy iptables chains setup script - stop: finished"
 
         ;;
