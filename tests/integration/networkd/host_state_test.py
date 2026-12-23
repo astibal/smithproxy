@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test Networkd host prerequisites, conflicts and lifecycle in a fresh namespace."""
+from service_validation_test import spawn, request
 import os
 from pathlib import Path
 import socket
@@ -21,52 +22,57 @@ def isolated(build):
         root = Path(directory)
         (root / 'startup').write_text('# fixture\n')
 
+        channel = None
+        docs = ()
+
         def archive(extra=''):
-            (root / 'config').write_text('settings={accept_tproxy=true;accept_redirect=false;};'
-                'networking={interfaces=["*"];'+extra+'};')
-            run(str(build / 'smithproxy-cftar'), 'create', '--config', str(root / 'config'),
-                '--startup', str(root / 'startup'), '--output', str(root / 'pending'))
-            (root / 'pending').replace(root / 'config.cftar')
+            nonlocal docs
+            docs = (b'settings={accept_tproxy=true;accept_redirect=false;};',
+                    ('network={enabled=true;interfaces=["*"];'+extra+'};').encode())
 
         def control(command, success=True):
-            return run(str(build / 'smithproxy-networkd'), command, str(root / 'control'), success=success)
+            op = {'--check': 5, '--pause': 6, '--resume': 7, '--reload': 4}[command]
+            status = request(channel, op, *(docs if op == 4 else ()))
+            assert (status == 0) == success, (command, status)
+            return status
 
         def routes(family):
             return run('ip', family, 'route', 'show', 'table', '100', success=False).stdout
 
         def start(expect_success=True):
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
-                notify.bind(str(root / 'notify'))
-                notify.settimeout(3)
-                process = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar',
-                    root / 'control'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    env={**os.environ, 'NOTIFY_SOCKET': str(root / 'notify')})
-                try:
-                    if expect_success:
-                        try:
-                            assert b'READY=1' in notify.recv(1024)
-                        except Exception:
-                            process.terminate()
-                            raise AssertionError(process.communicate(timeout=3)[1])
-                    else:
-                        _, error = process.communicate(timeout=3)
-                        assert process.returncode != 0, 'conflicting state accepted'
-                        print('expected rejection:', error.strip())
-                finally:
-                    (root / 'notify').unlink()
-                return process
+            nonlocal channel
+            channel, process = spawn(build / 'smithproxy-networkd')
+            control('--reload', expect_success)
+            if not expect_success:
+                stop(process)
+            return process
 
         def stop(process):
-            process.terminate()
-            _, error = process.communicate(timeout=5)
-            assert process.returncode == 0, error
-            assert not error, error
+            channel.close()
+            assert process.wait(timeout=5) == 0
+
+        # Reproduce H2's two independent high-bit selectors at a shared priority.
+        tunnels = [('0x20000', '10002'), ('0x1020000', '10258')]
+        for mark, table in tunnels:
+            run('ip', '-4', 'route', 'add', 'default', 'dev', 'lo', 'table', table)
+            run('ip', '-4', 'rule', 'add', 'priority', '29800', 'fwmark',
+                mark + '/0xffff0000', 'lookup', table)
+        baseline = run('ip', '-4', 'rule', 'show').stdout
 
         archive()
         process = start()
         try:
             for family in ('-4', '-6'):
                 assert 'local default dev lo' in routes(family)
+                policy = run('ip', family, 'rule', 'show').stdout.splitlines()
+                assert any(line.startswith('29100:') and 'fwmark 0x1/0x1 lookup 100' in line
+                           for line in policy), policy
+            # TunTom alone selects its own table. The low TPROXY bit takes precedence.
+            for mark, table in tunnels:
+                for bit, expected_table in [(0, table), (1, '100')]:
+                    combined = hex(int(mark, 16) | bit)
+                    route = run('ip', '-4', 'route', 'get', '198.51.100.1', 'mark', combined).stdout
+                    assert ('table ' + expected_table + ' ') in route, route
             for name, expected in [('ipv4/ip_forward', 1), ('ipv4/ip_nonlocal_bind', 1),
                                    ('ipv6/conf/all/forwarding', 1), ('ipv6/ip_nonlocal_bind', 1),
                                    ('ipv4/tcp_syn_retries', 3)]:
@@ -80,30 +86,42 @@ def isolated(build):
             control('--resume')
             # Removing a prerequisite is detectable; reload repairs only the missing entry.
             run('ip', '-6', 'route', 'del', 'local', 'default', 'dev', 'lo', 'table', '100')
-            assert control('--check', success=False).returncode != 0
+            assert control('--check', success=False) != 0
             control('--reload')
             control('--check')
             archive('mark=2;mask=3;')
-            assert control('--reload', success=False).returncode != 0
+            assert control('--reload', success=False) != 0
             control('--check')
         finally:
             stop(process)
+        assert not run('nft', 'list', 'tables').stdout.strip()
         assert not routes('-4') and not routes('-6'), 'owned routes leaked'
         for family in ('-4', '-6'):
-            assert '10000:' not in run('ip', family, 'rule', 'show').stdout
+            assert '29100:' not in run('ip', family, 'rule', 'show').stdout
+        assert run('ip', '-4', 'rule', 'show').stdout == baseline
+        print('PASS H2 policy routing coexistence and cleanup')
         print('PASS managed routes, sysctls, check, pause/resume, repair, cleanup')
 
+        archive()
+        docs = (docs[0], b'network={enabled=true;placement="after";interfaces=["enp1s0","enp2s0","ut+"];};')
+        process = start()
+        try:
+            rules = run('nft', 'list', 'table', 'inet', 'smithproxy_networkd').stdout
+            assert 'iifname "ut*"' in rules and 'iifname "enp1s0"' in rules
+        finally:
+            stop(process)
+        print('PASS mixed interface names and tunnel prefix')
         archive()
         # A conflict in the second family must be detected before any first-family mutation.
         run('ip', '-6', 'route', 'add', 'blackhole', '2001:db8::/32', 'table', '100')
         start(False)
         assert not routes('-4') and 'blackhole' in routes('-6')
         run('ip', '-6', 'route', 'del', 'blackhole', '2001:db8::/32', 'table', '100')
-        run('ip', 'rule', 'add', 'priority', '10000', 'from', '192.0.2.0/24', 'table', '100')
+        run('ip', 'rule', 'add', 'priority', '29100', 'from', '192.0.2.0/24', 'table', '100')
         start(False)
         assert '192.0.2.0/24' in run('ip', 'rule', 'show').stdout
         assert not routes('-4') and not routes('-6')
-        run('ip', 'rule', 'del', 'priority', '10000', 'from', '192.0.2.0/24', 'table', '100')
+        run('ip', 'rule', 'del', 'priority', '29100', 'from', '192.0.2.0/24', 'table', '100')
         print('PASS foreign table and rule preservation')
 
         # Failing nftables commit must roll back freshly created policy routing.
@@ -121,9 +139,27 @@ def isolated(build):
         assert all(Path('/proc/sys/net', key).read_text() == value for key, value in previous.items())
         print('PASS routing and tracked sysctl rollback after firewall rejection')
 
+        # Replacing an owned entry with an identical untagged one transfers
+        # ownership to the operator. Never delete the replacement on shutdown.
+        process = start()
+        try:
+            for family in ('-4', '-6'):
+                run('ip', family, 'rule', 'del', 'priority', '29100')
+                run('ip', family, 'rule', 'add', 'priority', '29100', 'fwmark', '1/1', 'lookup', '100')
+                run('ip', family, 'route', 'replace', 'local', 'default', 'dev', 'lo',
+                    'table', '100', 'proto', 'static')
+        finally:
+            stop(process)
+        for family in ('-4', '-6'):
+            assert '29100:' in run('ip', family, 'rule', 'show').stdout
+            assert 'local default dev lo' in routes(family)
+            run('ip', family, 'rule', 'del', 'priority', '29100')
+            run('ip', family, 'route', 'del', 'local', 'default', 'dev', 'lo', 'table', '100')
+        print('PASS administrator replacements survive shutdown')
+
         for family in ('-4', '-6'):
             run('ip', family, 'route', 'add', 'local', 'default', 'dev', 'lo', 'table', '100')
-            run('ip', family, 'rule', 'add', 'priority', '10000', 'fwmark', '1/1', 'lookup', '100')
+            run('ip', family, 'rule', 'add', 'priority', '29100', 'fwmark', '1/1', 'lookup', '100')
         process = start()
         try:
             control('--check')
@@ -131,7 +167,7 @@ def isolated(build):
             stop(process)
         assert routes('-4') and routes('-6'), 'borrowed routes removed'
         for family in ('-4', '-6'):
-            assert '10000:' in run('ip', family, 'rule', 'show').stdout
+            assert '29100:' in run('ip', family, 'rule', 'show').stdout
         print('PASS borrowed route/rule preservation')
 
 

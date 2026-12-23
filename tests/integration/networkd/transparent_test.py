@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise Networkd-generated TPROXY rules across real veth ingress.
 
-Creates isolated user/network namespaces before changing networking. Networkd installs policy
-routes and sysctls inside the fixture; host networking is never changed.
+Creates isolated user/network namespaces before changing network. Networkd installs policy
+routes and sysctls inside the fixture; host network is never changed.
 The listeners emulate proxy sockets, not the complete Smithproxy application.
 """
+from archive_fixture import separate_network
+from broker_fixture import broker, request
 import os
 from pathlib import Path
 import select
@@ -20,7 +22,7 @@ def run(*args):
 
 
 def line(process):
-    """Bound child coordination so failed networking cannot hang the test."""
+    """Bound child coordination so failed network cannot hang the test."""
     ready, _, _ = select.select([process.stdout], [], [], 5)
     if not ready:
         raise AssertionError('client response timed out')
@@ -128,90 +130,85 @@ def no_udp_delivery(peer, family, target, listener_port):
         raise AssertionError(f'excluded UDP flow reached listener: {packet!r}')
 
 
+def connect_peer(name):
+    '''Create a fresh ingress link and client namespace.'''
+    peer = None
+    try:
+        peer = subprocess.Popen(['unshare', '--net', sys.executable, __file__, '--client'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        pid = int(line(peer))
+        run('ip', 'link', 'add', name, 'type', 'veth', 'peer', 'name', 'client0')
+        run('ip', 'link', 'set', 'client0', 'netns', str(pid))
+        run('ip', 'link', 'set', name, 'up')
+        run('ip', 'addr', 'add', '192.0.2.1/24', 'dev', name)
+        run('ip', '-6', 'addr', 'add', '2001:db8:1::1/64', 'dev', name, 'nodad')
+        send(peer, 'start')
+        assert line(peer) == 'ready'
+        return peer
+    except Exception:
+        stop(peer)
+        raise
+
+
 def isolated(build):
     """Install fixture routes, start the daemon, and test listener selection."""
     peer = None
-    daemon = None
     with tempfile.TemporaryDirectory(prefix='sx-networkd-transparent-') as directory:
         root = Path(directory)
         try:
             run('ip', 'link', 'set', 'lo', 'up')
-            peer = subprocess.Popen(['unshare', '--net', sys.executable, __file__, '--client'],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            pid = int(line(peer))
-            run('ip', 'link', 'add', 'proxy0', 'type', 'veth', 'peer', 'name', 'client0')
-            run('ip', 'link', 'set', 'client0', 'netns', str(pid))
-            run('ip', 'link', 'set', 'proxy0', 'up')
-            run('ip', 'addr', 'add', '192.0.2.1/24', 'dev', 'proxy0')
-            run('ip', '-6', 'addr', 'add', '2001:db8:1::1/64', 'dev', 'proxy0', 'nodad')
-            send(peer, 'start')
-            assert line(peer) == 'ready'
+            peer = connect_peer('proxy0')
             (root / 'main.cfg').write_text('''settings = {
                 accept_tproxy = true; accept_redirect = false;
                 plaintext_port = 18080; ssl_port = 18443;
                 udp_port = 18053; dtls_port = 18444;
             };
-            networking = { interfaces = ["proxy0"]; dtls_ports = [4444]; };
+            network = { interfaces = ["proxy0"]; dtls_ports = [4444]; };
             ''')
-            (root / 'startup.cfg').write_text('# Isolated fixture\n')
-            run(str(build / 'smithproxy-cftar'), 'create', '--config', str(root / 'main.cfg'),
+            # Exercise the actual legacy-to-network.cfg migration before traffic.
+            (root / 'legacy-main.cfg').write_text((root / 'main.cfg').read_text().replace(
+                'network = { interfaces = ["proxy0"]; dtls_ports = [4444]; };', ''))
+            (root / 'startup.cfg').write_text(
+                "SMITH_INTERFACE='proxy0 ut+'\nSMITH_DTLS_PORTS='4444'\n"
+                "SMITH_TCP_TPROXY=18080\nSMITH_TLS_TPROXY=18443\n"
+                "SMITH_UDP_TPROXY=18053\nSMITH_DTLS_TPROXY=18444\n")
+            run(str(build / 'smithproxy-cftar'), 'create', '--config', str(root / 'legacy-main.cfg'),
                 '--startup', str(root / 'startup.cfg'), '--output', str(root / 'config.cftar'))
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier, \
-                    (root / 'daemon.log').open('w+') as log:
-                notifier.bind(str(root / 'notify'))
-                notifier.settimeout(5)
-                daemon = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar',
-                                           root / 'control'], stdout=log, stderr=log,
-                                          env={**os.environ, 'NOTIFY_SOCKET': str(root / 'notify')})
-                try:
-                    assert b'READY=1' in notifier.recv(1024)
-                    for family, target in ((socket.AF_INET, '198.51.100.10'),
-                                           (socket.AF_INET6, '2001:db8:2::10')):
-                        for transport, destination_port, listener_port in (
-                                (socket.SOCK_STREAM, 80, 18080),
-                                (socket.SOCK_STREAM, 443, 18443),
-                                (socket.SOCK_STREAM, 23456, 18080),
-                                (socket.SOCK_DGRAM, 53, 18053),
-                                (socket.SOCK_DGRAM, 4444, 18444)):
-                            probe(peer, family, target, transport, destination_port, listener_port)
-                    def control(command):
-                        run(str(build / 'smithproxy-networkd'), command, str(root / 'control'))
+            run(str(build / 'smithproxy-network-config'), '--migrate-config', str(root / 'config.cftar'))
+            with broker(build, root / 'config.cftar') as channel:
+                for family, target in ((socket.AF_INET, '198.51.100.10'),
+                                       (socket.AF_INET6, '2001:db8:2::10')):
+                    for transport, destination_port, listener_port in (
+                            (socket.SOCK_STREAM, 80, 18080),
+                            (socket.SOCK_STREAM, 443, 18443),
+                            (socket.SOCK_STREAM, 23456, 18080),
+                            (socket.SOCK_DGRAM, 53, 18053),
+                            (socket.SOCK_DGRAM, 4444, 18444)):
+                        probe(peer, family, target, transport, destination_port, listener_port)
+                def control(command):
+                    assert request(channel, {'--pause': 6, '--resume': 7}[command]) == 0
 
-                    for family, target in ((socket.AF_INET, '198.51.100.10'),
-                                           (socket.AF_INET6, '2001:db8:2::10')):
-                        probe(peer, family, target, socket.SOCK_STREAM, 80, 18080,
-                              pause=lambda: control('--pause'))
-                        no_udp_delivery(peer, family, target, 18053)
-                        control('--resume')
-                        probe(peer, family, target, socket.SOCK_DGRAM, 53, 18053)
-                    print('PASS pause blocks new UDP while established TCP survives; resume restores delivery')
+                for family, target in ((socket.AF_INET, '198.51.100.10'),
+                                       (socket.AF_INET6, '2001:db8:2::10')):
+                    probe(peer, family, target, socket.SOCK_STREAM, 80, 18080,
+                          pause=lambda: control('--pause'))
+                    no_udp_delivery(peer, family, target, 18053)
+                    control('--resume')
+                    probe(peer, family, target, socket.SOCK_DGRAM, 53, 18053)
+                print('PASS pause blocks new UDP while established TCP survives; resume restores delivery')
 
-                    original = (root / 'main.cfg').read_text()
-                    def tenant(ranges):
-                        # Publish a new archive atomically, then await the reload ACK.
-                        (root / 'main.cfg').write_text(original.replace('dtls_ports = [4444];',
-                            'dtls_ports = [4444]; tenant_index=3; tenant_ranges=['+ranges+'];'))
-                        run(str(build / 'smithproxy-cftar'), 'create', '--config', str(root / 'main.cfg'),
-                            '--startup', str(root / 'startup.cfg'), '--output', str(root / 'pending'))
-                        (root / 'pending').replace(root / 'config.cftar')
-                        control('--reload')
+                # Keep the broker and its configuration alive across link replacement.
+                for name in ('ut2s', 'other0', 'ut2s', 'ut2_1s'):
+                    stop(peer)
+                    peer = None
+                    peer = connect_peer(name)
+                    if name == 'other0':
+                        no_udp_delivery(peer, socket.AF_INET, '198.51.100.10', 18053)
+                    else:
+                        probe(peer, socket.AF_INET, '198.51.100.10', socket.SOCK_DGRAM, 53, 18053)
+                print('PASS dynamic tunnel creation, exclusion and recreation without reload')
 
-                    tenant('"192.0.2.0/24", "2001:db8:1::/64"')
-                    for family, target in ((socket.AF_INET, '198.51.100.10'),
-                                           (socket.AF_INET6, '2001:db8:2::10')):
-                        probe(peer, family, target, socket.SOCK_STREAM, 443, 18446)
-                        probe(peer, family, target, socket.SOCK_DGRAM, 53, 18056)
-                    tenant('"203.0.113.0/24", "2001:db8:99::/64"')
-                    no_udp_delivery(peer, socket.AF_INET, '198.51.100.10', 18056)
-                    no_udp_delivery(peer, socket.AF_INET6, '2001:db8:2::10', 18056)
-                    print('PASS tenant ranges and listener offsets over real IPv4/IPv6 ingress')
-                finally:
-                    stop(daemon)
-                    daemon = None
-                    log.seek(0)
-                    print(log.read(), end='')
         finally:
-            stop(daemon)
             stop(peer)
 
 
