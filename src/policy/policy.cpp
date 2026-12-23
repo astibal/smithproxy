@@ -534,13 +534,29 @@ bool PolicyRule::match_roles(const std::vector<baseHostCX*>& left,
                              const std::vector<baseHostCX*>& right,
                              const sx::net::InterfaceSnapshot& network) const {
     if(cfg_err_is_disabled) return true;
+    static const logan_lite log{"policy.roles"};
     auto matches = [&](const auto& endpoints, const std::string& role, bool ingress) {
         if(role.empty()) return true;
-        if(endpoints.empty()) return false;
+        const char* side = ingress ? "ingress" : "egress";
+
+        if(endpoints.empty()) {
+            _deb("policy=%s side=%s result=no-endpoints", policy_name.c_str(), side);
+            return false;
+        }
         for(auto* cx : endpoints) {
-            if(!cx || !cx->com()) return false;
-            const auto actual = network.interface_role(ingress ? cx->com()->ingress_ifindex() : cx->com()->egress_ifindex());
-            if(!actual || *actual != role) return false;
+            if(!cx || !cx->com()) {
+                _deb("policy=%s side=%s result=no-endpoint-transport", policy_name.c_str(), side);
+                return false;
+            }
+            const auto ifindex = ingress ? cx->com()->ingress_ifindex() : cx->com()->egress_ifindex();
+            const auto actual = network.interface_role(ifindex);
+            const bool matched = actual && *actual == role;
+
+            _deb("policy=%s side=%s generation=%llu ifindex=%u expected=%s actual=%s matched=%d",
+                 policy_name.c_str(), side, static_cast<unsigned long long>(network.generation),
+                 ifindex, role.c_str(), actual ? actual->c_str() : "unknown", matched);
+
+            if(!matched) return false;
         }
         return true;
     };

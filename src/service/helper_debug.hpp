@@ -12,7 +12,7 @@
 // credentials or arbitrary reply text to this interface.
 namespace sx::helper_debug {
 
-enum class Service { comm, priv_broker, gre, webhook, sift, auth, count };
+enum class Service { comm, priv_broker, gre, webhook, sift, auth, relay, count };
 using Sink = void (*)(Service, int, std::uint64_t, std::string_view, std::string_view);
 inline std::atomic<Sink> sink{nullptr};
 using Filter = bool (*)(Service, int);

@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include "smith_cli2_commands.hpp"
 
 #include "config_cli2_admin.hpp"
@@ -655,15 +656,31 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
         .help("Show event list")
         .available_if(exec_mode)
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
-            std::ostringstream output;
-            auto& events = Log::get()->events();
-            const auto lock = std::scoped_lock(events.events_lock());
-            for (const auto& [id, event] : events.entries()) {
-                const bool has_detail = events.event_details().find(id) != events.event_details().end();
-                const auto d = context.decor();
-                output << (has_detail ? d.warning("* ") : "  ") << d.key(std::to_string(id) + ":")
-                       << ' ' << event << '\n';
+            struct EventRow {
+                std::uint64_t id;
+                std::string text;
+                bool has_detail;
+            };
+            std::vector<EventRow> rows;
+            {
+                auto& events = Log::get()->events();
+                const auto lock = std::scoped_lock(events.events_lock());
+                rows.reserve(events.entries().size());
+
+                for (const auto& [id, event] : events.entries())
+                    rows.push_back({id, event, events.event_details().count(id) != 0});
             }
+
+            std::ostringstream output;
+            const auto d = context.decor();
+            const auto failed_reports = sx::event_log::failed_reports.load();
+
+            if (failed_reports)
+                output << "Failed diagnostic reports: " << failed_reports << '\n';
+
+            for (const auto& row : rows)
+                output << (row.has_detail ? d.warning("* ") : "  ")
+                       << d.key(std::to_string(row.id) + ":") << ' ' << row.text << '\n';
             context.print(output.str());
             return 0;
         });
@@ -681,13 +698,20 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             unsigned long long id = 0;
             const auto& value = invocation.arguments.front();
             std::from_chars(value.data(), value.data() + value.size(), id);
-            auto& events = Log::get()->events();
-            const auto lock = std::scoped_lock(events.events_lock());
-            const auto found = events.event_details().find(id);
-            if (found == events.event_details().end())
-                context.print(libcli2::Style::warning, "no details for this event id " + std::to_string(id));
+            std::optional<std::string> detail;
+            {
+                auto& events = Log::get()->events();
+                const auto lock = std::scoped_lock(events.events_lock());
+                const auto found = events.event_details().find(id);
+
+                if (found != events.event_details().end())
+                    detail = found->second;
+            }
+
+            if (detail)
+                context.print(*detail);
             else
-                context.print(found->second);
+                context.print(libcli2::Style::warning, "no details for this event id " + std::to_string(id));
             return 0;
         });
 

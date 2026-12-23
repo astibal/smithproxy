@@ -127,11 +127,11 @@ def init_settings(cn, c, ou=None, o=None, l=None, s=None, def_subj_ca=None, def_
         "grant_ca": "false"
     }
 
-    # print("config to be written: %s" % (r,))
-
+    # The workspace belongs to this invocation and disappears after publication.
+    persisted = {name: value for name, value in r.items() if name != "path"}
     try:
         with open(os.path.join(SETTINGS["path"], "sslca.json"), "w") as f:
-            json.dump(r, f, indent=4)
+            json.dump(persisted, f, indent=4)
 
     except Exception as e:
         print(Options.indent*" " + "write_default_settings: exception caught: " + str(e))
@@ -144,6 +144,9 @@ def load_settings():
             r = json.load(f)
             if(Options.debug): print(Options.indent*" " + "load_settings: loaded settings: {}", str(r))
 
+            # Older archives can carry a directory from a previous installation.
+            # Always keep the workspace selected by init_directories().
+            r["path"] = SETTINGS["path"]
             SETTINGS = r
 
     except Exception as e:
@@ -159,8 +162,8 @@ def load_key(fnm, pwd=None):
         return serialization.load_pem_private_key(key_file.read(), password=pwd, backend=default_backend())
 
 
-def generate_ec_key(curve=ec.SECP256R1):
-    return ec.generate_private_key(curve=curve, backend=default_backend())
+def generate_ec_key(curve=None):
+    return ec.generate_private_key(curve=curve or ec.SECP256R1(), backend=default_backend())
 
 
 def save_key(key, keyfile, passphrase=None):
@@ -262,7 +265,8 @@ def generate_csr(key, profile, sans_dns=None, sans_ip=None, isca=False, custom_s
     else:
         builder = builder.add_extension(x509.KeyUsage(crl_sign=False, key_cert_sign=False,
                                                       digital_signature=True, content_commitment=False,
-                                                      key_encipherment=True, data_encipherment=False,
+                                                      key_encipherment=isinstance(key, rsa.RSAPrivateKey),
+                                                      data_encipherment=False,
                                                       key_agreement=False, encipher_only=False,
                                                       decipher_only=False),
                                         critical=True)

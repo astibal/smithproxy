@@ -65,7 +65,7 @@ private:
     // Perform the complete privileged read, hash, and archive validation pass.
     sx::reload::ReloadResult check(bool force);
     // Publish a failed observation and conservatively require a restart.
-    sx::reload::ReloadResult fail(std::string detail);
+    sx::reload::ReloadResult fail(std::string detail, const char* phase);
 
     std::string path_;
     ReadArchive read_archive_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <service/helper_debug.hpp>
+#include <service/event_log.hpp>
 #include <log/logan.hpp>
 #include <array>
 #include <unistd.h>
@@ -10,7 +11,7 @@ namespace sx::helper_debug {
 inline auto &loggers() {
     static std::array<logan_lite, static_cast<std::size_t>(Service::count)> values{
         logan_lite{"sys.comm"},    logan_lite{"sys.priv_broker"}, logan_lite{"sys.gre"},
-        logan_lite{"sys.webhook"}, logan_lite{"sys.sift"},  logan_lite{"sys.auth"}};
+        logan_lite{"sys.webhook"}, logan_lite{"sys.sift"},  logan_lite{"sys.auth"}, logan_lite{"sys.relay"}};
     return values;
 }
 
@@ -37,6 +38,14 @@ inline void install_logging() {
         +[](Service service, int level, std::uint64_t id, std::string_view event,
             std::string_view detail) {
             auto &specific = loggers().at(static_cast<std::size_t>(service));
+
+            if (event == "channel-retired" || event == "receive-error")
+                sx::event_log::write(socle::log::level::WAR, specific.topic() + " helper channel retired",
+                                     "exchange=" + std::to_string(id) + " " + std::string(detail));
+
+            if (event == "relay-errors")
+                sx::event_log::write(socle::log::level::WAR, "CLI relay errors", detail);
+
             auto &logger = specific.level()->level() >= static_cast<unsigned>(level)
                                ? specific
                                : common_logger();

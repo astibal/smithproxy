@@ -50,3 +50,42 @@ unshare -Urn -- sh -c 'ip link set lo up && python3 tests/tls/starttls_socks_int
 
 `--implicit-tls` selects this single scenario instead of the STARTTLS matrix.
 It permits the stable test origin certificate regardless of expiry or trust.
+
+## TLS parameter alignment
+
+The Linux native CTest gate includes seven `align_crypto_params` tests.
+Run them independently with the existing Debug test build.
+
+```sh
+ctest --test-dir build -L '^align_crypto_params$' -j5 --output-on-failure
+```
+
+Each test creates a fresh network namespace, uses loopback only and provisions
+a temporary CA. The host needs CPython with the OpenSSL message callback,
+cryptography, OpenSSL 3, iproute2, nftables and permission to create network
+namespaces. Missing prerequisites fail the test. No public DNS is required.
+
+SOCKS5 and HTTP CONNECT target literal IPv4 and IPv6 addresses. REDIRECT and
+TPROXY use separate kernel paths inside the namespace. Each path runs TLS 1.2
+and 1.3, verifies the returned identity and checks the actual HTTP response.
+The client and origin report their own negotiated parameters and reuse state.
+
+| Profile | Client resumes | Proxy resumes upstream |
+| --- | --- | --- |
+| Alignment enabled | No | Yes |
+| Alignment enabled, right reuse disabled | No | No |
+| Alignment disabled | Yes | Yes |
+
+The first connection is always fresh. Later connections vary groups, ALPN,
+cipher or signature independently and run two clients concurrently against
+one origin. Separate cases exercise an origin restart, disjoint offers, two
+versions on a shared endpoint and address changes with a shared SSL context.
+The identity suite uses SOCKS5 for generated, custom and incomplete key pairs,
+certificate policy rejection and missing OCSP staples.
+
+Two HTTP CONNECT cases keep a single daemon and origin context per TLS version.
+`mixed` selects ON and OFF by source address, checks reuse on both legs with
+identical client settings, then holds both requests open at the same origin.
+`reload` publishes ON → OFF → ON via CFtar and runs `execute reload` through
+the CLI. OFF starts cold, then resumes. Restoring ON reuses its previous ticket
+and once again rejects a client offering only the other TLS version.

@@ -13,6 +13,8 @@ sys.path.append('/usr/share/smithproxy/infra/bend')
 from askbot import ask_bot
 from askbot import ask_bot_filter_int
 
+from cryptography.hazmat.primitives.asymmetric import ec
+
 import sxyca
 from cftarcerts import certificate_workspace
 
@@ -167,17 +169,35 @@ def generate_ca(enctype='rsa', key_size=2048, custom_subject=None):
     return ca_key, ca_cert
 
 
-def generate_server_cert(ca_key, ca_cert):
-    print("     - generating server certificate == ")
-    # generate default server key and certificate & sign by CA
-    srv_key = sxyca.generate_rsa_key(2048)
-    srv_csr = sxyca.generate_csr(srv_key, "srv")
-    srv_cert = sxyca.sign_csr(ca_key, srv_csr, "srv", cacert=ca_cert)
+SERVER_CURVES = {"-ec256": ec.SECP256R1, "-ec384": ec.SECP384R1}
 
-    sxyca.save_key(srv_key, os.path.join(sxyca.SETTINGS["path"], "srv-key.pem"))
-    sxyca.save_certificate(srv_cert, os.path.join(sxyca.SETTINGS["path"], "srv-cert.pem"))
 
-    return srv_key, srv_cert
+def generate_server_cert(ca_key, ca_cert, suffix=""):
+    # The leaf key is independent of the issuing CA's key type.
+    key = sxyca.generate_ec_key(SERVER_CURVES[suffix]()) if suffix else sxyca.generate_rsa_key(2048)
+    csr = sxyca.generate_csr(key, "srv")
+    cert = sxyca.sign_csr(ca_key, csr, "srv", cacert=ca_cert)
+
+    sxyca.save_key(key, f"srv-key{suffix}.pem")
+    sxyca.save_certificate(cert, f"srv-cert{suffix}.pem")
+    return key, cert
+
+
+def pending_ec_pairs(renew_ca):
+    # Backfill existing RSA installations without rotating their default key.
+    directory = sxyca.SETTINGS["path"]
+
+    for suffix in SERVER_CURVES:
+        cert = os.path.join(directory, f"srv-cert{suffix}.pem")
+        key = os.path.join(directory, f"srv-key{suffix}.pem")
+        have_cert = os.path.isfile(cert)
+        have_key = os.path.isfile(key)
+
+        if have_cert != have_key:
+            raise ValueError(f"Incomplete server pair {suffix}. Repair it before renewal.")
+
+        if renew_ca or not have_cert or should_generate_cert(cert):
+            yield suffix
 
 
 def ttl_filter(val):
@@ -256,6 +276,11 @@ def check_certificates(etc_dir, assume_yes=True, dry_run=False, enforced=False,
         print("   - doesn't exist, generating!")
         gen_srv = True
 
+    pending = list(pending_ec_pairs(gen_ca))
+
+    for suffix in pending:
+        print(f"   - Server pair {suffix} will be generated")
+
     print("== checking portal cert ==")
 
     ca_file = os.path.join(sxyca.SETTINGS["path"], "ca-cert.pem")
@@ -329,6 +354,9 @@ def check_certificates(etc_dir, assume_yes=True, dry_run=False, enforced=False,
                 print("   - GENERATED")
             else:
                 print("   - E: failed")
+
+        for suffix in pending:
+            generate_server_cert(ca_key, ca_cert, suffix)
 
         if gen_prt:
             print("\n   - Portal certificate:")

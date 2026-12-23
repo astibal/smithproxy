@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include "cfg_archive_monitor.hpp"
 
 #include <service/cfgapi/cfg_archive.hpp>
@@ -72,13 +73,21 @@ sx::reload::ReloadResult CfgArchiveMonitor::reload_now() {
 
 void CfgArchiveMonitor::accept(std::string_view payload) {
     const auto hash = payload_hash(payload);
-    std::lock_guard lock(state_lock_);
-    accepted_hash_ = hash;
-    detected_hash_.clear();
-    last_error_.clear();
-    have_attempted_signature_ = false;
-    metadata_fast_paths_remaining_ = 0;
-    change_detected_.store(false, std::memory_order_release);
+    bool recovered;
+    {
+        std::lock_guard lock(state_lock_);
+        accepted_hash_ = hash;
+        detected_hash_.clear();
+        recovered = !last_error_.empty();
+        last_error_.clear();
+        have_attempted_signature_ = false;
+        metadata_fast_paths_remaining_ = 0;
+        change_detected_.store(false, std::memory_order_release);
+    }
+
+    if(recovered)
+        sx::event_log::write(socle::log::level::NOT, "configuration archive monitor recovered",
+                             "source=internal-publication");
     config_log().dia("configuration archive monitor accepted internal publication");
 }
 
@@ -96,13 +105,24 @@ std::string CfgArchiveMonitor::last_error() const {
     return last_error_;
 }
 
-sx::reload::ReloadResult CfgArchiveMonitor::fail(std::string detail) {
+// Retain the detailed error for status queries and emit once per failure period.
+sx::reload::ReloadResult CfgArchiveMonitor::fail(std::string detail, const char* phase) {
+
     config_log().err("configuration archive monitor failed: %s", detail.c_str());
-    std::lock_guard lock(state_lock_);
-    detected_hash_.clear();
-    last_error_ = std::move(detail);
-    change_detected_.store(true, std::memory_order_release);
-    return {sx::reload::ReloadStatus::failed, version_.load(), last_error_};
+    bool first;
+    const auto version = version_.load();
+    {
+        std::lock_guard lock(state_lock_);
+        first = last_error_.empty();
+        detected_hash_.clear();
+        last_error_ = detail;
+        change_detected_.store(true, std::memory_order_release);
+    }
+
+    if(first)
+        sx::event_log::write(socle::log::level::WAR, "configuration archive monitor failed",
+                             std::string("phase=") + phase + " version=" + std::to_string(version));
+    return {sx::reload::ReloadStatus::failed, version, std::move(detail)};
 }
 
 sx::reload::ReloadResult CfgArchiveMonitor::check(bool force) {
@@ -111,7 +131,7 @@ sx::reload::ReloadResult CfgArchiveMonitor::check(bool force) {
         before = signature();
     }
     catch(const std::exception& error) {
-        return fail(error.what());
+        return fail(error.what(), "stat");
     }
 
     {
@@ -141,7 +161,7 @@ sx::reload::ReloadResult CfgArchiveMonitor::check(bool force) {
     std::string payload;
     if(read_archive_(path_, payload) != 0) {
         return fail(
-            "cannot read configuration archive: " + std::string(std::strerror(errno)));
+            "cannot read configuration archive: " + std::string(std::strerror(errno)), "read");
     }
 
     try {
@@ -153,14 +173,25 @@ sx::reload::ReloadResult CfgArchiveMonitor::check(bool force) {
         }
 
         const auto hash = payload_hash(payload);
+        bool unchanged;
+        bool recovered = false;
         {
             std::lock_guard lock(state_lock_);
-            if(hash == accepted_hash_) {
+            unchanged = hash == accepted_hash_;
+
+            if(unchanged) {
                 detected_hash_.clear();
+                recovered = !last_error_.empty();
                 last_error_.clear();
                 change_detected_.store(false, std::memory_order_release);
-                return {sx::reload::ReloadStatus::unchanged, version_.load(), {}};
             }
+        }
+
+        if(unchanged) {
+            if(recovered)
+                sx::event_log::write(socle::log::level::NOT, "configuration archive monitor recovered",
+                                     "source=accepted-archive");
+            return {sx::reload::ReloadStatus::unchanged, version_.load(), {}};
         }
 
         // Validation is diagnostic only. Even an invalid external replacement
@@ -171,15 +202,20 @@ sx::reload::ReloadResult CfgArchiveMonitor::check(bool force) {
         {
             std::lock_guard lock(state_lock_);
             detected_hash_ = hash;
+            recovered = !last_error_.empty();
             last_error_.clear();
             change_detected_.store(true, std::memory_order_release);
         }
+
+        if(recovered)
+            sx::event_log::write(socle::log::level::NOT, "configuration archive monitor recovered",
+                                 "source=external-archive version=" + std::to_string(next_version));
         config_log().noti("external configuration archive change detected: version=%llu",
                           static_cast<unsigned long long>(next_version));
         return {sx::reload::ReloadStatus::published, next_version, {}};
     }
     catch(const std::exception& error) {
-        return fail(error.what());
+        return fail(error.what(), "inspect");
     }
 }
 

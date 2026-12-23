@@ -456,6 +456,7 @@ add_executable(smithproxy
         src/service/http/jsonize_config.cpp
         src/service/http/request.hpp
         src/service/http/request.cpp
+        src/service/http/async_request.cpp
         src/service/http/async_request.hpp
         src/service/http/webhooks.hpp
         src/service/http/webhooks.cpp
@@ -844,6 +845,8 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/proxy/nbrhood_tests.cpp
                 tests/unit/service/http/webhooks_tests.cpp
                 tests/unit/service/http/webhook_lifetime_tests.cpp
+                src/service/http/async_request.cpp
+                src/service/webhook/webhook_broker.cpp
                 src/service/http/request.cpp)
         target_compile_options(sx_gtests_webhook_lifetime PRIVATE
                 -include ${PROJECT_SOURCE_DIR}/tests/unit/service/http/webhook_runtime_stub.hpp)
@@ -1080,7 +1083,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 PkgConfig::PCRE2 pthread crypto ssl)
         target_link_libraries(sx_gtests_httpconnect gtest gtest_main)
         target_link_libraries(sx_gtests_reloadable gtest gtest_main pthread)
-        target_link_libraries(sx_gtests_network_context gtest gtest_main pthread
+        target_link_libraries(sx_gtests_network_context gtest gtest_main pthread socle_common_lib
                 nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_priv_broker gtest gtest_main socle_lib pthread crypto ssl)
@@ -1383,6 +1386,19 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         --smithproxy $<TARGET_FILE:smithproxy>
                         --source ${PROJECT_SOURCE_DIR}
                         --connections 32 --concurrency 8 --failures 16)
+                # Each path gets a private network namespace and its own ticket cache.
+                if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    foreach(path socks5 connect redirect tproxy identities mixed reload)
+                        add_test(NAME integration.align_crypto_params.${path}
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/tls/align_crypto_params.py
+                                $<TARGET_FILE:smithproxy> --path ${path})
+                        set_tests_properties(integration.align_crypto_params.${path}
+                                PROPERTIES LABELS "native;integration;tls;align_crypto_params"
+                                TIMEOUT 300)
+                    endforeach()
+                endif()
+
                 add_test(NAME integration.starttls_socks
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/tls/starttls_socks_integration.py
@@ -1514,6 +1530,13 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         --native-archive ${SMITHPROXY_DEFAULT_CFTAR} --from-schema 1051)
                 set_tests_properties(integration.cftar_capture_schema_upgrade
                         PROPERTIES LABELS "native;integration;config;capture" TIMEOUT 120 RUN_SERIAL TRUE)
+                add_test(NAME integration.cftar_tls_schema_upgrade
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/process/cftar_schema_upgrade.py
+                        $<TARGET_FILE:smithproxy>
+                        --native-archive ${SMITHPROXY_DEFAULT_CFTAR} --from-schema 1058)
+                set_tests_properties(integration.cftar_tls_schema_upgrade
+                        PROPERTIES LABELS "native;integration;config;tls" TIMEOUT 120 RUN_SERIAL TRUE)
                 set_tests_properties(integration.cftar_schema_upgrade
                         PROPERTIES LABELS "native;integration;config" TIMEOUT 120 RUN_SERIAL TRUE)
                 add_test(NAME integration.redirect
@@ -1539,6 +1562,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/sslca/private_key_permissions.py
                         --source ${PROJECT_SOURCE_DIR})
+                add_test(NAME integration.sslca_cftar
+                        COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/tests/sslca/cftar_workspace.py
+                        $<TARGET_FILE:smithproxy-cftar> ${SMITHPROXY_DEFAULT_CFTAR})
+                set_tests_properties(integration.sslca_cftar PROPERTIES
+                        LABELS "native;integration;config" TIMEOUT 30)
                 add_test(NAME unit.patch_runner_cpu_faults
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/patch-runner/test-cpu-monitor-faults.py)

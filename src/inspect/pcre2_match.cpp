@@ -1,4 +1,5 @@
 #include <inspect/pcre2_match.hpp>
+#include <service/helper_debug.hpp>
 
 #include <array>
 #include <memory>
@@ -85,8 +86,9 @@ Pcre2Match::Pcre2Match(std::string& expression, Pcre2Limits limits)
 }
 
 Pcre2Match::Pcre2Match(std::string& expression, unsigned int offset,
-                       unsigned int bytes, Pcre2Limits limits)
-    : simpleMatch(expression, offset, bytes), limits_(limits) {
+                       unsigned int bytes, Pcre2Limits limits, std::string diagnostic_name)
+    : simpleMatch(expression, offset, bytes), limits_(limits),
+      diagnostic_name_(helper_debug::field(diagnostic_name)) {
 
     compile(expression);
 }
@@ -244,7 +246,8 @@ void Pcre2Match::report_match_error(int error_code) {
 
     if(first_or_power_of_two) {
         try {
-            _err("Pcre2Match: match failed %llu times: %s (code %d)",
+            _err("Pcre2Match: signature=%s match failed %llu times: %s (code %d), effect=no-match",
+                 diagnostic_name_.empty() ? "unknown" : diagnostic_name_.c_str(),
                  static_cast<unsigned long long>(count), error_name(error_code), error_code);
         }
         catch(std::bad_alloc const&) {
