@@ -25,6 +25,26 @@ backend::backend() : context_(nft_ctx_new(NFT_CTX_DEFAULT)) {
 
 // Closing the netlink socket releases ephemeral tables; timed leases persist.
 backend::~backend() {
+    // A timed lease may outlive Core. Drop only an empty table that this
+    // netlink socket owns. An unreadable snapshot must preserve the leases.
+    if(active_) {
+        try {
+            const auto table = active_->table + "_blackhole";
+            const auto snapshot = nlohmann::json::parse(execute("list table inet " + table + "\n"));
+            bool empty = true;
+            for(const auto& item : snapshot.at("nftables")) {
+                if(item.contains("element") ||
+                   (item.contains("set") && item.at("set").contains("elem"))) {
+                    empty = false;
+                    break;
+                }
+            }
+
+            if(empty) execute("delete table inet " + table + "\n");
+        } catch(const std::exception&) {
+            // Keep persistent state if the kernel cannot confirm it is empty.
+        }
+    }
     nft_ctx_free(context_);
 }
 
@@ -41,7 +61,7 @@ std::string backend::execute(const std::string& commands) {
 // Replace interception and chain placement atomically without discarding timed sets.
 void backend::configure(configuration config) {
     if(active_ && active_->table != config.table) {
-        throw std::runtime_error("changing networking.table requires a restart");
+        throw std::runtime_error("changing network.table requires a restart");
     }
     config.interfaces = resolve_interfaces(config.interfaces);
     const auto snapshot = execute("list ruleset\n");
@@ -142,7 +162,7 @@ void backend::check() {
 // Validate local endpoints immediately before creating the atomic lease update.
 void backend::blackhole(const tuple& flow, unsigned ttl_ms) {
     if(!active_) {
-        throw std::runtime_error("networking is not configured");
+        throw std::runtime_error("network is not configured");
     }
     execute(blackhole_update(*active_, {flow}, ttl_ms));
 }

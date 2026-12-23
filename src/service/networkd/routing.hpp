@@ -5,7 +5,7 @@
 
 namespace sx::networkd {
 // Prepare host prerequisites before publishing interception rules. Only routes
-// created by this process are removed on clean shutdown; borrowed state survives.
+// created by this broker or recovered after a crash are removed on clean shutdown; borrowed state survives.
 class host_network {
   public:
     host_network();

@@ -3,6 +3,8 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <poll.h>
 #include <algorithm>
@@ -32,7 +34,7 @@ template <typename T> message request(unsigned type, unsigned flags, const T& pa
 }
 
 // Append a scalar routing attribute, preserving netlink alignment.
-void attribute(message& bytes, unsigned type, std::uint32_t value) {
+template<typename T> void attribute(message& bytes, unsigned type, T value) {
     const auto offset = NLMSG_ALIGN(bytes.size());
     bytes.resize(offset + RTA_SPACE(sizeof(value)));
     auto* field = reinterpret_cast<rtattr*>(bytes.data() + offset);
@@ -225,6 +227,40 @@ bool same_route(const message& actual, const message& wanted) {
     return true;
 }
 
+// SIGKILL leaves policy routes in the kernel. A private runtime marker lets
+// the next broker reclaim only exact entries we installed in this namespace.
+// The protocol tag also protects an administrator's later replacement.
+constexpr std::uint8_t networkd_protocol = 243;
+
+std::string marker(const message& item) {
+    struct stat identity{};
+    if(::stat("/proc/self/ns/net", &identity) != 0) {
+        throw std::system_error(errno, std::generic_category(), "network namespace identity");
+    }
+
+    auto path = "/run/smithproxy-networkd-" + std::to_string(identity.st_ino) + "-";
+    // The request is generated locally and includes the family and all selectors.
+    constexpr char hex[] = "0123456789abcdef";
+    for(auto byte : item) {
+        path += hex[byte >> 4];
+        path += hex[byte & 15];
+    }
+    return path;
+}
+
+void remember(const message& item) {
+    const auto path = marker(item);
+    const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if(fd >= 0) {
+        ::close(fd);
+        return;
+    }
+
+    // Unprivileged user namespaces may have no writable /run. Normal cleanup
+    // still uses the in-memory ownership list in this case.
+    std::cerr << "NetworkD cannot record routing ownership in /run: " << strerror(errno) << '\n';
+}
+
 // Build the two-family local-delivery routes and their fwmark policy rules.
 std::vector<message> desired_routes(const configuration& config) {
     std::vector<message> result;
@@ -235,7 +271,7 @@ std::vector<message> desired_routes(const configuration& config) {
     for(int family : {AF_INET, AF_INET6}) {
         rtmsg route{};
         route.rtm_family = family;
-        route.rtm_protocol = RTPROT_STATIC;
+        route.rtm_protocol = networkd_protocol;
         route.rtm_scope = family == AF_INET ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE;
         route.rtm_type = RTN_LOCAL;
         auto bytes = request(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, route);
@@ -246,6 +282,7 @@ std::vector<message> desired_routes(const configuration& config) {
         rule.family = family;
         rule.action = FR_ACT_TO_TBL;
         bytes = request(RTM_NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, rule);
+        attribute(bytes, FRA_PROTOCOL, networkd_protocol);
         attribute(bytes, FRA_TABLE, config.routing_table);
         attribute(bytes, FRA_PRIORITY, config.routing_priority);
         attribute(bytes, FRA_FWMARK, config.mark);
@@ -256,7 +293,7 @@ std::vector<message> desired_routes(const configuration& config) {
 }
 
 // Reject collisions instead of replacing another application's routing state.
-bool present(const message& wanted, const configuration& config) {
+bool present(const message& wanted, const configuration& config, bool* tagged = nullptr) {
     const bool rule = reinterpret_cast<const nlmsghdr*>(wanted.data())->nlmsg_type == RTM_NEWRULE;
     rtmsg route_query{};
     fib_rule_hdr rule_query{};
@@ -287,6 +324,16 @@ bool present(const message& wanted, const configuration& config) {
                 throw std::runtime_error("routing table contains foreign routes");
             }
         }
+        if(tagged && rule) {
+            for(const auto& [type, data] : attributes<fib_rule_hdr>(record)) {
+                if(type == FRA_PROTOCOL) {
+                    *tagged = data.size() == 1 && data.front() == networkd_protocol;
+                }
+            }
+        } else if(tagged) {
+            *tagged = reinterpret_cast<const rtmsg*>(record.data() + NLMSG_HDRLEN)->rtm_protocol ==
+                      networkd_protocol;
+        }
         found = true;
     }
     return found;
@@ -299,6 +346,7 @@ void remove(const message& added) {
     header->nlmsg_type = header->nlmsg_type == RTM_NEWROUTE ? RTM_DELROUTE : RTM_DELRULE;
     header->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
     exchange(bytes);
+    ::unlink(marker(added).c_str());
 }
 
 // Limit sysctl writes to the known network prerequisites and legacy TCP tuning.
@@ -351,8 +399,11 @@ host_network::host_network() : state_(std::make_unique<state>()) {}
 host_network::~host_network() {
     for(auto it = state_->owned.rbegin(); it != state_->owned.rend(); ++it) {
         try {
-            if(present(*it, *state_->active)) {
+            bool tagged = false;
+            if(present(*it, *state_->active, &tagged) && tagged) {
                 remove(*it);
+            } else {
+                ::unlink(marker(*it).c_str());
             }
         } catch(const std::exception& error) {
             std::cerr << "routing cleanup: " << error.what() << '\n';
@@ -373,6 +424,7 @@ void host_network::configure(const configuration& config, const std::function<vo
         }
     }
     std::vector<message> added;
+    std::vector<message> recovered;
     std::vector<std::pair<std::string, int>> changed;
     auto next = std::make_unique<configuration>(config);
     try {
@@ -380,19 +432,23 @@ void host_network::configure(const configuration& config, const std::function<vo
             const auto wanted = desired_routes(config);
             std::vector<message> missing;
             for(const auto& item : wanted) {
-                if(!present(item, config)) {
+                bool tagged = false;
+                if(!present(item, config, &tagged)) {
                     missing.push_back(item);
+                } else if(!state_->active && tagged && ::access(marker(item).c_str(), F_OK) == 0) {
+                    recovered.push_back(item);
                 }
             }
             added.reserve(missing.size());
             for(auto& item : missing) {
                 exchange(item);
                 added.push_back(std::move(item));
+                remember(added.back());
             }
         }
         if(config.tproxy && config.manage_sysctls) {
             const auto desired = desired_sysctls(config);
-            // Snapshot before ip_forward can reset other networking defaults.
+            // Snapshot before ip_forward can reset other network defaults.
             for(const auto& [key, value] : desired) {
                 changed.emplace_back(key, read_sysctl(key));
             }
@@ -402,7 +458,7 @@ void host_network::configure(const configuration& config, const std::function<vo
                 }
             }
         }
-        state_->owned.reserve(state_->owned.size() + added.size());
+        state_->owned.reserve(state_->owned.size() + added.size() + recovered.size());
         commit();
     } catch(...) {
         // Restore forwarding first, then the other tracked knobs it can reset.
@@ -425,8 +481,13 @@ void host_network::configure(const configuration& config, const std::function<vo
         }
         throw;
     }
-    for(auto& item : added) {
+    for(auto& item : recovered) {
         state_->owned.push_back(std::move(item));
+    }
+    for(auto& item : added) {
+        if(std::find(state_->owned.begin(), state_->owned.end(), item) == state_->owned.end()) {
+            state_->owned.push_back(std::move(item));
+        }
     }
     state_->active = std::move(next);
 }
