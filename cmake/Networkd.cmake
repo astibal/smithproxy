@@ -1,5 +1,5 @@
 # The small control client has no dependency on nftables or the daemon build option.
-add_library(sxnetworkd_client STATIC src/service/networkd/client.cpp src/service/networkd/events.cpp)
+add_library(sxnetworkd_client STATIC src/service/networkd/client.cpp src/service/networkd/events.cpp src/service/networkd/collector.cpp)
 add_library(Smithproxy::NetworkClient ALIAS sxnetworkd_client)
 target_compile_features(sxnetworkd_client PUBLIC cxx_std_17)
 target_include_directories(sxnetworkd_client PUBLIC ${PROJECT_SOURCE_DIR}/src)
