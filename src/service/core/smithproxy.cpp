@@ -1195,9 +1195,13 @@ bool SmithProxy::load_config(sx::cfg::CfgArchive source, bool reload) {
         _fat("Unable to load config.");
     }
 
-    return CfgFactory::get()->apply_config(reload) &&
-           apply_config_hooks(reload) &&
-           loaded;
+    const bool ready = loaded && CfgFactory::get()->apply_config(reload) &&
+                       apply_config_hooks(reload);
+
+    if(ready && reload) {
+        CfgFactory::get()->reload_networkd();
+    }
+    return ready;
 }
 
 // Re-open the current storage format and apply it as a runtime reload. Failure

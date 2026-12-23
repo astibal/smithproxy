@@ -310,6 +310,7 @@ add_executable(smithproxy
         src/utils/input_filter.cpp
         src/resources/default_templates.cpp
         src/service/cfgapi/cfgapi.cpp
+        src/service/cfgapi/cfg_network.cpp
         src/service/cfgapi/cfg_lease.cpp
         src/service/cfgapi/cfg_write_gate.cpp
         src/service/cfgapi/cfg_tx.cpp
@@ -910,10 +911,10 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         )
 
         add_executable(sx_gtests_networkd_blackhole
-                src/service/networkd/events.cpp
-                tests/unit/service/networkd/events_tests.cpp
                 src/service/networkd/editor.cpp
                 tests/unit/service/networkd/editor_tests.cpp
+                src/service/networkd/events.cpp
+                tests/unit/service/networkd/events_tests.cpp
                 src/service/networkd/migration.cpp
                 tests/unit/service/networkd/migration_tests.cpp
                 src/service/networkd/config.cpp
@@ -1730,7 +1731,10 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxnetworkd_client sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
+if(TARGET smithproxy-networkd)
+    add_dependencies(smithproxy smithproxy-networkd)
+endif()
+target_link_libraries(smithproxy sxnetworkd_client sxnetworkd_config sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")

@@ -3,6 +3,7 @@
 
 python3 process_test.py BUILD_DIRECTORY (creates its own isolated namespaces)
 """
+from archive_fixture import separate_network
 import os
 import sys
 import subprocess
@@ -22,44 +23,27 @@ if len(sys.argv) == 2:
 if len(sys.argv) != 4 or sys.argv[2] != '--isolated' or os.readlink('/proc/self/ns/net') == sys.argv[3]:
     raise SystemExit('Integration test requires a fresh network namespace')
 subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
-root = Path(tempfile.mkdtemp(prefix='sx-networkd-'))
-(root / 'main.cfg').write_text('settings={accept_tproxy=true;accept_redirect=true;};networking={interfaces=["*"];};')
-(root / 'startup.cfg').write_text('# Networkd integration fixture\n')
-subprocess.run([build / 'smithproxy-cftar', 'create', '--config', root / 'main.cfg', '--startup', root / 'startup.cfg', '--output', root / 'config.cftar'], check=True)
-log = open(root / 'daemon.log', 'w+')
-notifier = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-notifier.bind(str(root / 'notify.sock'))
-notifier.settimeout(3)
-daemon_env = {**os.environ, 'NOTIFY_SOCKET': str(root / 'notify.sock')}
-p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log, env=daemon_env)
+from service_validation_test import spawn, request as exchange
+main = b'settings={accept_tproxy=true;accept_redirect=true;};'
+sock, p = spawn(build / 'smithproxy-networkd')
 try:
-    for i in range(100):
-        if p.poll() is not None:
-            raise RuntimeError('daemon exited')
-        try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            sock.settimeout(2)
-            sock.connect(str(root / 'control.sock'))
-            break
-        except (FileNotFoundError, ConnectionRefusedError):
-            sock.close()
-            time.sleep(0.05)
-    else:
-        raise RuntimeError('socket not ready')
+    def configure(placement):
+        network = ('network={enabled=true;interfaces=["*"];placement="' + placement + '";};')
+        return exchange(sock, 4, main, network.encode())
 
-    def request(op, src=None, dst=None, port=443):
+    def request(op, src=None, dst=None, port=443, source_port=12345, ttl=60000):
         """Exchange one correlated wire record and return the daemon status."""
         if src is None:
             payload = (0, 0, 0, 0, 0, 0, b'\x00' * 16, b'\x00' * 16)
         else:
-            payload = (4, 6, 1, 12345, port, 60000 if op == 10001 else 0, socket.inet_aton(src) + b'\x00' * 12, socket.inet_aton(dst) + b'\x00' * 12)
+            payload = (4, 6, 1, source_port, port, ttl if op == 10001 else 0, socket.inet_aton(src) + b'\x00' * 12, socket.inet_aton(dst) + b'\x00' * 12)
         sock.send(struct.pack('!IHHIBBHHHI16s16s', 0x53584E44, 1, op, 42, *payload))
         response = sock.recv(1024)
         assert len(response) == 144
         magic, version, status, rid = struct.unpack('!IHHI', response[:12])
         assert (magic, version, rid) == (0x53584E44, 1, 42)
         return (status, response[16:].split(b'\x00')[0])
-    assert b'READY=1' in notifier.recv(1024)
+    assert configure('before') == 0
     subprocess.run(['nft', 'list', 'table', 'inet', 'smithproxy_networkd'], check=True, stdout=subprocess.DEVNULL)
     assert request(3)[0] == 0
     print('ping OK', flush=True)
@@ -88,11 +72,11 @@ try:
     capture.settimeout(0.2)
     output = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
 
-    def send_teardown(flags):
+    def send_teardown(flags, source_port=12345):
         """Emit a valid TCP FIN or RST with nonlocal endpoints through OUTPUT."""
         source = socket.inet_aton('192.0.2.1')
         destination = socket.inet_aton('198.51.100.2')
-        tcp = struct.pack('!HHIIBBHHH', 12345, 443, 1, 0, 80, flags, 1024, 0, 0)
+        tcp = struct.pack('!HHIIBBHHH', source_port, 443, 1, 0, 80, flags, 1024, 0, 0)
         pseudo = source + destination + struct.pack('!BBH', 0, 6, len(tcp))
         total = sum(struct.unpack('!%dH' % ((len(pseudo) + len(tcp)) // 2), pseudo + tcp))
         while total >> 16:
@@ -113,6 +97,45 @@ try:
     for flag in (1, 4):
         send_teardown(flag)
         assert observed() is not None, 'capture baseline missing'
+    # Invalid tuples must leave a live, independently installed lease intact.
+    assert request(10001, '192.0.2.1', '198.51.100.2', source_port=12346)[0] == 0
+    invalid_cases = [
+        ('zero source port', dict(source_port=0)),
+        ('zero destination port', dict(port=0)),
+        ('zero TTL', dict(ttl=0)),
+        ('excessive TTL', dict(ttl=86400001)),
+    ]
+    for name, overrides in invalid_cases:
+        assert request(10001, '192.0.2.1', '198.51.100.2', **overrides)[0] != 0, name
+        send_teardown(4)
+        assert observed() is not None, f'{name}: rejected tuple was blocked'
+        send_teardown(4, source_port=12346)
+        assert observed() is None, f'{name}: unrelated lease was lost'
+    print('PASS invalid ports/TTL preserve unrelated traffic and leases', flush=True)
+
+    # Removal and kernel timeout must affect only the requested connection.
+    assert request(10001, '192.0.2.1', '198.51.100.2')[0] == 0
+    assert request(10002, '192.0.2.1', '198.51.100.2')[0] == 0
+    send_teardown(4)
+    assert observed() is not None, 'explicit removal did not restore the exact tuple'
+    send_teardown(4, source_port=12346)
+    assert observed() is None, 'removal released a neighboring tuple'
+
+    assert request(10001, '192.0.2.1', '198.51.100.2', ttl=1500)[0] == 0
+    send_teardown(4)
+    assert observed() is None, 'short lease missing immediately after ACK'
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        send_teardown(4)
+        if observed() is not None:
+            break
+    else:
+        raise AssertionError('expired lease still blocks packets')
+    send_teardown(4, source_port=12346)
+    assert observed() is None, 'TTL expiration released a neighboring tuple'
+    assert request(10002, '192.0.2.1', '198.51.100.2', source_port=12346)[0] == 0
+    print('PASS exact removal and real kernel TTL expiration isolate neighboring tuples', flush=True)
+
     assert request(10001, '192.0.2.1', '198.51.100.2')[0] == 0
     for flag in (1, 4):
         send_teardown(flag)
@@ -122,25 +145,13 @@ try:
     print('committed set:', data, flush=True)
     assert request(10001, '127.0.0.1', '198.51.100.2')[0] != 0
     assert request(10001, '0.0.0.0', '198.51.100.2')[0] != 0
-    def change_config(placement):
-        """Replace the CFtar snapshot atomically, as a config writer would."""
-        (root / 'main.cfg').write_text('settings={accept_tproxy=true;accept_redirect=true;};networking={interfaces=["*"];placement="' + placement + '";};')
-        pending = root / 'pending.cftar'
-        subprocess.run([build / 'smithproxy-cftar', 'create', '--config', root / 'main.cfg', '--startup', root / 'startup.cfg', '--output', pending], check=True)
-        pending.replace(root / 'config.cftar')
-
-    change_config('after')
-    subprocess.run([build / 'smithproxy-networkd', '--reload', root / 'control.sock'], check=True)
-    assert request(4)[0] == 0
+    assert configure('after') == 0
     send_teardown(4)
     assert observed() is None, 'reload discarded blackhole'
-    change_config('invalid')
-    reload_result = subprocess.run([build / 'smithproxy-networkd', '--reload', root / 'control.sock'], capture_output=True)
-    assert reload_result.returncode != 0
-    assert request(4)[0] != 0
+    assert configure('invalid') != 0
     send_teardown(4)
     assert observed() is None, 'failed reload discarded blackhole'
-    change_config('after')
+    assert configure('after') == 0
     ip('addr', 'add', '198.51.100.2/32', 'dev', 'wire1')
     assert request(10001, '192.0.2.1', '198.51.100.2')[0] != 0
     ip('addr', 'del', '198.51.100.2/32', 'dev', 'wire1')
@@ -149,22 +160,9 @@ try:
     assert observed() is not None, 'remove did not restore traffic'
     assert request(10001, '192.0.2.1', '198.51.100.2')[0] == 0
     sock.close()
-    p.terminate()
-    p.wait(timeout=5)
-    p = subprocess.Popen([build / 'smithproxy-networkd', root / 'config.cftar', root / 'control.sock'], stdout=log, stderr=log, env=daemon_env)
-    for i in range(100):
-        assert p.poll() is None, 'restart failed'
-        try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            sock.settimeout(2)
-            sock.connect(str(root / 'control.sock'))
-            break
-        except (FileNotFoundError, ConnectionRefusedError):
-            sock.close()
-            time.sleep(0.05)
-    else:
-        raise RuntimeError('restart socket not ready')
-    assert b'READY=1' in notifier.recv(1024)
+    assert p.wait(timeout=5) == 0
+    sock, p = spawn(build / 'smithproxy-networkd')
+    assert configure('after') == 0
     subprocess.run(['nft', 'list', 'table', 'inet', 'smithproxy_networkd'], check=True, stdout=subprocess.DEVNULL)
     assert request(3)[0] == 0
     data = json.loads(subprocess.check_output(['nft', '-j', 'list', 'set', 'inet', 'smithproxy_networkd_blackhole', 'blocked4']))
@@ -172,8 +170,5 @@ try:
     assert request(10002, '192.0.2.1', '198.51.100.2')[0] == 0
     print('ACK/FIN/RST/validation/reload/remove/restart OK', flush=True)
 finally:
-    p.terminate()
+    sock.close()
     p.wait(timeout=5)
-    log.seek(0)
-    print(log.read())
-    print('fixture:', root)

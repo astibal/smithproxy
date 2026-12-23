@@ -40,6 +40,7 @@
 #ifndef CFGAPI_HPP
  #define CFGAPI_HPP
 
+#include <service/networkd/collector.hpp>
 #include <vector>
 #include <map>
 #include <mutex>
@@ -187,6 +188,10 @@ class CfgFactory : public CfgFactoryBase {
     sx::reload::FileReloadService::resource_id archive_monitor_id_ {0};
     std::recursive_mutex lock_;
     ArchiveStorage archive_storage_;
+    sx::reload::FileReloadService networkd_events_service_;
+    sx::reload::FileReloadService::resource_id networkd_events_id_ = 0;
+    std::shared_ptr<sx::networkd::netd_collector> networkd_events_collector_;
+    sx::networkd::config_documents networkd_documents() const;
 
     static inline std::shared_ptr<CfgFactory> self;
     static inline std::shared_ptr<UpdateBoard> update_board;
@@ -214,6 +219,7 @@ public:
     CfgFactory(CfgFactory const &) = delete;
     void operator=(const CfgFactory&) = delete;
     ~CfgFactory() override {
+        stop_networkd();
         archive_monitor_service_.stop();
         cleanup();
     }
@@ -632,6 +638,9 @@ public:
     // restart, or after an external CFtar replacement is observed.
     [[nodiscard]] bool startup_archive_pending() const;
     // Start persistent archive observation after privilege separation is ready.
+    bool start_networkd();
+    void reload_networkd();
+    void stop_networkd();
     void start_archive_monitor();
     // Return the latest external archive observation error, if any.
     [[nodiscard]] std::string archive_monitor_error() const;
@@ -763,7 +772,9 @@ public:
     enum class op_move { OP_MOVE_AFTER, OP_MOVE_BEFORE};
     bool move_policy(int what, int where, op_move op);
 
-    [[nodiscard]] bool save_config() const;
+    // Validate and split the network section of the shared revision tree.
+    std::string prepare_network_document(libconfig::Config& tree) const;
+    [[nodiscard]] bool save_config(std::string* application_status = nullptr) const;
     [[nodiscard]] std::optional<std::string> snapshot() const;
     [[nodiscard]] bool replace_config(std::string const& snapshot);
     [[nodiscard]] bool apply_config(bool reload);

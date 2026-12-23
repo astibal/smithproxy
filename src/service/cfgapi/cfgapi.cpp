@@ -3,6 +3,7 @@
 #include <proxy/master_policy.hpp>
 #include <service/interface_roles.hpp>
 #include <service/networkd/client.hpp>
+#include <service/networkd/editor.hpp>
 #include <proxy/proxymaker.hpp>
 /*
     Smithproxy- transparent proxy with SSL inspection capabilities.
@@ -574,6 +575,11 @@ bool CfgFactory::cfgapi_init(sx::cfg::CfgArchive source) {
             throw FileIOException();
         }
         cfgapi.readString(content);
+        if(source.is_cftar() && source.archive().contains("network.cfg")) {
+            const auto& document = source.archive().at("network.cfg").data;
+            sx::networkd::parse_config_files({content, document});
+            sx::networkd::mount_network(cfgapi, document);
+        }
     }
     catch(const FileIOException &fioex)
     {
@@ -584,6 +590,11 @@ bool CfgFactory::cfgapi_init(sx::cfg::CfgArchive source) {
     {
         _err("Parse error in %s at %s:%d - %s", source.path().c_str(),
              pex.getFile(), pex.getLine(), pex.getError());
+        return false;
+    }
+
+    catch(const std::exception& error) {
+        _err("Cannot load configuration from %s: %s", source.path().c_str(), error.what());
         return false;
     }
 
@@ -820,6 +831,7 @@ void CfgFactory::configure_archive_monitor_locked() {
 }
 
 void CfgFactory::start_archive_monitor() {
+    if(networkd_events_id_) networkd_events_service_.start();
     std::scoped_lock<std::recursive_mutex> guard(CfgFactory::lock());
     if(archive_monitor_) {
         archive_monitor_service_.start();
@@ -7403,7 +7415,8 @@ int CfgFactory::save_captures(Config& ex) const {
     return 1;
 }
 
-bool CfgFactory::save_config() const {
+bool CfgFactory::save_config(std::string* application_status) const {
+    if(application_status) application_status->clear();
 
     std::scoped_lock<std::recursive_mutex> l_(CfgFactory::lock());
 
@@ -7435,13 +7448,6 @@ bool CfgFactory::save_config() const {
     save_internal(ex);
 
     int n = 0;
-
-    // Networkd owns interpretation; preserve its complete subtree when serializing
-    // proxy settings, including future keys unknown to the proxy runtime.
-    if(cfg_root().exists("networking")) {
-        auto& networking = ex.getRoot().add("networking", Setting::TypeGroup);
-        cfg_clone_setting(networking, cfg_root()["networking"]);
-    }
 
     n = save_settings(ex);
     _inf("... common settings");
@@ -7542,12 +7548,28 @@ bool CfgFactory::save_config() const {
         // untouched and UpdateBoard continues to report an unsaved revision.
         if(archive_storage_.available()) {
             auto prepared = archive_storage_.prepare_main(std::move(content));
+            const auto network = prepare_network_document(CfgFactory::cfg_obj());
+            if(!network.empty()) {
+                auto archive = sx::cfg::CfgTar::read(prepared.replacement);
+                archive.replace("network.cfg", network);
+                sx::cfg::CfgManifest::validate(sx::cfg::smithproxy_schema(), archive);
+                prepared.replacement = archive.write();
+            }
             if(!archive_storage_.publish(prepared)) throw FileIOException();
         }
         else if(sx::priv_broker::config_write(config_file, content) != 0) {
             throw FileIOException();
         }
         log.event(NOT, "Configuration saved");
+
+        // Queue only the committed generation. No socket wait under the writer lock.
+        if(networkd_events_collector_) {
+            networkd_events_collector_->submit(networkd_documents());
+
+            if(application_status && cfgapi.exists("network")) {
+                *application_status = "saved; NetworkD configuration queued";
+            }
+        }
 
         return true;
     }
@@ -7566,12 +7588,14 @@ std::optional<std::string> CfgFactory::snapshot() const {
 
 bool CfgFactory::replace_config(std::string const& snapshot) {
     using namespace libconfig;
+    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
 
     // Parse before touching the running object. Candidate validation already
     // does this, but direct snapshot application remains safe on its own.
     try {
         Config verification;
         verification.readString(snapshot);
+        prepare_network_document(verification);
     }
     catch(ParseException const& error) {
         _err("cannot apply configuration snapshot at line %d: %s",
@@ -7579,7 +7603,6 @@ bool CfgFactory::replace_config(std::string const& snapshot) {
         return false;
     }
 
-    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     try {
         // readString replaces the previous settings, including on older libconfig.
         cfgapi.readString(snapshot);

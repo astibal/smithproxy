@@ -455,9 +455,15 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         return -1;
     }
 
-    if(run_as && drop_process_identity(*run_as) != 0) {
+    const bool network_ready = CfgFactory::get()->start_networkd();
+    if(!network_ready || (run_as && drop_process_identity(*run_as) != 0)) {
         const int saved_errno = errno;
-        _fat("cannot drop Smithproxy core identity: %s", string_error(saved_errno).c_str());
+        CfgFactory::get()->stop_networkd();
+        if(network_ready) {
+            _fat("cannot drop Smithproxy core identity: %s", string_error(saved_errno).c_str());
+        } else {
+            _fat("cannot start NetworkD");
+        }
         daemon.unlink_pidfile();
         sx::comm::gre::stop_local_broker();
         sx::comm::api::stop_broker();
@@ -1483,11 +1489,11 @@ int main(int argc, char *argv[]) {
         SmithProxy::instance().join_all();
     }
 
+    CfgFactory::get()->stop_networkd();
     do_cleanup();
     this_daemon->unlink_pidfile();
-    // The socket helper is forked after the file helper and therefore inherits
-    // a copy of the file-helper control descriptor.  Stop it first so the file
-    // helper can observe EOF, perform PID cleanup and exit.
+    // Later helpers inherit the priv broker channel. Stop them first so
+    // the broker can observe EOF and release its PID file and child.
     if(sx::comm::gre::stop_local_broker() != 0) {
         _err("cannot stop local GRE broker: %s", string_error().c_str());
     }
