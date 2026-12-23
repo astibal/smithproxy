@@ -1,5 +1,7 @@
 #include "client.hpp"
 #include "address.hpp"
+#include "channel.hpp"
+#include "config.hpp"
 
 #include "protocol.hpp"
 
@@ -41,68 +43,16 @@ bool wait_for_fd(int fd, short events, std::uint32_t timeout_ms) {
     }
 }
 
-// Identify transport failures for which a fresh connection may help.
-bool is_reconnect_error(int error_number) {
-    return error_number == EPIPE || error_number == ECONNRESET || error_number == ENOTCONN ||
-           error_number == EBADF;
-}
-
 } // namespace
 
-// Store the control endpoint and clamp the timeout to the poll API range.
-client::client(const std::string& socket_path, std::uint32_t timeout_ms)
-    : socket_path_(socket_path),
-      timeout_ms_(
-          std::min(timeout_ms, static_cast<std::uint32_t>(std::numeric_limits<int>::max()))),
-      socket_fd_(-1), next_request_id_(1) {}
+// The supervisor transfers ownership of its private socketpair endpoint.
+client::client(int socket_fd, std::uint32_t timeout_ms)
+    : timeout_ms_(timeout_ms), socket_fd_(socket_fd), next_request_id_(1) {}
 
 // Close the control connection while holding the client lock.
 client::~client() {
     std::lock_guard<std::mutex> lock(mutex_);
     close_locked();
-}
-
-// Open the control connection under the client lock.
-bool client::connect() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return connect_locked();
-}
-
-// Reuse an open socket or connect to the configured Unix endpoint; caller holds the lock.
-bool client::connect_locked() {
-    struct sockaddr_un address;
-    int new_socket;
-
-    if(socket_fd_ >= 0) {
-        return true;
-    }
-    if(socket_path_.empty() || socket_path_.size() >= sizeof(address.sun_path)) {
-        last_error_ = "control socket path is empty or too long";
-        return false;
-    }
-
-    new_socket = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if(new_socket < 0) {
-        last_error_ = "socket() failed: ";
-        last_error_ += std::strerror(errno);
-        return false;
-    }
-
-    std::memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    std::memcpy(address.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
-
-    if(::connect(new_socket, reinterpret_cast<const struct sockaddr*>(&address), sizeof(address)) !=
-       0) {
-        last_error_ = "connect() failed: ";
-        last_error_ += std::strerror(errno);
-        ::close(new_socket);
-        return false;
-    }
-
-    socket_fd_ = new_socket;
-    last_error_.clear();
-    return true;
 }
 
 // Close the control connection under the client lock.
@@ -271,15 +221,16 @@ bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms) {
     tuple.destination_address = destination_text.data();
     tuple.destination_port = destination.port;
 
-    return transact_locked(operation_blackhole_add, &tuple, ttl_ms, true, true);
+    return transact_locked(operation_blackhole_add, &tuple, ttl_ms, true, nullptr);
 }
 
 // Request a configuration reload and wait for its acknowledgement.
-bool client::reload() {
-    return transact(operation_reload, nullptr, 0, false);
+bool client::configure(const config_documents& documents) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return transact_locked(operation_reload, nullptr, 0, false, &documents);
 }
 
-// Request a read-only inspection of live networking state.
+// Request a read-only inspection of live network state.
 bool client::check() {
     return transact(operation_check, nullptr, 0, false);
 }
@@ -303,13 +254,13 @@ bool client::ping() {
 bool client::transact(std::uint16_t operation_value, const flow_tuple* tuple, std::uint32_t ttl_ms,
                       bool reverse) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return transact_locked(operation_value, tuple, ttl_ms, reverse, true);
+    return transact_locked(operation_value, tuple, ttl_ms, reverse, nullptr);
 }
 
-// Encode one request, validate its response and optionally retry a broken connection.
+// Encode one request, validate its response.
 // The caller holds the lock throughout the exchange.
 bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tuple,
-                             std::uint32_t ttl_ms, bool reverse, bool allow_reconnect) {
+                             std::uint32_t ttl_ms, bool reverse, const config_documents* documents) {
     wire_request request;
     wire_response response;
     endpoint source;
@@ -359,7 +310,7 @@ bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tu
                     destination.family == 4 ? 4 : 16);
     }
 
-    if(!connect_locked()) {
+    if(socket_fd_ < 0) {
         return false;
     }
     if(!wait_for_fd(socket_fd_, POLLOUT, timeout_ms_)) {
@@ -372,12 +323,20 @@ bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tu
     if(count != static_cast<ssize_t>(sizeof(request))) {
         saved_error = count < 0 ? errno : EIO;
         close_locked();
-        if(allow_reconnect && is_reconnect_error(saved_error)) {
-            return transact_locked(operation_value, tuple, ttl_ms, reverse, false);
-        }
         last_error_ = "control socket send failed: ";
         last_error_ += std::strerror(saved_error);
         return false;
+    }
+
+    if(documents) {
+        try {
+            channel::send_document(socket_fd_, documents->main);
+            channel::send_document(socket_fd_, documents->network);
+        } catch(const std::exception& error) {
+            last_error_ = error.what();
+            close_locked();
+            return false;
+        }
     }
 
     if(!wait_for_fd(socket_fd_, POLLIN, timeout_ms_)) {
@@ -411,6 +370,35 @@ bool client::transact_locked(std::uint16_t operation_value, const flow_tuple* tu
         return false;
     }
 
+    last_error_.clear();
+    return true;
+}
+
+// Use the existing authenticated endpoint with a bounded, operation-specific reply.
+// On failure, leave the cursor unchanged.
+bool client::read_event(const event_cursor& cursor, event_result& result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto id = next_request_id_++;
+    const auto request = event_request(cursor, id);
+    if(socket_fd_ < 0) return false;
+    if(!wait_for_fd(socket_fd_, POLLOUT, timeout_ms_) ||
+       send(socket_fd_, &request, sizeof(request), MSG_NOSIGNAL) != sizeof(request)) {
+        last_error_ = "event request send failed or timed out";
+        close_locked();
+        return false;
+    }
+    if(!wait_for_fd(socket_fd_, POLLIN, timeout_ms_)) {
+        last_error_ = "event response timeout";
+        close_locked();
+        return false;
+    }
+    wire_event_response response{};
+    const auto received = recv(socket_fd_, &response, sizeof(response), MSG_TRUNC);
+    if(received != sizeof(response) || !decode_event_response(response, id, result)) {
+        last_error_ = "invalid or unsupported event response";
+        close_locked();
+        return false;
+    }
     last_error_.clear();
     return true;
 }

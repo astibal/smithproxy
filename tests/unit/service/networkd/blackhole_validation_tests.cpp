@@ -39,7 +39,7 @@ TEST(NetworkdBlackhole, RejectsUnspecifiedIpv6OnEitherEndpoint) {
 
 // Client validation must reject before even attempting to open the control socket.
 TEST(NetworkdBlackhole, ClientRejectsInvalidEndpointsBeforeConnecting) {
-    client control("/invalid/networkd-test.sock");
+    client control(-1);
     for(const std::string address : {"0.0.0.0", "::", "::ffff:0.0.0.0"}) {
         for(bool source : {false, true}) {
             flow_tuple bad{"192.0.2.1", 12345, "198.51.100.2", 443, 6};

@@ -1,18 +1,17 @@
 #include "config.hpp"
-#include "tenant.hpp"
-#include <service/cfgapi/cfg_archive.hpp>
 #include <libconfig.h++>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <tuple>
 
 namespace sx::networkd {
 namespace {
 // Report validation errors with the configuration section attached.
 [[noreturn]] void invalid(const std::string& message) {
-    throw std::runtime_error("networking: " + message);
+    throw std::runtime_error("network: " + message);
 }
 
 // Read an optional typed setting, retaining the default when absent.
@@ -78,7 +77,7 @@ int listener(const libconfig::Setting& settings, const char* key, int fallback) 
 }
 
 // Validate and normalize an IP address with an optional CIDR prefix.
-std::string network(const std::string& input, int& family) {
+std::string parse_network(const std::string& input, int& family) {
     const auto slash = input.find('/');
     const auto address = input.substr(0, slash);
     std::array<unsigned char, 16> bytes{};
@@ -107,8 +106,8 @@ std::string network(const std::string& input, int& family) {
 }
 
 // Read the owned table name and its placement relative to other chains.
-void read_table_settings(const libconfig::Setting& networking, configuration& config) {
-    read(networking, "table", config.table);
+void read_table_settings(const libconfig::Setting& network, configuration& config) {
+    read(network, "table", config.table);
     const bool safe_name =
         !config.table.empty() && config.table.size() <= 40 &&
         config.table.find_first_not_of(
@@ -117,19 +116,19 @@ void read_table_settings(const libconfig::Setting& networking, configuration& co
         invalid("invalid table name");
     }
 
-    read(networking, "placement", config.placement);
+    read(network, "placement", config.placement);
     if(config.placement != "before" && config.placement != "after") {
         invalid("placement must be before or after");
     }
 }
 
 // Validate explicit interface names or a single topology selector.
-void read_interface_settings(const libconfig::Setting& networking, configuration& config) {
-    if(!networking.exists("interfaces")) {
+void read_interface_settings(const libconfig::Setting& network, configuration& config) {
+    if(!network.exists("interfaces")) {
         return;
     }
 
-    const auto& list = networking["interfaces"];
+    const auto& list = network["interfaces"];
     if(!list.isArray() && !list.isList()) {
         invalid("interfaces must be a list");
     }
@@ -139,9 +138,12 @@ void read_interface_settings(const libconfig::Setting& networking, configuration
     config.interfaces.clear();
     for(int i = 0; i < list.getLength(); ++i) {
         std::string name = static_cast<const char*>(list[i]);
+        // A trailing iptables '+' matches an interface prefix. A lone '+' selects uplinks.
+        const bool prefix = name.size() > 1 && name.back() == '+';
+        const auto literal = prefix ? name.substr(0, name.size() - 1) : name;
         const bool valid =
-            !name.empty() && name.size() < IFNAMSIZ &&
-            name.find_first_not_of(
+            !literal.empty() && literal.size() < IFNAMSIZ &&
+            literal.find_first_not_of(
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") ==
                 std::string::npos;
         const bool selector = name == "*" || name == "-" || name == "+";
@@ -160,7 +162,7 @@ void read_listener_settings(const libconfig::Setting& settings, configuration& c
     read(settings, "accept_tproxy", config.tproxy);
     read(settings, "accept_redirect", config.redirect);
     if(config.tproxy && config.interfaces.empty()) {
-        invalid("accept_tproxy requires networking.interfaces");
+        invalid("accept_tproxy requires network.interfaces");
     }
 
     config.tcp_port = listener(settings, "plaintext_port", 50080);
@@ -171,97 +173,68 @@ void read_listener_settings(const libconfig::Setting& settings, configuration& c
     config.quic = number(settings, "quic_workers", -1, -1, 65535) >= 0;
 }
 
-// Preserve tenant address scoping and TPROXY port offsets in the main archive.
-void read_tenant_settings(const libconfig::Setting& networking, configuration& config,
-                          const tenant_selection* tenant) {
-    config.tenant_index = number(networking, "tenant_index", tenant ? tenant->index : 0, 0, 65534);
-    if(tenant && config.tenant_index != tenant->index) {
-        invalid("tenant_index disagrees with the tenant registry");
+// A retired scope must never silently turn into a host-wide rule.
+void read_activation(const libconfig::Setting& network, configuration& config) {
+    if(network.exists("tenant_index") || network.exists("tenant_ranges")) {
+        invalid("remove legacy tenant scope before enabling host network");
     }
+    read(network, "enabled", config.enabled);
     config.quic_target_port = config.quic_port;
-    for(auto* port : {&config.tcp_port, &config.tls_port, &config.udp_port, &config.dtls_port,
-                      &config.quic_target_port}) {
-        *port += config.tenant_index;
-        if(*port > 64535) {
-            invalid("tenant listener port leaves no room for redirect offsets");
-        }
-    }
     config.redirect_tcp_port =
-        number(networking, "redirect_tcp_port", config.tcp_port + 1000, 1, 65535);
+        number(network, "redirect_tcp_port", config.tcp_port + 1000, 1, 65535);
     config.redirect_tls_port =
-        number(networking, "redirect_tls_port", config.tls_port + 1000, 1, 65535);
+        number(network, "redirect_tls_port", config.tls_port + 1000, 1, 65535);
     config.redirect_dns_port =
-        number(networking, "redirect_dns_port", config.udp_port + 973, 1, 65535);
-    if(tenant) {
-        config.tenant_ranges = tenant->ranges;
-        config.excluded_ranges = tenant->excluded_ranges;
-    }
-    if(networking.exists("tenant_ranges")) {
-        const auto& ranges = networking["tenant_ranges"];
-        if((!ranges.isArray() && !ranges.isList()) || ranges.getLength() > 256) {
-            invalid("tenant_ranges must be a bounded address list");
-        }
-        std::vector<std::string> specified;
-        for(int i = 0; i < ranges.getLength(); ++i) {
-            int family;
-            specified.push_back(network(static_cast<const char*>(ranges[i]), family));
-        }
-        if(specified.empty() || (tenant && specified != tenant->ranges)) {
-            invalid("tenant_ranges are empty or disagree with the tenant registry");
-        }
-        config.tenant_ranges = std::move(specified);
-    } else if(!tenant && config.tenant_index != 0) {
-        invalid("nondefault tenants require explicit tenant_ranges");
-    }
+        number(network, "redirect_dns_port", config.udp_port + 973, 1, 65535);
 }
 
 // Read interception policy, routing mark and the blackhole lease limit.
-void read_interception_settings(const libconfig::Setting& networking, configuration& config) {
-    read(networking, "tcp_all", config.tcp_all);
-    read(networking, "udp_all", config.udp_all);
-    read(networking, "ipv6_udp", config.ipv6_udp);
-    read(networking, "redirect_exempt_lan", config.redirect_exempt_lan);
+void read_interception_settings(const libconfig::Setting& network, configuration& config) {
+    read(network, "tcp_all", config.tcp_all);
+    read(network, "udp_all", config.udp_all);
+    read(network, "ipv6_udp", config.ipv6_udp);
+    read(network, "redirect_exempt_lan", config.redirect_exempt_lan);
 
-    read_integer_list(networking, "tcp_ports", config.tcp_ports);
-    read_integer_list(networking, "tls_ports", config.tls_ports);
-    read_integer_list(networking, "udp_ports", config.udp_ports);
-    read_integer_list(networking, "dtls_ports", config.dtls_ports);
-    read_integer_list(networking, "drop_udp_ports", config.drop_udp_ports);
-    read_integer_list(networking, "redirect_exempt_uids", config.exempt_uids, true);
+    read_integer_list(network, "tcp_ports", config.tcp_ports);
+    read_integer_list(network, "tls_ports", config.tls_ports);
+    read_integer_list(network, "udp_ports", config.udp_ports);
+    read_integer_list(network, "dtls_ports", config.dtls_ports);
+    read_integer_list(network, "drop_udp_ports", config.drop_udp_ports);
+    read_integer_list(network, "redirect_exempt_uids", config.exempt_uids, true);
     if(config.redirect && config.exempt_uids.empty()) {
         invalid("redirect requires proxy UID exemptions");
     }
 
-    config.mark = number(networking, "mark", 1, 1, 2147483647);
-    config.mask = number(networking, "mask", 1, 1, 2147483647);
+    config.mark = number(network, "mark", 1, 1, 2147483647);
+    config.mask = number(network, "mask", 1, 1, 2147483647);
     const bool mark_fits_mask = (config.mark & config.mask) == config.mark;
     if(!mark_fits_mask) {
         invalid("mark must fit mask");
     }
 
-    read(networking, "manage_routing", config.manage_routing);
-    read(networking, "manage_sysctls", config.manage_sysctls);
-    config.routing_table = number(networking, "routing_table", 100, 1, 2147483647);
+    read(network, "manage_routing", config.manage_routing);
+    read(network, "manage_sysctls", config.manage_sysctls);
+    config.routing_table = number(network, "routing_table", 100, 1, 2147483647);
     const bool reserved_table = config.routing_table >= 253 && config.routing_table <= 255;
     if(reserved_table) {
         invalid("routing_table must not be a built-in kernel table");
     }
-    config.routing_priority = number(networking, "routing_priority", 10000, 1, 32765);
-    read(networking, "forwarding", config.forwarding);
-    read(networking, "nonlocal_bind", config.nonlocal_bind);
-    read(networking, "tcp_low_latency", config.tcp_low_latency);
-    config.tcp_syn_retries = number(networking, "tcp_syn_retries", 3, 1, 127);
+    config.routing_priority = number(network, "routing_priority", config.routing_priority, 1, 32765);
+    read(network, "forwarding", config.forwarding);
+    read(network, "nonlocal_bind", config.nonlocal_bind);
+    read(network, "tcp_low_latency", config.tcp_low_latency);
+    config.tcp_syn_retries = number(network, "tcp_syn_retries", 3, 1, 127);
 
-    config.maximum_ttl_ms = number(networking, "blackhole_max_ttl_ms", 86400000, 1, 86400000);
+    config.maximum_ttl_ms = number(network, "blackhole_max_ttl_ms", 86400000, 1, 86400000);
 }
 
 // Read address pairs exempted from interception in both directions.
-void read_bypasses(const libconfig::Setting& networking, configuration& config) {
-    if(!networking.exists("bypass")) {
+void read_bypasses(const libconfig::Setting& network, configuration& config) {
+    if(!network.exists("bypass")) {
         return;
     }
 
-    const auto& list = networking["bypass"];
+    const auto& list = network["bypass"];
     if(!list.isList() || list.getLength() > 1024) {
         invalid("invalid bypass list");
     }
@@ -272,8 +245,8 @@ void read_bypasses(const libconfig::Setting& networking, configuration& config) 
         if(!list[i].lookupValue("source", src) || !list[i].lookupValue("destination", dst)) {
             invalid("bypass needs source and destination");
         }
-        entry.source = network(src, entry.family);
-        entry.destination = network(dst, destination_family);
+        entry.source = parse_network(src, entry.family);
+        entry.destination = parse_network(dst, destination_family);
         if(entry.family != destination_family) {
             invalid("mixed bypass families");
         }
@@ -284,35 +257,89 @@ void read_bypasses(const libconfig::Setting& networking, configuration& config) 
 
 } // namespace
 
+// Compare every effective setting, including activation and host policy.
+// Formatting and unrelated CFtar entries do not cause a firewall replacement.
+bool same_configuration(const configuration& left, const configuration& right) {
+    const auto fields = [](const configuration& value) {
+        return std::tie(value.table, value.placement, value.interfaces,
+                        value.tproxy, value.paused, value.redirect, value.quic,
+                        value.tcp_port, value.tls_port, value.udp_port, value.dtls_port,
+                        value.quic_port, value.quic_target_port,
+                        value.redirect_tcp_port, value.redirect_tls_port, value.redirect_dns_port,
+                        value.enabled,
+                        value.tcp_all, value.udp_all, value.ipv6_udp,
+                        value.tcp_ports, value.tls_ports, value.udp_ports,
+                        value.dtls_ports, value.drop_udp_ports,
+                        value.redirect_exempt_lan, value.exempt_uids,
+                        value.manage_routing, value.manage_sysctls,
+                        value.routing_table, value.routing_priority,
+                        value.forwarding, value.nonlocal_bind,
+                        value.tcp_low_latency, value.tcp_syn_retries,
+                        value.mark, value.mask, value.maximum_ttl_ms);
+    };
+
+    if(fields(left) != fields(right) || left.bypasses.size() != right.bypasses.size()) {
+        return false;
+    }
+    for(std::size_t i = 0; i < left.bypasses.size(); ++i) {
+        const auto& a = left.bypasses[i];
+        const auto& b = right.bypasses[i];
+        const bool same_bypass = std::tie(a.source, a.destination, a.family, a.port) ==
+                                 std::tie(b.source, b.destination, b.family, b.port);
+
+        if(!same_bypass) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Build a read-only Networkd configuration from the main config text.
-configuration parse_config(const std::string& text, const tenant_selection* tenant) {
+configuration parse_config(const std::string& text) {
     libconfig::Config cfg;
     cfg.readString(text.c_str());
     if(text.find('\0') != std::string::npos) {
         invalid("embedded NUL");
     }
-    if(!cfg.exists("networking")) {
-        invalid("missing networking section; migrate startup settings explicitly");
+    if(!cfg.exists("network")) {
+        invalid("missing network section; migrate startup settings explicitly");
     }
-    const auto& networking = cfg.lookup("networking");
-    if(!networking.isGroup()) {
-        invalid("networking must be a group");
+    const auto& network = cfg.lookup("network");
+    if(!network.isGroup()) {
+        invalid("network must be a group");
     }
 
     configuration config;
-    read_table_settings(networking, config);
-    read_interface_settings(networking, config);
+    read_table_settings(network, config);
+    read_interface_settings(network, config);
     read_listener_settings(cfg.lookup("settings"), config);
-    read_tenant_settings(networking, config, tenant);
-    read_interception_settings(networking, config);
-    read_bypasses(networking, config);
+    read_activation(network, config);
+    read_interception_settings(network, config);
+    read_bypasses(network, config);
 
     return config;
 }
 
-// Read the main configuration through CFtar without modifying the archive.
-configuration load_config(const std::string& path) {
-    const auto archive = sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), {path, "", std::nullopt, path});
-    return parse_config(std::string(archive.main_config()));
+// Validate document ownership before combining them for the shared typed parser.
+// Network settings cannot replace proxy listeners or inject other main sections.
+configuration parse_config_files(const config_documents& documents) {
+    libconfig::Config main;
+    main.readString(documents.main.c_str());
+    if(main.exists("network")) {
+        invalid("embedded network section is ambiguous; use only network.cfg");
+    }
+    // The broker must never resolve paths supplied in a configuration message.
+    if(documents.network.find("@include") != std::string::npos) {
+        invalid("network.cfg must be self-contained");
+    }
+
+    libconfig::Config network;
+    network.readString(documents.network.c_str());
+    const bool network_only = network.getRoot().getLength() == 1 && network.exists("network");
+    if(!network_only) {
+        invalid("network.cfg must contain only the network group");
+    }
+    return parse_config(documents.main + "\n" + documents.network);
 }
+
 } // namespace sx::networkd

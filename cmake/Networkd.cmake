@@ -22,12 +22,12 @@ if(SMITHPROXY_NETWORKD)
             src/service/networkd/routing.cpp
             src/service/networkd/control.cpp
             src/service/networkd/config.cpp
-            src/service/networkd/tenant.cpp
+
             src/service/networkd/interfaces.cpp
             src/service/networkd/rules.cpp)
     target_compile_features(smithproxy-networkd PRIVATE cxx_std_17)
     target_include_directories(smithproxy-networkd PRIVATE
             ${PROJECT_SOURCE_DIR}/src ${NFTABLES_INCLUDE_DIR} ${LIBCONFIGPP_INCLUDE_DIRS})
     target_link_libraries(smithproxy-networkd PRIVATE
-            sxcftar::sxcftar Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
+            Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
 endif()

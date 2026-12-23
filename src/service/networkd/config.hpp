@@ -14,6 +14,10 @@ struct bypass {
 // Only the settings consumed by Networkd. CFtar owns the archive, libconfig++
 // owns parsing; this is not another configuration schema or persistence layer.
 struct configuration {
+    // Activation is explicit and independent of listener defaults.
+    bool enabled = false;
+    bool active() const { return enabled && (tproxy || redirect); }
+
     // Owned nftables table and ordering relative to existing chains.
     std::string table = "smithproxy_networkd";
     std::string placement = "before";
@@ -35,13 +39,6 @@ struct configuration {
     int redirect_tcp_port = 51080;
     int redirect_tls_port = 51443;
     int redirect_dns_port = 51053;
-    // Tenant scope replaces the startup script's external tenant-table lookup.
-    int tenant_index = 0;
-    std::vector<std::string> tenant_ranges{"0.0.0.0/0", "::/0"};
-
-    // Default excludes registered tenant ranges, regardless of service startup order.
-    std::vector<std::string> excluded_ranges;
-
     // Specific port matches take precedence over catch-all interception.
     bool tcp_all = true;
     bool udp_all = false;
@@ -61,7 +58,7 @@ struct configuration {
     bool manage_routing = true;
     bool manage_sysctls = true;
     int routing_table = 100;
-    int routing_priority = 10000;
+    int routing_priority = 29100;
     bool forwarding = true;
     bool nonlocal_bind = true;
     bool tcp_low_latency = true;
@@ -73,10 +70,17 @@ struct configuration {
     std::uint32_t maximum_ttl_ms = 86400000;
 };
 
-// Parse and validate the main configuration without modifying it.
-struct tenant_selection;
-configuration parse_config(const std::string& text, const tenant_selection* tenant = nullptr);
+// Compare effective settings independently of their serialized format.
+bool same_configuration(const configuration& left, const configuration& right);
 
-// Read the main configuration from a native CFtar archive.
-configuration load_config(const std::string& archive_path);
+// Parse and validate the main configuration without modifying it.
+configuration parse_config(const std::string& text);
+
+// Core supplies only the listener projection and the complete network document.
+struct config_documents {
+    std::string main;
+    std::string network;
+};
+
+configuration parse_config_files(const config_documents& documents);
 } // namespace sx::networkd

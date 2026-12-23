@@ -12,25 +12,21 @@ std::string render(const configuration& config) {
 } // namespace
 
 TEST(NetworkdConfiguration, RedirectDnsFollowsActualProxyOffset) {
-    const auto config = parse_config("settings={udp_port=18053;};networking={};");
+    const auto config = parse_config("settings={udp_port=18053;};network={};");
     EXPECT_EQ(config.redirect_dns_port, 19026);
     EXPECT_NE(render(config).find("udp dport 53 redirect to :19026"), std::string::npos);
     EXPECT_EQ(configuration{}.redirect_dns_port, 51053);
 }
 
-TEST(NetworkdConfiguration, TenantScopeAndOffsetsAreExplicit) {
-    const auto config =
-        parse_config("settings={};networking={tenant_index=3;tenant_ranges=[\"192.0.2.0/24\"];};");
-    EXPECT_EQ(config.tcp_port, 50083);
-    EXPECT_EQ(config.tls_port, 50446);
-    EXPECT_EQ(config.redirect_tcp_port, 51083);
-    const auto rules = render(config);
-    EXPECT_NE(rules.find("ip saddr != { 192.0.2.0/24 } ip daddr != { 192.0.2.0/24 } return"),
-              std::string::npos);
-    EXPECT_NE(rules.find("meta nfproto ipv6 return"), std::string::npos);
-    EXPECT_ANY_THROW(parse_config("settings={};networking={tenant_index=3;};"));
-    EXPECT_ANY_THROW(parse_config("settings={};networking={routing_table=254;};"));
-    EXPECT_ANY_THROW(parse_config("settings={};networking={routing_priority=0;};"));
+TEST(NetworkdConfiguration, RequiresOptInAndInterceptionListeners) {
+    EXPECT_FALSE(parse_config("settings={};network={};").active());
+    EXPECT_TRUE(parse_config("settings={};network={enabled=true;};").active());
+    EXPECT_FALSE(parse_config("settings={accept_tproxy=false;accept_redirect=false;};"
+                              "network={enabled=true;};").active());
+    EXPECT_ANY_THROW(parse_config("settings={};network={tenant_ranges=[];};"));
+    EXPECT_ANY_THROW(parse_config("settings={};network={tenant_index=3;};"));
+    EXPECT_ANY_THROW(parse_config("settings={};network={routing_table=254;};"));
+    EXPECT_ANY_THROW(parse_config("settings={};network={routing_priority=0;};"));
 }
 
 TEST(NetworkdRules, DisabledIpv6UdpCannotBypassQuicPolicy) {
@@ -46,12 +42,69 @@ TEST(NetworkdRules, DisabledIpv6UdpCannotBypassQuicPolicy) {
     EXPECT_LT(drop, bypass);
 }
 
-TEST(NetworkdRules, PauseRetainsEstablishedSocketsAndRedirect) {
+TEST(NetworkdRules, PauseRetainsEstablishedSocketsButStopsNewInterception) {
     configuration config;
     config.paused = true;
     const auto rules = render(config);
     EXPECT_NE(rules.find("socket transparent 1"), std::string::npos);
     EXPECT_EQ(rules.find("tproxy to"), std::string::npos);
-    EXPECT_NE(rules.find("redirect to :51053"), std::string::npos);
-    EXPECT_NE(rules.find("meta skuid 0 return"), std::string::npos);
+    EXPECT_EQ(rules.find("redirect to"), std::string::npos);
+    EXPECT_EQ(rules.find("hook output"), std::string::npos);
+}
+
+TEST(NetworkdConfiguration, SeparateDocumentsKeepListenerOwnership) {
+    const auto config =
+        parse_config_files({"settings={plaintext_port=18080;};",
+                            "network={interfaces=[\"eth0\"];tcp_ports=[8080];};"});
+    EXPECT_EQ(config.tcp_port, 18080);
+    EXPECT_EQ(config.tcp_ports, (std::vector<int>{8080}));
+    EXPECT_THROW(parse_config_files({"settings={};network={};", "network={};"}),
+                 std::exception);
+    EXPECT_THROW(
+        parse_config_files({"settings={};", "settings={plaintext_port=1;};network={};"}),
+        std::exception);
+    EXPECT_THROW(parse_config_files({"settings={};", ""}), std::exception);
+    EXPECT_THROW(parse_config_files({"settings={};", "network=1;"}), std::exception);
+    EXPECT_THROW(parse_config_files({"settings={};", "network={tcp_ports=[0];};"}),
+                 std::exception);
+}
+
+TEST(NetworkdConfiguration, ReloadComparesEffectiveSettings) {
+    const auto original = parse_config("settings={};network={interfaces=[\"*\"];};");
+    const auto reformatted = parse_config("// same configuration\nsettings = {}; network = { interfaces = [\"*\"]; };\n");
+    EXPECT_TRUE(same_configuration(original, reformatted));
+
+    auto changed = original;
+    changed.tcp_ports.push_back(7401);
+    EXPECT_FALSE(same_configuration(original, changed));
+    changed = original;
+    changed.enabled = true;
+    EXPECT_FALSE(same_configuration(original, changed));
+    changed = original;
+    changed.routing_table++;
+    EXPECT_FALSE(same_configuration(original, changed));
+    changed = original;
+    changed.maximum_ttl_ms++;
+    EXPECT_FALSE(same_configuration(original, changed));
+    changed = original;
+    changed.paused = true;
+    EXPECT_FALSE(same_configuration(original, changed));
+
+    changed = original;
+    changed.bypasses.push_back({"192.0.2.0/24", "198.51.100.0/24", 4, 443});
+    EXPECT_FALSE(same_configuration(original, changed));
+    auto another = changed;
+    EXPECT_TRUE(same_configuration(changed, another));
+    another.bypasses[0].port = 8443;
+    EXPECT_FALSE(same_configuration(changed, another));
+}
+
+TEST(NetworkdRules, TunnelPrefixCanCoexistWithExplicitInterfaces) {
+    const auto config = parse_config(R"(settings={};network={interfaces=["enp1s0","ut+"];};)");
+    const auto rules = render(config);
+    EXPECT_NE(rules.find(R"(iifname "ut*")"), std::string::npos);
+    EXPECT_NE(rules.find(R"(iifname "enp1s0")"), std::string::npos);
+    EXPECT_ANY_THROW(parse_config(R"(settings={};network={interfaces=["ut++"];};)"));
+    EXPECT_ANY_THROW(parse_config(R"(settings={};network={interfaces=["ut+1"];};)"));
+    EXPECT_ANY_THROW(parse_config(R"(settings={};network={interfaces=["eth0","+"];};)"));
 }

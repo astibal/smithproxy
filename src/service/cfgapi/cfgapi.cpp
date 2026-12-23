@@ -7609,22 +7609,6 @@ bool CfgFactory::save_config() const {
         }
         log.event(NOT, "Configuration saved");
 
-        // Networkd reads the committed archive, never the mutable running tree.
-        // A reload failure must not misreport the already completed save as failed.
-        if(archive_storage_.available() && cfg_root().exists("networking")) {
-            try {
-                std::string endpoint = sx::networkd::tenant_control_socket("default");
-                cfg_root()["networking"].lookupValue("control_socket", endpoint);
-                sx::networkd::client networkd(endpoint);
-                if(!networkd.reload()) {
-                    log.event(WAR, "Configuration saved, Networkd reload not confirmed: %s",
-                              networkd.last_error().c_str());
-                }
-            } catch(const std::exception& error) {
-                log.event(WAR, "Configuration saved, Networkd notification failed: %s", error.what());
-            }
-        }
-
         return true;
     }
     catch(std::exception const& e) {
