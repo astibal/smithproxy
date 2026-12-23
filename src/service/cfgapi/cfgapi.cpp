@@ -67,7 +67,7 @@
 #include <service/cfgapi/cfg_serialization.hpp>
 #include <service/cfgapi/tls_ca_config.hpp>
 #include <service/cfgapi/cfgvalue.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cfgapi/profile_runtime_options.hpp>
 #include <log/logger.hpp>
@@ -189,7 +189,7 @@ bool CfgFactory::ArchiveStorage::publish(
     // One privileged operation binds the recovery and replacement writes to
     // the exact archive from which prepare() derived this candidate.
     if(!prepared.previous ||
-       sx::privsep::files::config_install(
+       sx::priv_broker::config_install(
            owner_.config_file, *prepared.previous, prepared.replacement) != 0) {
         owner_.log.err("native configuration archive publication failed");
         return false;
@@ -570,7 +570,7 @@ bool CfgFactory::cfgapi_init(sx::cfg::CfgArchive source) {
         if(source.is_cftar()) {
             content = source.main_config();
         }
-        else if(sx::privsep::files::config_read(source.path(), content) != 0) {
+        else if(sx::priv_broker::config_read(source.path(), content) != 0) {
             throw FileIOException();
         }
         cfgapi.readString(content);
@@ -615,7 +615,7 @@ sx::cfg::CfgArchive CfgFactory::reload_source() {
     sx::cfg::CfgArchive::Paths paths;
     if (native) {
         std::string bytes;
-        if (sx::privsep::files::config_read(path, bytes) != 0) {
+        if (sx::priv_broker::config_read(path, bytes) != 0) {
             throw sx::cfg::CfgTarError("cannot read native configuration source");
         }
         return sx::cfg::CfgArchive::read_archive(sx::cfg::smithproxy_schema(), std::move(path), bytes);
@@ -722,7 +722,7 @@ std::string CfgFactory::previous_archive_payload() {
     }
 
     std::string payload;
-    if (sx::privsep::files::config_backup_read(config_file, "previous", payload) != 0) {
+    if (sx::priv_broker::config_backup_read(config_file, "previous", payload) != 0) {
         const int error = errno;
         throw sx::cfg::CfgTarError(
             "cannot read previous configuration archive: " +
@@ -1509,11 +1509,11 @@ bool CfgFactory::backup_before_upgrade(
             // Preserve every native resource, not only smithproxy.cfg.
             content = archive_storage_.current();
         }
-        else if(sx::privsep::files::config_read(config_file, content) != 0) {
+        else if(sx::priv_broker::config_read(config_file, content) != 0) {
             throw FileIOException();
         }
 
-        if(sx::privsep::files::config_backup(
+        if(sx::priv_broker::config_backup(
                config_file, previous_version, content) != 0) {
             throw FileIOException();
         }
@@ -7604,7 +7604,7 @@ bool CfgFactory::save_config() const {
             auto prepared = archive_storage_.prepare_main(std::move(content));
             if(!archive_storage_.publish(prepared)) throw FileIOException();
         }
-        else if(sx::privsep::files::config_write(config_file, content) != 0) {
+        else if(sx::priv_broker::config_write(config_file, content) != 0) {
             throw FileIOException();
         }
         log.event(NOT, "Configuration saved");

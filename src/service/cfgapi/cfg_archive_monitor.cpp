@@ -3,7 +3,7 @@
 #include <service/cfgapi/cfg_archive.hpp>
 #include "cfg_log.hpp"
 
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <utils/crypto.hpp>
 
 #include <cerrno>
@@ -30,7 +30,7 @@ CfgArchiveMonitor::CfgArchiveMonitor(Context context)
       read_archive_(context.read_archive
           ? std::move(context.read_archive)
           : [](const std::string& path, std::string& payload) {
-                return sx::privsep::files::config_read(path, payload);
+                return sx::priv_broker::config_read(path, payload);
             }),
       accepted_hash_(payload_hash(context.accepted_payload)) {
     if(path_.empty()) throw CfgTarError("archive monitor path is empty");

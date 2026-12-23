@@ -19,13 +19,13 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 
 namespace {
 
-class TestOperation final: public sx::privsep::files::Operation {
+class TestOperation final: public sx::priv_broker::Operation {
 public:
-    sx::privsep::files::Reply execute(const sx::privsep::files::Request& request) override {
+    sx::priv_broker::Reply execute(const sx::priv_broker::Request& request) override {
         ++calls;
         last_opcode = request.opcode;
         return {0, "handled:" + request.payload, -1};
@@ -38,17 +38,17 @@ public:
     std::uint8_t last_opcode = 0;
 };
 
-class ThrowingOperation final: public sx::privsep::files::Operation {
+class ThrowingOperation final: public sx::priv_broker::Operation {
 public:
-    sx::privsep::files::Reply execute(const sx::privsep::files::Request&) override {
+    sx::priv_broker::Reply execute(const sx::priv_broker::Request&) override {
         throw std::runtime_error("test failure");
     }
 };
 
-class PrivilegedFileTest : public ::testing::Test {
+class PrivBrokerTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        char pattern[] = "./smithproxy-file-privsep-test-XXXXXX";
+        char pattern[] = "./smithproxy-priv-broker-test-XXXXXX";
         const char* created = ::mkdtemp(pattern);
         ASSERT_NE(created, nullptr);
         root_ = created;
@@ -57,26 +57,26 @@ protected:
     }
 
     void TearDown() override {
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         std::error_code ignored;
         std::filesystem::remove_all(root_, ignored);
     }
 
     std::filesystem::path root_;
-    sx::privsep::files::Targets targets_;
+    sx::priv_broker::Targets targets_;
 };
 
-TEST_F(PrivilegedFileTest, DirectConfigReadAndAtomicReplacement) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first\n"), 0);
+TEST_F(PrivBrokerTest, DirectConfigReadAndAtomicReplacement) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "first\n"), 0);
     struct stat original{};
     ASSERT_EQ(::stat(targets_.config.c_str(), &original), 0);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "first\n");
 
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "second\n"), 0);
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "second\n"), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "second\n");
 
     struct stat state{};
@@ -87,8 +87,8 @@ TEST_F(PrivilegedFileTest, DirectConfigReadAndAtomicReplacement) {
     EXPECT_EQ(state.st_gid, original.st_gid);
 }
 
-TEST_F(PrivilegedFileTest, AtomicReplacementPreservesRestrictiveMetadata) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first\n"), 0);
+TEST_F(PrivBrokerTest, AtomicReplacementPreservesRestrictiveMetadata) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "first\n"), 0);
     ASSERT_EQ(::chmod(targets_.config.c_str(), 0600), 0);
 
     const int group_count = ::getgroups(0, nullptr);
@@ -107,7 +107,7 @@ TEST_F(PrivilegedFileTest, AtomicReplacementPreservesRestrictiveMetadata) {
 
     struct stat original{};
     ASSERT_EQ(::stat(targets_.config.c_str(), &original), 0);
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "second\n"), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "second\n"), 0);
 
     struct stat replaced{};
     ASSERT_EQ(::stat(targets_.config.c_str(), &replaced), 0);
@@ -116,50 +116,50 @@ TEST_F(PrivilegedFileTest, AtomicReplacementPreservesRestrictiveMetadata) {
     EXPECT_EQ(replaced.st_gid, original.st_gid);
 }
 
-TEST_F(PrivilegedFileTest, DirectReadRejectsSymlink) {
+TEST_F(PrivBrokerTest, DirectReadRejectsSymlink) {
     const auto actual = root_ / "actual.cfg";
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(actual.string(), "secret"), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(actual.string(), "secret"), 0);
     ASSERT_EQ(::symlink(actual.c_str(), targets_.config.c_str()), 0);
     std::string content;
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::read_file(targets_.config, content), -1);
+    EXPECT_EQ(sx::priv_broker::read_file(targets_.config, content), -1);
     EXPECT_EQ(errno, ELOOP);
 }
 
-TEST_F(PrivilegedFileTest, DirectReadRejectsNonRegularFilesWithoutBlocking) {
+TEST_F(PrivBrokerTest, DirectReadRejectsNonRegularFilesWithoutBlocking) {
     ASSERT_EQ(::mkfifo(targets_.config.c_str(), 0600), 0);
     std::string content;
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::read_file(targets_.config, content), -1);
+    EXPECT_EQ(sx::priv_broker::read_file(targets_.config, content), -1);
     EXPECT_EQ(errno, EINVAL);
 }
 
-TEST_F(PrivilegedFileTest, AtomicWriteRejectsSymlinkAndDirectoryTargets) {
+TEST_F(PrivBrokerTest, AtomicWriteRejectsSymlinkAndDirectoryTargets) {
     const auto actual = root_ / "actual.cfg";
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(actual.string(), "original"), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(actual.string(), "original"), 0);
     ASSERT_EQ(::symlink(actual.c_str(), targets_.config.c_str()), 0);
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "replacement"), -1);
+    EXPECT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "replacement"), -1);
     EXPECT_EQ(errno, EINVAL);
 
     ASSERT_EQ(::unlink(targets_.config.c_str()), 0);
     ASSERT_EQ(::mkdir(targets_.config.c_str(), 0750), 0);
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "replacement"), -1);
+    EXPECT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "replacement"), -1);
     EXPECT_EQ(errno, EINVAL);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(actual.string(), content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(actual.string(), content), 0);
     EXPECT_EQ(content, "original");
 }
 
-TEST_F(PrivilegedFileTest, ConfigSupportsNativeArchiveSizedPayload) {
+TEST_F(PrivBrokerTest, ConfigSupportsNativeArchiveSizedPayload) {
     const std::string archive(20U * 1024U * 1024U, 'x');
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, archive), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, archive), 0);
     EXPECT_EQ(std::filesystem::file_size(targets_.config), archive.size());
 }
 
-TEST_F(PrivilegedFileTest, ConcurrentAtomicReplacementNeverMixesPayloadsOrLeavesTemps) {
+TEST_F(PrivBrokerTest, ConcurrentAtomicReplacementNeverMixesPayloadsOrLeavesTemps) {
     constexpr unsigned writer_count = 8;
     constexpr unsigned writes_per_writer = 10;
     std::vector<std::string> payloads;
@@ -170,7 +170,7 @@ TEST_F(PrivilegedFileTest, ConcurrentAtomicReplacementNeverMixesPayloadsOrLeaves
     for(unsigned writer = 0; writer < writer_count; ++writer) {
         writers.emplace_back([&, writer] {
             for(unsigned iteration = 0; iteration < writes_per_writer; ++iteration) {
-                if(sx::privsep::files::write_file_atomic(targets_.config, payloads[writer]) != 0)
+                if(sx::priv_broker::write_file_atomic(targets_.config, payloads[writer]) != 0)
                     failures.fetch_add(1);
             }
         });
@@ -178,70 +178,70 @@ TEST_F(PrivilegedFileTest, ConcurrentAtomicReplacementNeverMixesPayloadsOrLeaves
     for(auto& writer: writers) writer.join();
     EXPECT_EQ(failures.load(), 0U);
     std::string result;
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, result), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, result), 0);
     EXPECT_NE(std::find(payloads.begin(), payloads.end(), result), payloads.end());
     for(const auto& entry: std::filesystem::directory_iterator(root_))
         EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos);
 }
 
-TEST_F(PrivilegedFileTest, BackupSuffixIsRestrictedAndComputedByHelper) {
-    EXPECT_EQ(sx::privsep::files::write_backup_atomic(targets_.config, "1.2.3", "backup"), 0);
+TEST_F(PrivBrokerTest, BackupSuffixIsRestrictedAndComputedByHelper) {
+    EXPECT_EQ(sx::priv_broker::write_backup_atomic(targets_.config, "1.2.3", "backup"), 0);
     std::string content;
-    EXPECT_EQ(sx::privsep::files::read_file(targets_.config + ".1.2.3.bak.cfg", content), 0);
+    EXPECT_EQ(sx::priv_broker::read_file(targets_.config + ".1.2.3.bak.cfg", content), 0);
     EXPECT_EQ(content, "backup");
 
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::write_backup_atomic(targets_.config, "../../escape", "bad"), -1);
+    EXPECT_EQ(sx::priv_broker::write_backup_atomic(targets_.config, "../../escape", "bad"), -1);
     EXPECT_EQ(errno, EINVAL);
 }
 
-TEST_F(PrivilegedFileTest, CfgTarBackupKeepsNativeExtension) {
+TEST_F(PrivBrokerTest, CfgTarBackupKeepsNativeExtension) {
     const auto archive = (root_ / "smithproxy.cftar").string();
-    EXPECT_EQ(sx::privsep::files::write_backup_atomic(archive, "1.2.3", "backup"), 0);
+    EXPECT_EQ(sx::priv_broker::write_backup_atomic(archive, "1.2.3", "backup"), 0);
 
     std::string content;
-    EXPECT_EQ(sx::privsep::files::read_file(archive + ".1.2.3.bak.cftar", content), 0);
+    EXPECT_EQ(sx::priv_broker::read_file(archive + ".1.2.3.bak.cftar", content), 0);
     EXPECT_EQ(content, "backup");
 }
 
-TEST_F(PrivilegedFileTest, ConfigInstallBacksUpAndReplacesExpectedGeneration) {
+TEST_F(PrivBrokerTest, ConfigInstallBacksUpAndReplacesExpectedGeneration) {
     const auto archive = (root_ / "smithproxy.cftar").string();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(archive, "generation one"), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(archive, "generation one"), 0);
 
-    ASSERT_EQ(sx::privsep::files::config_install(
+    ASSERT_EQ(sx::priv_broker::config_install(
                   archive, "generation one", "generation two"), 0);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(archive, content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(archive, content), 0);
     EXPECT_EQ(content, "generation two");
-    ASSERT_EQ(sx::privsep::files::read_file(
+    ASSERT_EQ(sx::priv_broker::read_file(
                   archive + ".previous.bak.cftar", content), 0);
     EXPECT_EQ(content, "generation one");
 }
 
-TEST_F(PrivilegedFileTest, ConfigInstallRefusesStaleExpectedGeneration) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "current"), 0);
+TEST_F(PrivBrokerTest, ConfigInstallRefusesStaleExpectedGeneration) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "current"), 0);
 
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::config_install(
+    EXPECT_EQ(sx::priv_broker::config_install(
                   targets_.config, "stale", "replacement"), -1);
     EXPECT_EQ(errno, ESTALE);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "current");
     EXPECT_FALSE(std::filesystem::exists(
         targets_.config + ".previous.bak.cfg"));
 }
 
-TEST_F(PrivilegedFileTest, ConfigInstallSharesOfflineDirectoryLockDomain) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first"), 0);
+TEST_F(PrivBrokerTest, ConfigInstallSharesOfflineDirectoryLockDomain) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "first"), 0);
     const int directory = ::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     ASSERT_GE(directory, 0);
     ASSERT_EQ(::flock(directory, LOCK_EX), 0);
 
     auto install = std::async(std::launch::async, [&] {
-        return sx::privsep::files::config_install(targets_.config, "first", "second");
+        return sx::priv_broker::config_install(targets_.config, "first", "second");
     });
     EXPECT_EQ(install.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
@@ -251,35 +251,35 @@ TEST_F(PrivilegedFileTest, ConfigInstallSharesOfflineDirectoryLockDomain) {
     EXPECT_EQ(install.get(), 0);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "second");
 }
 
-TEST_F(PrivilegedFileTest, ConfigInstallTimesOutWithoutDelayedPublication) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "first"), 0);
+TEST_F(PrivBrokerTest, ConfigInstallTimesOutWithoutDelayedPublication) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "first"), 0);
     const int directory = ::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     ASSERT_GE(directory, 0);
     ASSERT_EQ(::flock(directory, LOCK_EX), 0);
 
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::config_install(
+    EXPECT_EQ(sx::priv_broker::config_install(
                   targets_.config, "first", "must-not-appear"), -1);
     EXPECT_EQ(errno, ETIMEDOUT);
     ASSERT_EQ(::flock(directory, LOCK_UN), 0);
     ASSERT_EQ(::close(directory), 0);
 
     std::string content;
-    ASSERT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    ASSERT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "first");
 }
 
-TEST_F(PrivilegedFileTest, ServerReadsWritesAndBacksUpOnlyConfiguredTarget) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "initial"), 0);
+TEST_F(PrivBrokerTest, ServerReadsWritesAndBacksUpOnlyConfiguredTarget) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "initial"), 0);
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
@@ -300,41 +300,41 @@ TEST_F(PrivilegedFileTest, ServerReadsWritesAndBacksUpOnlyConfiguredTarget) {
     client.reset();
     helper.join();
 
-    EXPECT_EQ(sx::privsep::files::read_file(targets_.config, content), 0);
+    EXPECT_EQ(sx::priv_broker::read_file(targets_.config, content), 0);
     EXPECT_EQ(content, "installed");
-    EXPECT_EQ(sx::privsep::files::read_file(
+    EXPECT_EQ(sx::priv_broker::read_file(
                   targets_.config + ".previous.bak.cfg", content), 0);
     EXPECT_EQ(content, "replacement");
-    EXPECT_EQ(sx::privsep::files::read_file(targets_.config + ".2.0.bak.cfg", content), 0);
+    EXPECT_EQ(sx::priv_broker::read_file(targets_.config + ".2.0.bak.cfg", content), 0);
     EXPECT_EQ(content, "saved");
 }
 
-TEST_F(PrivilegedFileTest, BackupReadRejectsUnsafeVersionAndMissingFile) {
+TEST_F(PrivBrokerTest, BackupReadRejectsUnsafeVersionAndMissingFile) {
     std::string content;
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::config_backup_read(
+    EXPECT_EQ(sx::priv_broker::config_backup_read(
                   targets_.config, "../../escape", content), -1);
     EXPECT_EQ(errno, EINVAL);
 
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::config_backup_read(
+    EXPECT_EQ(sx::priv_broker::config_backup_read(
                   targets_.config, "missing", content), -1);
     EXPECT_EQ(errno, ENOENT);
 }
 
-TEST_F(PrivilegedFileTest, RegisteredVirtualOperationExtendsProtocolWithoutDispatcherChanges) {
+TEST_F(PrivBrokerTest, RegisteredVirtualOperationExtendsProtocolWithoutDispatcherChanges) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     auto operation = std::make_shared<TestOperation>();
     ASSERT_EQ(server.register_operation(200, operation), 0);
     ASSERT_EQ(server.register_operation(201, operation), 0);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_unique<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_unique<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
-    sx::privsep::files::Reply response;
+    sx::priv_broker::Reply response;
     EXPECT_EQ(client->request(200, "alpha", -1, response), 0);
     EXPECT_EQ(response.payload, "handled:alpha");
     EXPECT_EQ(client->request(201, "beta", -1, response), 0);
@@ -349,10 +349,10 @@ TEST_F(PrivilegedFileTest, RegisteredVirtualOperationExtendsProtocolWithoutDispa
     EXPECT_EQ(operation->shutdowns, 1);
 }
 
-TEST_F(PrivilegedFileTest, RegistryRejectsInvalidAndDuplicateOpcodes) {
+TEST_F(PrivBrokerTest, RegistryRejectsInvalidAndDuplicateOpcodes) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     auto operation = std::make_shared<TestOperation>();
     EXPECT_EQ(server.register_operation(202, operation), 0);
     errno = 0;
@@ -368,17 +368,17 @@ TEST_F(PrivilegedFileTest, RegistryRejectsInvalidAndDuplicateOpcodes) {
     ::close(channels[1]);
 }
 
-TEST_F(PrivilegedFileTest, UnknownAndThrowingOperationsReturnStableErrors) {
+TEST_F(PrivBrokerTest, UnknownAndThrowingOperationsReturnStableErrors) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     ASSERT_EQ(server.register_operation(204, std::make_shared<ThrowingOperation>()), 0);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_unique<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_unique<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
-    sx::privsep::files::Reply response;
+    sx::priv_broker::Reply response;
     errno = 0;
     EXPECT_EQ(client->request(250, {}, -1, response), -1);
     EXPECT_EQ(errno, EOPNOTSUPP);
@@ -389,12 +389,12 @@ TEST_F(PrivilegedFileTest, UnknownAndThrowingOperationsReturnStableErrors) {
     helper.join();
 }
 
-TEST_F(PrivilegedFileTest, PidLifecycleIsExclusiveAndOwned) {
+TEST_F(PrivBrokerTest, PidLifecycleIsExclusiveAndOwned) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
@@ -414,12 +414,12 @@ TEST_F(PrivilegedFileTest, PidLifecycleIsExclusiveAndOwned) {
     helper.join();
 }
 
-TEST_F(PrivilegedFileTest, PidIsRemovedWhenOwnerChannelCloses) {
+TEST_F(PrivBrokerTest, PidIsRemovedWhenOwnerChannelCloses) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
     ASSERT_EQ(client->pid_write(12345), 0);
@@ -429,7 +429,7 @@ TEST_F(PrivilegedFileTest, PidIsRemovedWhenOwnerChannelCloses) {
     EXPECT_FALSE(std::filesystem::exists(targets_.pid));
 }
 
-TEST_F(PrivilegedFileTest, PreexistingPidIsNeverClaimedOrRemoved) {
+TEST_F(PrivBrokerTest, PreexistingPidIsNeverClaimedOrRemoved) {
     {
         std::ofstream pid(targets_.pid);
         ASSERT_TRUE(pid.good());
@@ -437,9 +437,9 @@ TEST_F(PrivilegedFileTest, PreexistingPidIsNeverClaimedOrRemoved) {
     }
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
@@ -455,12 +455,12 @@ TEST_F(PrivilegedFileTest, PreexistingPidIsNeverClaimedOrRemoved) {
     EXPECT_EQ(content, "777");
 }
 
-TEST_F(PrivilegedFileTest, RemoveRequiresPidOwnership) {
+TEST_F(PrivBrokerTest, RemoveRequiresPidOwnership) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
@@ -471,12 +471,12 @@ TEST_F(PrivilegedFileTest, RemoveRequiresPidOwnership) {
     helper.join();
 }
 
-TEST_F(PrivilegedFileTest, CleanupDoesNotRemoveReplacementAtPidPath) {
+TEST_F(PrivBrokerTest, CleanupDoesNotRemoveReplacementAtPidPath) {
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
-    auto client = std::make_shared<sx::privsep::files::Client>(channels[0], std::chrono::seconds(1));
+    auto client = std::make_shared<sx::priv_broker::Client>(channels[0], std::chrono::seconds(1));
     ::close(channels[0]);
     ::close(channels[1]);
 
@@ -498,35 +498,35 @@ TEST_F(PrivilegedFileTest, CleanupDoesNotRemoveReplacementAtPidPath) {
     EXPECT_EQ(content, "replacement");
 }
 
-TEST_F(PrivilegedFileTest, FacadeRejectsPathsOutsideInstalledAllowlist) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "allowed"), 0);
-    ASSERT_EQ(sx::privsep::files::start_local_helper(targets_), 0);
+TEST_F(PrivBrokerTest, FacadeRejectsPathsOutsideInstalledAllowlist) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "allowed"), 0);
+    ASSERT_EQ(sx::priv_broker::start_local_broker(targets_), 0);
     std::string content;
-    EXPECT_EQ(sx::privsep::files::config_read(targets_.config, content), 0);
+    EXPECT_EQ(sx::priv_broker::config_read(targets_.config, content), 0);
     EXPECT_EQ(content, "allowed");
     errno = 0;
-    EXPECT_EQ(sx::privsep::files::config_read((root_ / "other.cfg").string(), content), -1);
+    EXPECT_EQ(sx::priv_broker::config_read((root_ / "other.cfg").string(), content), -1);
     EXPECT_EQ(errno, EACCES);
-    EXPECT_EQ(sx::privsep::files::stop_local_helper(), 0);
+    EXPECT_EQ(sx::priv_broker::stop_local_broker(), 0);
 }
 
-TEST_F(PrivilegedFileTest, MalformedOperationsDoNotPoisonFollowingRequests) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "original"), 0);
+TEST_F(PrivBrokerTest, MalformedOperationsDoNotPoisonFollowingRequests) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "original"), 0);
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
     {
-        sx::privsep::files::Client client(channels[0], std::chrono::seconds(1));
+        sx::priv_broker::Client client(channels[0], std::chrono::seconds(1));
         ::close(channels[0]);
         ::close(channels[1]);
-        sx::privsep::files::Reply response;
+        sx::priv_broker::Reply response;
         errno = 0;
-        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::privsep::files::Opcode::ConfigWrite),
+        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::priv_broker::Opcode::ConfigWrite),
                                  "unexpected-payload", -1, response), -1);
         EXPECT_EQ(errno, EINVAL);
         errno = 0;
-        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::privsep::files::Opcode::PidWrite),
+        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::priv_broker::Opcode::PidWrite),
                                  std::string("12\0injected", 11), -1, response), -1);
         EXPECT_EQ(errno, EINVAL);
         EXPECT_EQ(client.ping(), 0);
@@ -537,23 +537,23 @@ TEST_F(PrivilegedFileTest, MalformedOperationsDoNotPoisonFollowingRequests) {
     helper.join();
 }
 
-TEST_F(PrivilegedFileTest, OversizedDescriptorContentDoesNotReplaceConfig) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "original"), 0);
+TEST_F(PrivBrokerTest, OversizedDescriptorContentDoesNotReplaceConfig) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "original"), 0);
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
     {
-        sx::privsep::files::Client client(channels[0], std::chrono::seconds(2));
+        sx::priv_broker::Client client(channels[0], std::chrono::seconds(2));
         ::close(channels[0]);
         ::close(channels[1]);
         const int content = ::memfd_create("oversized-config", MFD_CLOEXEC);
         ASSERT_GE(content, 0);
         ASSERT_EQ(::ftruncate(content,
-                             sx::privsep::files::max_config_payload + 1U), 0);
-        sx::privsep::files::Reply response;
+                             sx::priv_broker::max_config_payload + 1U), 0);
+        sx::priv_broker::Reply response;
         errno = 0;
-        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::privsep::files::Opcode::ConfigWrite),
+        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::priv_broker::Opcode::ConfigWrite),
                                  {}, content, response), -1);
         EXPECT_EQ(errno, EFBIG);
         ::close(content);
@@ -565,21 +565,21 @@ TEST_F(PrivilegedFileTest, OversizedDescriptorContentDoesNotReplaceConfig) {
     helper.join();
 }
 
-TEST_F(PrivilegedFileTest, NonSeekableDescriptorCannotReplaceConfig) {
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(targets_.config, "original"), 0);
+TEST_F(PrivBrokerTest, NonSeekableDescriptorCannotReplaceConfig) {
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(targets_.config, "original"), 0);
     int channels[2] = {-1, -1};
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::privsep::files::Server server(channels[1], targets_);
+    sx::priv_broker::Server server(channels[1], targets_);
     std::thread helper([&server] { EXPECT_EQ(server.run(), 0); });
     {
-        sx::privsep::files::Client client(channels[0], std::chrono::seconds(1));
+        sx::priv_broker::Client client(channels[0], std::chrono::seconds(1));
         ::close(channels[0]);
         ::close(channels[1]);
         int pipefd[2] = {-1, -1};
         ASSERT_EQ(::pipe2(pipefd, O_CLOEXEC), 0);
-        sx::privsep::files::Reply response;
+        sx::priv_broker::Reply response;
         errno = 0;
-        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::privsep::files::Opcode::ConfigWrite),
+        EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::priv_broker::Opcode::ConfigWrite),
                                  {}, pipefd[0], response), -1);
         EXPECT_EQ(errno, ESPIPE);
         ::close(pipefd[0]);

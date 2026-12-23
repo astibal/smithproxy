@@ -1,7 +1,7 @@
 #include <service/ctlog.hpp>
 
 #include <service/cfgapi/cfgapi.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 
 #include <openssl/ct.h>
 
@@ -188,11 +188,11 @@ bool ProductionBackend::install(const Source& source, const std::string& content
     }
 
     std::string current;
-    const bool unchanged = sx::privsep::files::read_file(source.file.path(), current) == 0 &&
+    const bool unchanged = sx::priv_broker::read_file(source.file.path(), current) == 0 &&
         current == content;
     if(unchanged && active_content_ == content &&
        SSLFactory::factory().is_ct_available()) return true;
-    if(!unchanged && sx::privsep::files::write_file_atomic(source.file.path(), content) != 0) {
+    if(!unchanged && sx::priv_broker::write_file_atomic(source.file.path(), content) != 0) {
         _war("cannot install CT log list: file=%s reason=%s",
              source.file.path().c_str(), std::strerror(errno));
         return false;
@@ -221,7 +221,7 @@ bool ProductionBackend::install(const Source& source, const std::string& content
 bool ProductionBackend::apply_local(const Source& source) {
     auto const& log = SSLFactory::get_log();
     std::string content;
-    const bool readable = sx::privsep::files::read_file(source.file.path(), content) == 0;
+    const bool readable = sx::priv_broker::read_file(source.file.path(), content) == 0;
     const bool acceptable_size = !content.empty() && content.size() <= maximum_list_size;
     if(!readable || !acceptable_size || !valid_ctlog_content(content)) {
         _war("local CT log list is invalid or unavailable: file=%s",

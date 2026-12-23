@@ -9,7 +9,7 @@ namespace sx::helper_debug {
 
 inline auto &loggers() {
     static std::array<logan_lite, static_cast<std::size_t>(Service::count)> values{
-        logan_lite{"sys.comm"},    logan_lite{"sys.files"}, logan_lite{"sys.gre"},
+        logan_lite{"sys.comm"},    logan_lite{"sys.priv_broker"}, logan_lite{"sys.gre"},
         logan_lite{"sys.webhook"}, logan_lite{"sys.sift"},  logan_lite{"sys.auth"}};
     return values;
 }

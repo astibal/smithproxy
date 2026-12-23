@@ -2,7 +2,7 @@
 
 #include <service/cfgapi/cfg_archive.hpp>
 #include <service/cfgapi/cfg_archive_monitor.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/reload/file_reload_service.hpp>
 
 #include <chrono>
@@ -29,7 +29,7 @@ protected:
         ASSERT_FALSE(directory_.empty());
         archive_path_ = directory_ + "/smithproxy.cftar";
         initial_payload_ = archive("initial").write();
-        ASSERT_EQ(sx::privsep::files::write_file_atomic(
+        ASSERT_EQ(sx::priv_broker::write_file_atomic(
                       archive_path_, initial_payload_), 0);
     }
 
@@ -106,10 +106,10 @@ TEST_F(ArchiveMonitorTest, ReplacementDuringReadIsRejectedAndRetried) {
         archive_path_,
         initial_payload_,
         [&](const std::string& path, std::string& payload) {
-            const auto result = sx::privsep::files::config_read(path, payload);
+            const auto result = sx::priv_broker::config_read(path, payload);
             if(result == 0 && replace_during_read) {
                 replace_during_read = false;
-                EXPECT_EQ(sx::privsep::files::write_file_atomic(
+                EXPECT_EQ(sx::priv_broker::write_file_atomic(
                               archive_path_, replacement), 0);
             }
             return result;
@@ -129,7 +129,7 @@ TEST_F(ArchiveMonitorTest, ReplacementDuringReadIsRejectedAndRetried) {
 TEST_F(ArchiveMonitorTest, ValidExternalReplacementRequiresRestart) {
     auto watched = monitor();
     const auto replacement = archive("external").write();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, replacement), 0);
 
     const auto result = watched.poll();
@@ -144,7 +144,7 @@ TEST_F(ArchiveMonitorTest, ValidExternalReplacementRequiresRestart) {
 TEST_F(ArchiveMonitorTest, AcceptedOwnWriteClearsTransientObservation) {
     auto watched = monitor();
     const auto replacement = archive("own-save").write();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, replacement), 0);
     ASSERT_EQ(watched.poll().status, ReloadStatus::published);
 
@@ -156,7 +156,7 @@ TEST_F(ArchiveMonitorTest, AcceptedOwnWriteClearsTransientObservation) {
 
 TEST_F(ArchiveMonitorTest, InvalidExternalReplacementStillRequiresRestart) {
     auto watched = monitor();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, "not a tar archive"), 0);
 
     const auto result = watched.poll();
@@ -168,7 +168,7 @@ TEST_F(ArchiveMonitorTest, InvalidExternalReplacementStillRequiresRestart) {
 
 TEST_F(ArchiveMonitorTest, InvalidGenerationRemainsFailedUntilItChanges) {
     auto watched = monitor();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, "not a tar archive"), 0);
     ASSERT_EQ(watched.poll().status, ReloadStatus::failed);
     const auto first_error = watched.last_error();
@@ -182,12 +182,12 @@ TEST_F(ArchiveMonitorTest, InvalidGenerationRemainsFailedUntilItChanges) {
 
 TEST_F(ArchiveMonitorTest, ValidGenerationRecoversFromInvalidObservation) {
     auto watched = monitor();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, "not a tar archive"), 0);
     ASSERT_EQ(watched.poll().status, ReloadStatus::failed);
 
     const auto replacement = archive("valid-after-invalid").write();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, replacement), 0);
     const auto recovered = watched.poll();
 
@@ -202,7 +202,7 @@ TEST_F(ArchiveMonitorTest, RestoredAcceptedGenerationClearsMissingFailure) {
     ASSERT_EQ(::unlink(archive_path_.c_str()), 0);
     ASSERT_EQ(watched.poll().status, ReloadStatus::failed);
 
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, initial_payload_), 0);
     const auto restored = watched.poll();
 
@@ -216,9 +216,9 @@ TEST_F(ArchiveMonitorTest, RapidReplacementsPublishOnlyLatestGeneration) {
     const auto first = archive("rapid-first").write();
     const auto second = archive("rapid-second").write();
     const auto latest = archive("rapid-latest").write();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(archive_path_, first), 0);
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(archive_path_, second), 0);
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(archive_path_, latest), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(archive_path_, first), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(archive_path_, second), 0);
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(archive_path_, latest), 0);
 
     const auto observed = watched.poll();
 
@@ -274,7 +274,7 @@ TEST_F(ArchiveMonitorTest, SharedReloadWorkerDetectsReplacement) {
     service.start();
 
     const auto replacement = archive("worker").write();
-    ASSERT_EQ(sx::privsep::files::write_file_atomic(
+    ASSERT_EQ(sx::priv_broker::write_file_atomic(
                   archive_path_, replacement), 0);
 
     EXPECT_TRUE(wait_until([&] { return watched->change_detected(); }));

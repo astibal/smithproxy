@@ -16,7 +16,7 @@
 #include <service/httpd/cfg/state.hpp>
 #include <service/httpd/cfg/archive.hpp>
 #include <service/httpd/cfg/transaction.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/dependency_info.hpp>
 
 #include <service/httpd/wh/whcontrol.hpp>
@@ -274,7 +274,7 @@ namespace sx::webserver::dispatchers {
             authorized::token_protected<Http_JsonResponseParams>(&cfg_archive_validate));
         cfg_archive_validate_handler->Content_Type = "application/json";
         cfg_archive_validate_handler->Max_Request_Body_Size =
-            sx::privsep::files::max_config_payload;
+            sx::priv_broker::max_config_payload;
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_validate_handler));
 
         auto* cfg_archive_restore_handler = make_api_responder(
@@ -283,7 +283,7 @@ namespace sx::webserver::dispatchers {
                 &cfg_archive_restore, authorized::Access::archive));
         cfg_archive_restore_handler->Content_Type = "application/json";
         cfg_archive_restore_handler->Max_Request_Body_Size =
-            sx::privsep::files::max_config_payload;
+            sx::priv_broker::max_config_payload;
         server.addController(std::shared_ptr<lmh::Controller>(cfg_archive_restore_handler));
 
         auto* cfg_archive_resources_handler = make_api_responder(
@@ -299,7 +299,7 @@ namespace sx::webserver::dispatchers {
                 id,
                 authorized::token_protected<Http_JsonResponseParams>(
                     &cfg_archive_resource, authorized::Access::archive));
-            handler->Max_Request_Body_Size = sx::privsep::files::max_config_payload;
+            handler->Max_Request_Body_Size = sx::priv_broker::max_config_payload;
             server.addController(std::shared_ptr<lmh::Controller>(handler));
         }
 

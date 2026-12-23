@@ -89,7 +89,7 @@
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/cfgapi/cfg_paths.hpp>
 #include <service/daemon.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/network_context.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
@@ -363,28 +363,28 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             string_error().c_str());
     }
 
-    if(sx::privsep::files::start_local_helper({config_file, daemon.pid_file}) != 0) {
-        _fat("cannot start privileged file helper: %s", string_error().c_str());
+    if(sx::priv_broker::start_local_broker({config_file, daemon.pid_file}) != 0) {
+        _fat("cannot start priv broker: %s", string_error().c_str());
         return -1;
     }
 
     if(socle::privsep::start_local_helper() != 0) {
         _fat("cannot start privileged socket helper: %s", string_error().c_str());
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
     if(comm_webhook && sx::comm::webhook::configure_transport(*comm_webhook) != 0) {
         _fat("cannot initialize webhook transport: %s", string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
     if(comm_sift && sx::comm::sift::configure_transport(*comm_sift) != 0) {
         _fat("cannot initialize Sift transport: %s", string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
@@ -393,7 +393,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
     if(cli_result != 0) {
         _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
@@ -418,7 +418,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             _fat("cannot initialize API broker: %s", string_error().c_str());
             sx::comm::cli::stop_broker();
             socle::privsep::stop_local_helper();
-            sx::privsep::files::stop_local_helper();
+            sx::priv_broker::stop_local_broker();
             return -1;
         }
     }
@@ -438,7 +438,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             sx::comm::api::stop_broker();
             sx::comm::cli::stop_broker();
             socle::privsep::stop_local_helper();
-            sx::privsep::files::stop_local_helper();
+            sx::priv_broker::stop_local_broker();
             return -1;
         }
         // The initial config load predates helper startup; replace the
@@ -451,7 +451,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         sx::comm::api::stop_broker();
         sx::comm::cli::stop_broker();
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
@@ -463,7 +463,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         sx::comm::api::stop_broker();
         sx::comm::cli::stop_broker();
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         errno = saved_errno;
         return -1;
     }
@@ -1492,8 +1492,8 @@ int main(int argc, char *argv[]) {
     if(socle::privsep::stop_local_helper() != 0) {
         _err("privileged socket helper did not stop cleanly: %s", string_error().c_str());
     }
-    if(sx::privsep::files::stop_local_helper() != 0) {
-        _err("privileged file helper did not stop cleanly: %s", string_error().c_str());
+    if(sx::priv_broker::stop_local_broker() != 0) {
+        _err("priv broker did not stop cleanly: %s", string_error().c_str());
     }
     // Don't do crashdumps on exit in Release builds
     #ifdef BUILD_RELEASE

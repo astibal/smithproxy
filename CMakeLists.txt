@@ -415,7 +415,7 @@ add_executable(smithproxy
 
         src/service/daemon.cpp
         src/service/comm.cpp
-        src/service/privileged_file.cpp
+        src/service/priv_broker.cpp
         src/service/gre_broker.cpp
         src/service/cli/cli_broker.cpp
         src/service/api/api_broker.cpp
@@ -655,7 +655,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/smithlog.cpp
                 src/service/daemon.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 src/service/gre_broker.cpp
                 src/service/cli/cli_broker.cpp
                 src/service/netservice.cpp
@@ -929,7 +929,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         add_executable(sx_gtests_cfg_archive_monitor
                 src/utils/crypto.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 src/service/reload/file_reload_service.cpp
                 src/service/cfgapi/cfg_archive_monitor.cpp
                 tests/unit/service/cfg_archive_monitor_tests.cpp
@@ -951,12 +951,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 socle/tests/privileged_socket_tests.cpp
         )
 
-        add_executable(sx_gtests_file_privsep
+        add_executable(sx_gtests_priv_broker
                 src/utils/crypto.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 tests/unit/service/comm_tests.cpp
-                tests/unit/service/privileged_file_tests.cpp
+                tests/unit/service/priv_broker_tests.cpp
         )
 
         add_executable(sx_gtests_gre_broker
@@ -1078,7 +1078,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_network_context gtest gtest_main pthread
                 nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
-        target_link_libraries(sx_gtests_file_privsep gtest gtest_main socle_lib pthread crypto ssl)
+        target_link_libraries(sx_gtests_priv_broker gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_cfg_archive_monitor PRIVATE
                 sxcftar::sxcftar gtest gtest_main socle_lib pthread crypto ssl
                 LibArchive::LibArchive nlohmann_json::nlohmann_json)
@@ -1189,7 +1189,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
             add_test(NAME unit.cfg_archive_monitor COMMAND sx_gtests_cfg_archive_monitor)
             add_test(NAME unit.network_context COMMAND sx_gtests_network_context)
             add_test(NAME unit.privsep COMMAND sx_gtests_privsep)
-            add_test(NAME unit.file_privsep COMMAND sx_gtests_file_privsep)
+            add_test(NAME unit.priv_broker COMMAND sx_gtests_priv_broker)
             add_test(NAME unit.gre_broker COMMAND sx_gtests_gre_broker)
             add_test(NAME unit.cli_broker COMMAND sx_gtests_cli_broker)
             add_test(NAME unit.api_broker COMMAND sx_gtests_api_broker)
@@ -1227,7 +1227,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
             set_tests_properties(unit.listener_lifecycle
                     PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
             set_tests_properties(
-                    unit.privsep unit.file_privsep unit.gre_broker unit.cli_broker unit.api_broker
+                    unit.privsep unit.priv_broker unit.gre_broker unit.cli_broker unit.api_broker
                     unit.webhook_broker
                     PROPERTIES LABELS "native;unit;security;privsep")
             set_tests_properties(

@@ -60,7 +60,7 @@ REPORT_DIR=$(cd "$REPORT_DIR" && pwd)
 
 targets=(
     sx_gtests_privsep
-    sx_gtests_file_privsep
+    sx_gtests_priv_broker
     sx_gtests_gre_broker
     sx_gtests_cli_broker
     sx_gtests_api_broker
