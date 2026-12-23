@@ -15,6 +15,7 @@
 #include <limits>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/prctl.h>
 #include <string_view>
 #include <thread>
@@ -303,6 +304,69 @@ sx::priv_broker::Reply error_reply(int error) {
     return sx::comm::error_reply(error);
 }
 
+// Only the broker can choose the executable, arguments and inherited descriptors.
+// A private channel has at most one NetworkD generation at a time.
+class NetworkdOperation final : public sx::comm::Operation {
+public:
+    sx::comm::Reply execute(const sx::comm::Request& request) override {
+        using sx::priv_broker::Opcode;
+        if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
+
+        if(static_cast<Opcode>(request.opcode) == Opcode::NetworkdStop) {
+            shutdown();
+            return {};
+        }
+
+        if(pid_ > 0) return error_reply(EALREADY);
+        return launch();
+    }
+
+    // EOF gives NetworkD time to release its routes before forced termination.
+    void shutdown() noexcept override {
+        if(pid_ <= 0) return;
+        const auto pid = std::exchange(pid_, -1);
+        for(int attempt = 0; attempt < 150; ++attempt) {
+            const auto result = ::waitpid(pid, nullptr, WNOHANG);
+            if(result == pid || (result < 0 && errno != EINTR)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ::kill(pid, SIGKILL);
+        while(::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+
+private:
+    pid_t pid_ = -1;
+
+    sx::comm::Reply launch() {
+        auto binary = (std::filesystem::read_symlink("/proc/self/exe").parent_path() /
+                       "smithproxy-networkd").string();
+        int pair[2];
+        if(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) {
+            return error_reply(errno);
+        }
+
+        posix_spawn_file_actions_t actions;
+        int error = posix_spawn_file_actions_init(&actions);
+        if(!error) {
+            error = posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
+            if(!error) error = posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+
+            char mode[] = "--broker";
+            char* args[] = {binary.data(), mode, nullptr};
+            char* env[] = {nullptr};
+            if(!error) error = posix_spawn(&pid_, binary.c_str(), &actions, nullptr, args, env);
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        ::close(pair[1]);
+        if(error) {
+            ::close(pair[0]);
+            pid_ = -1;
+            return error_reply(error);
+        }
+        return {0, {}, pair[0]};
+    }
+};
+
 class PingOperation final: public sx::priv_broker::Operation {
 public:
     sx::priv_broker::Reply execute(const sx::priv_broker::Request& request) override {
@@ -582,6 +646,10 @@ int Client::pid_remove() {
 }
 
 Server::Server(int fd, Targets targets): sx::comm::Server(fd) {
+    auto networkd = std::make_shared<NetworkdOperation>();
+    register_operation(Opcode::NetworkdStart, networkd);
+    register_operation(Opcode::NetworkdStop, std::move(networkd));
+
     auto ping = std::make_shared<PingOperation>();
     auto config = std::make_shared<ConfigOperation>(targets.config);
     auto pid = std::make_shared<PidOperation>(targets.pid);
@@ -594,6 +662,30 @@ Server::Server(int fd, Targets targets): sx::comm::Server(fd) {
     register_operation(Opcode::PidExists, pid);
     register_operation(Opcode::PidWrite, pid);
     register_operation(Opcode::PidRemove, std::move(pid));
+}
+
+// Never fall back to launching under the caller's possibly reduced identity.
+int start_networkd() {
+    auto client = current_client();
+    if(!client) { errno = ENOTCONN; return -1; }
+
+    Reply reply;
+    if(client->request(static_cast<std::uint8_t>(Opcode::NetworkdStart), {}, -1, reply) != 0) return -1;
+    if(reply.fd < 0) { errno = EPROTO; return -1; }
+    return reply.fd;
+}
+
+int stop_networkd() noexcept {
+    try {
+        auto client = current_client();
+        if(!client) { errno = ENOTCONN; return -1; }
+
+        Reply reply;
+        return client->request(static_cast<std::uint8_t>(Opcode::NetworkdStop), {}, -1, reply);
+    } catch(...) {
+        errno = EIO;
+        return -1;
+    }
 }
 
 int start_local_broker(Targets targets) {

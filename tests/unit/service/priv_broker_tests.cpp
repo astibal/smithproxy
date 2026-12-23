@@ -529,6 +529,17 @@ TEST_F(PrivBrokerTest, MalformedOperationsDoNotPoisonFollowingRequests) {
         EXPECT_EQ(client.request(static_cast<std::uint8_t>(sx::priv_broker::Opcode::PidWrite),
                                  std::string("12\0injected", 11), -1, response), -1);
         EXPECT_EQ(errno, EINVAL);
+        // Neither opcode accepts a path, extra arguments or a caller-owned FD.
+        for(auto op : {sx::priv_broker::Opcode::NetworkdStart, sx::priv_broker::Opcode::NetworkdStop}) {
+            const auto code = static_cast<std::uint8_t>(op);
+            EXPECT_EQ(client.request(code, "unexpected", -1, response), -1);
+            EXPECT_EQ(errno, EINVAL);
+            const int fd = ::open(targets_.config.c_str(), O_RDONLY);
+            EXPECT_GE(fd, 0);
+            EXPECT_EQ(client.request(code, {}, fd, response), -1);
+            EXPECT_EQ(errno, EINVAL);
+            ::close(fd);
+        }
         EXPECT_EQ(client.ping(), 0);
         std::string content;
         EXPECT_EQ(client.config_read(content), 0);

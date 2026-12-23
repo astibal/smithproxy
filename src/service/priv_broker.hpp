@@ -31,6 +31,8 @@ enum class Opcode : std::uint8_t {
     PidRemove = 7,
     ConfigBackupRead = 8,
     ConfigInstall = 9,
+    NetworkdStart = 10,
+    NetworkdStop = 11,
 };
 
 // The wire format is intentionally small and is strongly inspired by Socle's
@@ -69,7 +71,7 @@ public:
 
 class Server : public sx::comm::Server {
 public:
-    // Register fixed config and PID capabilities on one private channel.
+    // Register fixed config, PID and NetworkD capabilities on one private channel.
     Server(int fd, Targets targets);
     // Register a priv broker opcode through the generic capability registry.
     int register_operation(Opcode opcode, std::shared_ptr<Operation> operation) {
@@ -78,6 +80,11 @@ public:
     }
     using sx::comm::Server::register_operation;
 };
+
+// Start the fixed NetworkD sibling and return an owned socket, or -1 on failure.
+int start_networkd();
+// Reap the broker's child after Core closes its socket.
+int stop_networkd() noexcept;
 
 // Read one bounded regular file without following a final symlink.
 int read_file(const std::string& path, std::string& output);
