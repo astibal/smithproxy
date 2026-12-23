@@ -6235,67 +6235,7 @@ bool CfgFactory::new_policy (Setting &ex, const std::string &name) const {
 
 // libconfig API is lacking cloning facility despite it's really trivial to implement:
 void CfgFactory::cfg_clone_setting(Setting& dst, Setting& orig, int index ) {
-
-
-    std::string orig_name;
-    if(orig.getName()) {
-        orig_name = orig.getName();
-    }
-
-    //cli_print(debug_cli, "clone start: name: %s, len: %d", orig_name.c_str(), orig.getLength());
-
-    for (unsigned int i = 0; i < (unsigned int) orig.getLength(); i++) {
-
-        if( index >= 0 && index != (int)i) {
-            continue;
-        }
-
-        Setting &cur_object = orig[(int)i];
-
-
-        Setting::Type type = cur_object.getType();
-
-        std::string name;
-        if(cur_object.getName()) {
-            name = cur_object.getName();
-        }
-
-
-        Setting& new_setting =  name.empty() ? dst.add(type) : dst.add(name.c_str(), type);
-
-        if(cur_object.isScalar()) {
-            switch(type) {
-                case Setting::TypeInt:
-                    new_setting = (int)cur_object;
-                    break;
-
-                case Setting::TypeInt64:
-                    new_setting = (long long int)cur_object;
-
-                    break;
-
-                case Setting::TypeString:
-                    new_setting = (const char*)cur_object;
-                    break;
-
-                case Setting::TypeFloat:
-                    new_setting = (float)cur_object;
-                    break;
-
-                case Setting::TypeBoolean:
-                    new_setting = (bool)cur_object;
-                    break;
-
-                default:
-                    // well, that sucks. Unknown type and no way to convert or report
-                    break;
-            }
-        }
-        else {
-            // index is always here -1, we don't filter sub-items
-            cfg_clone_setting(new_setting, cur_object, -1 /*, debug_cli */ );
-        }
-    }
+    cfgapi_detail::copy_value(orig, dst, index);
 }
 
 int CfgFactory::cfg_write(Config& cfg, FILE* where, unsigned long iobufsz) {

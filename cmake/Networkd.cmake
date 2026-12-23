@@ -31,3 +31,10 @@ if(SMITHPROXY_NETWORKD)
     target_link_libraries(smithproxy-networkd PRIVATE
             Smithproxy::NetworkClient nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES} ${NFTABLES_LIBRARY})
 endif()
+
+# The editor and typed validator are shared with the proxy; no nftables linkage.
+add_library(sxnetworkd_config STATIC src/service/networkd/config.cpp
+     src/service/networkd/editor.cpp)
+target_compile_features(sxnetworkd_config PUBLIC cxx_std_17)
+target_include_directories(sxnetworkd_config PUBLIC ${PROJECT_SOURCE_DIR}/src ${LIBCONFIGPP_INCLUDE_DIRS})
+target_link_libraries(sxnetworkd_config PUBLIC ${LIBCONFIGPP_LIBRARIES})
