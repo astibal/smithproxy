@@ -707,6 +707,90 @@ void print_help() {
     std::cerr << std::endl;
 }
 
+// Preserve the legacy configuration on migration errors. A failed reload
+// of an already published archive must still propagate to startup.
+static bool migrate_legacy_to_cftar(bool& config_loaded) {
+    auto const& log = DaemonFactory::instance()->get_log();
+
+    try {
+        const auto migration_startup = sx::cfg::CfgArchive::startup_path_for(CfgFactory::get()->config_file);
+        sx::cfg::CfgPack::Migration migration {
+            {
+                CfgFactory::get()->config_file,
+                migration_startup,
+                legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
+                {},
+                true,
+            },
+            sx::cfg::CfgArchive::native_path_for(
+                CfgFactory::get()->config_file),
+        };
+        migration.input.resource_defaults = sx::resources::default_templates::all();
+
+        // Default identities are explicit files. Custom TLS identity
+        // collections move into purpose-oriented server/client and
+        // SNI/IP namespaces instead of preserving legacy cc-* names.
+        auto certificate_directory = CfgFactory::get()->configured_certs_path;
+        if(!certificate_directory.empty() && certificate_directory.back() != '/') {
+            certificate_directory += '/';
+        }
+        for(const auto* name : {"ca-cert.pem", "ca-key.pem", "srv-cert.pem",
+                                "srv-key.pem", "cl-cert.pem", "cl-key.pem",
+                                "portal-cert.pem", "portal-key.pem",
+                                "portal-gen.info", "sslca.json"}) {
+            const bool optional = std::string_view(name).rfind("portal-", 0) == 0 ||
+                                  std::string_view(name) == "sslca.json";
+            migration.input.files.push_back({
+                std::string("pki/ca/default/") + name,
+                certificate_directory + name,
+                false, optional});
+        }
+        for(const auto& directory : std::initializer_list<sx::cfg::CfgPack::Directory>{
+                {"pki/mitm/tls/server/sni", certificate_directory + "sni", true},
+                {"pki/mitm/tls/server/ip", certificate_directory + "ip", true},
+                {"pki/mitm/tls/client/sni", certificate_directory + "cc-sni", true},
+                {"pki/mitm/tls/client/ip", certificate_directory + "cc-ip", true}}) {
+            migration.input.directories.push_back(directory);
+        }
+
+        // Product-managed trust material is portable configuration.
+        // System trust stores remain external operating-system state.
+        const auto& trust_file = CfgFactory::get()->configured_ca_bundle_file;
+        if(trust_file.rfind("/etc/smithproxy/", 0) == 0) {
+            migration.input.files.push_back({
+                "pki/trust/ca-bundle.pem", trust_file, false, false});
+        }
+        const auto& trust_path = CfgFactory::get()->configured_ca_bundle_path;
+        if(trust_path.rfind("/etc/smithproxy/", 0) == 0) {
+            migration.input.directories.push_back({
+                "pki/trust/directory", trust_path, false});
+        }
+
+        const bool created = sx::cfg::CfgPack::migrate(sx::cfg::smithproxy_schema(), migration);
+        _not("native configuration archive %s",
+             created ? "created" : "accepted after concurrent creation");
+
+        sx::cfg::CfgArchive::Paths archive_paths {
+            migration.archive_path,
+            CfgFactory::get()->config_file,
+            std::nullopt,
+        };
+        config_loaded = SmithProxy::instance().load_config(
+            sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths)), true);
+        if(!config_loaded) {
+            _cri("new native configuration archive FAILED to load");
+        }
+        return config_loaded;
+    }
+    catch(const std::exception& error) {
+        // Migration never replaces the working legacy files. Keep the
+        // process usable and retry the absent archive on the next boot.
+        _err("cannot create native configuration archive: %s", error.what());
+        log.event(ERR, "Native configuration migration failed: %s", error.what());
+    }
+    return false;
+}
+
 int main(int argc, char *argv[]) {
     sx::helper_debug::install_logging();
 
@@ -1059,84 +1143,8 @@ int main(int argc, char *argv[]) {
             return EXIT_FAILURE;
         }
 
-        bool migrated_to_cftar = false;
-        if(migrate_legacy && !CfgFactory::get()->config_file_check_only) {
-            try {
-                sx::cfg::CfgPack::Migration migration {
-                    {
-                        CfgFactory::get()->config_file,
-                        sx::cfg::CfgArchive::startup_path_for(CfgFactory::get()->config_file),
-                        legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
-                        {},
-                        true,
-                    },
-                    sx::cfg::CfgArchive::native_path_for(
-                        CfgFactory::get()->config_file),
-                };
-                migration.input.resource_defaults = sx::resources::default_templates::all();
-
-                // Default identities are explicit files. Custom TLS identity
-                // collections move into purpose-oriented server/client and
-                // SNI/IP namespaces instead of preserving legacy cc-* names.
-                auto certificate_directory = CfgFactory::get()->configured_certs_path;
-                if(!certificate_directory.empty() && certificate_directory.back() != '/') {
-                    certificate_directory += '/';
-                }
-                for(const auto* name : {"ca-cert.pem", "ca-key.pem", "srv-cert.pem",
-                                        "srv-key.pem", "cl-cert.pem", "cl-key.pem",
-                                        "portal-cert.pem", "portal-key.pem",
-                                        "portal-gen.info", "sslca.json"}) {
-                    const bool optional = std::string_view(name).rfind("portal-", 0) == 0 ||
-                                          std::string_view(name) == "sslca.json";
-                    migration.input.files.push_back({
-                        std::string("pki/ca/default/") + name,
-                        certificate_directory + name,
-                        false, optional});
-                }
-                for(const auto& directory : std::initializer_list<sx::cfg::CfgPack::Directory>{
-                        {"pki/mitm/tls/server/sni", certificate_directory + "sni", true},
-                        {"pki/mitm/tls/server/ip", certificate_directory + "ip", true},
-                        {"pki/mitm/tls/client/sni", certificate_directory + "cc-sni", true},
-                        {"pki/mitm/tls/client/ip", certificate_directory + "cc-ip", true}}) {
-                    migration.input.directories.push_back(directory);
-                }
-
-                // Product-managed trust material is portable configuration.
-                // System trust stores remain external operating-system state.
-                const auto& trust_file = CfgFactory::get()->configured_ca_bundle_file;
-                if(trust_file.rfind("/etc/smithproxy/", 0) == 0) {
-                    migration.input.files.push_back({
-                        "pki/trust/ca-bundle.pem", trust_file, false, false});
-                }
-                const auto& trust_path = CfgFactory::get()->configured_ca_bundle_path;
-                if(trust_path.rfind("/etc/smithproxy/", 0) == 0) {
-                    migration.input.directories.push_back({
-                        "pki/trust/directory", trust_path, false});
-                }
-
-                const bool created = sx::cfg::CfgPack::migrate(sx::cfg::smithproxy_schema(), migration);
-                _not("native configuration archive %s",
-                     created ? "created" : "accepted after concurrent creation");
-
-                sx::cfg::CfgArchive::Paths archive_paths {
-                    migration.archive_path,
-                    CfgFactory::get()->config_file,
-                    std::nullopt,
-                };
-                CONFIG_LOADED = SmithProxy::instance().load_config(
-                    sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths)), true);
-                migrated_to_cftar = CONFIG_LOADED;
-                if(!CONFIG_LOADED) {
-                    _cri("new native configuration archive FAILED to load");
-                }
-            }
-            catch(const std::exception& error) {
-                // Migration never replaces the working legacy files. Keep the
-                // process usable and retry the absent archive on the next boot.
-                _err("cannot create native configuration archive: %s", error.what());
-                log.event(ERR, "Native configuration migration failed: %s", error.what());
-            }
-        }
+        const bool migrated_to_cftar = migrate_legacy && !CfgFactory::get()->config_file_check_only &&
+                                       migrate_legacy_to_cftar(CONFIG_LOADED);
 
         if(upgraded_status && !migrated_to_cftar) {
             CONFIG_LOADED = SmithProxy::instance().reload_config();
