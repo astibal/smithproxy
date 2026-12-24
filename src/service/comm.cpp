@@ -53,7 +53,7 @@ void Client::break_channel() noexcept {
 
 int Client::request(std::uint8_t opcode, const std::string &request_payload, int passed_fd,
                     Reply &response) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
 
     helper_debug::Exchange trace(service_, "transport=seqpacket opcode=" + std::to_string(opcode));
 
@@ -63,37 +63,59 @@ int Client::request(std::uint8_t opcode, const std::string &request_payload, int
         return -1;
     }
 
-    helper_debug::emit(service_, trace.id(), "send",
-                       "bytes=" + std::to_string(request_payload.size()) +
-                           " passed_fd=" + std::to_string(passed_fd >= 0));
+    if (helper_debug::enabled(service_))
+        helper_debug::emit(service_, trace.id(), "send",
+                           "bytes=" + std::to_string(request_payload.size()) +
+                               " passed_fd=" + std::to_string(passed_fd >= 0));
 
     // Send one framed request; only a matching reply can complete this exchange.
     const auto wire_request = wire::encode(opcode, 0, request_payload);
     socle::privsep::Message wire_response;
     if (channel_.send(wire_request, passed_fd) != 0) {
-        trace.finish("send-error", "errno=" + std::to_string(errno));
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)
-            return -1;
+        const int error = errno == 0 ? EIO : errno;
+        const bool would_block = error == EAGAIN || error == EWOULDBLOCK;
+        const bool backpressure = would_block || error == ENOBUFS;
 
-        const int saved = errno == 0 ? EIO : errno;
-        break_channel();
-        errno = saved;
+        if (!backpressure)
+            break_channel();
+
+        lock.unlock();
+        trace.finish(backpressure ? "send-error" : "channel-retired",
+                     "phase=send opcode=" + std::to_string(opcode) + " errno=" + std::to_string(error));
+        errno = error;
         return -1;
     }
 
     // Retire the channel after receive/protocol failure to avoid reusing a stale reply.
+    const bool ready = wait_readable() == 0;
+    const auto received = ready ? channel_.receive(wire_response) : -1;
+    const int receive_error = errno;
     wire::Header response_header;
     std::string response_payload;
-    if (wait_readable() != 0 || channel_.receive(wire_response) <= 0 ||
-        !wire::decode(wire_response.data, response_header, response_payload) ||
-        (response_header.opcode != opcode && response_header.opcode != 0)) {
+    const bool decoded = received > 0 && wire::decode(wire_response.data, response_header, response_payload);
+    const bool matching_opcode = decoded && (response_header.opcode == opcode || response_header.opcode == 0);
+
+    if (!matching_opcode) {
         if (wire_response.fd >= 0)
             ::close(wire_response.fd);
 
-        const int saved = errno == 0 ? EPROTO : errno;
-        trace.finish("receive-error", "errno=" + std::to_string(saved));
         break_channel();
-        errno = saved;
+        lock.unlock();
+
+        int error = EPROTO;
+        const char* phase = decoded ? "opcode-mismatch" : "invalid-frame";
+        if (received < 0) {
+            error = receive_error == 0 ? EIO : receive_error;
+            phase = ready ? "receive" : "wait-readable";
+            if (error == ETIMEDOUT) phase = "timeout";
+        } else if (received == 0) {
+            error = ECONNRESET;
+            phase = "peer-closed";
+        }
+
+        trace.finish("receive-error", std::string("phase=") + phase + " opcode=" +
+                     std::to_string(opcode) + " errno=" + std::to_string(error));
+        errno = error;
         return -1;
     }
 

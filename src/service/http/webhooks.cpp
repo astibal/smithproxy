@@ -226,6 +226,7 @@ namespace sx::http::webhooks {
         bool webhook_emit(sx::http::AsyncRequest::request_settings settings,
                           std::string payload, std::string const& action,
                           sx::http::AsyncRequest::reply_hook hook, bool content = false) {
+            settings.action = action;
             webhook_request_started(payload.size(), action, false, content);
             auto trace = std::make_shared<webhook_request_trace>();
             auto tracked = webhook_tracked_hook(std::move(hook), std::move(trace));
@@ -244,6 +245,7 @@ namespace sx::http::webhooks {
         void webhook_emit_wait(sx::http::AsyncRequest::request_settings settings,
                                std::string const& payload, std::string const& action,
                                sx::http::AsyncRequest::reply_hook hook, bool content = false) {
+            settings.action = action;
             webhook_request_started(payload.size(), action, true, content);
             webhook_request_accepted(true);
             auto trace = std::make_shared<webhook_request_trace>();
@@ -498,6 +500,7 @@ namespace sx::http::webhooks {
         auto lock = std::scoped_lock(CfgFactory::lock());
         auto const &factory = CfgFactory::get();
         settings.service = sx::helper_debug::Service::sift;
+        settings.action = "lookup";
         settings.exchange_id = sx::helper_debug::next_id();
         settings.enabled = factory->settings_webhook.sift;
         settings.url = factory->settings_webhook.sift_url;

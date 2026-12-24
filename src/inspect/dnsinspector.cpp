@@ -444,16 +444,27 @@ void DNS_Inspector::update(AppHostCX* cx) {
 
 bool DNS_Inspector::observe(std::shared_ptr<DNS_Response> const& ptr) {
 
-    if(!ptr) return false;
+    if(!ptr) {
+        _deb("DNS cache skipped reason=no-response");
+        return false;
+    }
     // cache_key_0() is deliberately a compact single-question cache key. Do
     // not alias distinct multi-question transactions through that key.
-    if(ptr->questions().size() != 1) return false;
+    if(ptr->questions().size() != 1) {
+        _deb("DNS cache skipped reason=question-count count=%zu", ptr->questions().size());
+        return false;
+    }
     // TC means that this wire response is only a prefix. The client may retry
     // over TCP, but the partial address set must never become policy/cache
     // authority in the meantime.
     const bool truncated = (ptr->flags() & 0x0200U) != 0;
-    const bool failed = (ptr->flags() & 0x000fU) != 0;
-    if(truncated || failed) return false;
+    const unsigned rcode = ptr->flags() & 0x000fU;
+    const bool failed = rcode != 0;
+
+    if(truncated || failed) {
+        _deb("DNS cache skipped reason=%s rcode=%u", truncated ? "truncated" : "resolver-error", rcode);
+        return false;
+    }
 
     const bool is_a_record = !ptr->get_a_anwsers().empty();
 
@@ -521,9 +532,9 @@ bool DNS_Inspector::store(std::shared_ptr<DNS_Response> ptr) {
 
 
             // optimized-out in Release
-            _if_deb {
+            _if_dum {
                 for( auto const& [subdom_str, subdom_exp ]: subdom_cache->cache()) {
-                    _deb("Sub domain cache list: entry %s, expiring in %d", subdom_str.c_str(), subdom_exp->ptr()->expired_at() - ::time(nullptr));
+                    _dum("Sub domain cache list: entry %s, expiring in %d", subdom_str.c_str(), subdom_exp->ptr()->expired_at() - ::time(nullptr));
                 }
             }
 

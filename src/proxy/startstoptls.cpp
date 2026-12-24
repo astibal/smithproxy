@@ -17,7 +17,11 @@ MitmHostCX* StartStopTls::checked_peer(MitmHostCX& client, bool expect_tls) cons
         .peer_tls = peer and dynamic_cast<SSLCom*>(peer->com()) != nullptr
     };
 
-    if(validate(state, expect_tls) != PairStatus::Ready) {
+    const auto status = validate(state, expect_tls);
+
+    if(status != PairStatus::Ready) {
+        static const logan_lite log{"proxy.tls"};
+        _deb("STARTTLS phase=pair-check result=%d", static_cast<int>(status));
         return nullptr;
     }
 
@@ -59,8 +63,13 @@ bool StartStopTls::start(MitmHostCX& client) {
     // TLS policy must be complete before either side can enter SSL_connect or
     // SSL_accept.  Applying it afterwards made STARTTLS behaviour depend on
     // whether the upstream handshake completed synchronously.
-    if(not CfgFactory::get()->policy_apply_tls(client.matched_policy(), client.com()) or
-       not CfgFactory::get()->policy_apply_tls(client.matched_policy(), client.peercom())) {
+    static const logan_lite log{"proxy.tls"};
+    const bool client_policy = CfgFactory::get()->policy_apply_tls(client.matched_policy(), client.com());
+    const bool peer_policy = client_policy &&
+        CfgFactory::get()->policy_apply_tls(client.matched_policy(), client.peercom());
+
+    if(!peer_policy) {
+        _deb("STARTTLS phase=apply-policy side=%s result=failed", client_policy ? "upstream" : "client");
         client.error(true);
         peer->error(true);
         return false;
@@ -70,8 +79,12 @@ bool StartStopTls::start(MitmHostCX& client) {
     // upstream/client side has enough information to spoof the certificate.
     client.waiting_for_peercom(true);
 
-    if(new_peer_com->upgrade_client_socket(peer->socket()) < 0 or
-       new_client_com->upgrade_server_socket(client.socket()) < 0) {
+    const bool peer_upgraded = new_peer_com->upgrade_client_socket(peer->socket()) >= 0;
+    const bool client_upgraded = peer_upgraded &&
+        new_client_com->upgrade_server_socket(client.socket()) >= 0;
+
+    if(!client_upgraded) {
+        _deb("STARTTLS phase=upgrade-socket side=%s result=failed", peer_upgraded ? "client" : "upstream");
         client.error(true);
         peer->error(true);
         return false;
@@ -84,6 +97,7 @@ bool StartStopTls::start(MitmHostCX& client) {
     client.comlog().append(
             "\n STARTTLS: plain connection upgraded to SSL/TLS, continuing with inspection.\n\n");
     client.opening(true);
+    _deb("STARTTLS phase=upgrade-socket result=started");
 
     return true;
 }

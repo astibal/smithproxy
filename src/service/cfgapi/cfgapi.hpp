@@ -195,7 +195,7 @@ class CfgFactory : public CfgFactoryBase {
 public:
     // Each version bump implies a config upgrade - we start on 1000
     // see upgrade_schema() - control config upgrade
-    constexpr static inline const int SCHEMA_VERSION  = 1058;
+    constexpr static inline const int SCHEMA_VERSION  = 1059;
 
     static constexpr std::string_view DEFAULT_CTLOG_FILE =
         "/var/smithproxy/data/ct_log_list.cnf";
@@ -684,6 +684,7 @@ public:
     bool upgrade_to_1056();
     bool upgrade_to_1057();
     bool upgrade_to_1058();
+    bool upgrade_to_1059();
 
 
     bool load_internal();

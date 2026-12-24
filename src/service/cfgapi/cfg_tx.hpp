@@ -85,6 +85,9 @@ struct Issue {
 
     // Human-readable explanation intended for CLI and GUI diagnostics.
     std::string detail;
+
+    enum class Rollback { not_attempted, restored, incomplete };
+    Rollback rollback = Rollback::not_attempted;
 };
 
 // C++17 counterpart of std::expected used only by the transaction layer.

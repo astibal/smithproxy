@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include <service/ctlog.hpp>
 
 #include <service/cfgapi/cfgapi.hpp>
@@ -179,6 +180,14 @@ bool Worker::update(const Source& source) {
     }
 }
 
+static void report_activation_failure(const char* operation, const char* phase) {
+
+    const bool ct_available = SSLFactory::factory().is_ct_available();
+    sx::event_log::write(socle::log::level::WAR, "CT log list activation failed",
+                         std::string("operation=") + operation + " phase=" + phase +
+                             " active_context_ct=" + (ct_available ? "available" : "unavailable"));
+}
+
 bool ProductionBackend::install(const Source& source, const std::string& content) {
     auto const& log = SSLFactory::get_log();
     if(content.empty() || content.size() > maximum_list_size ||
@@ -201,6 +210,7 @@ bool ProductionBackend::install(const Source& source, const std::string& content
     auto& ssl_factory = SSLFactory::factory();
     auto replacement = ssl_factory.make_client_ctx(source.file.path());
     if(!replacement) {
+        report_activation_failure("download", "create-context");
         _war("cannot create client TLS context from CT log list: file=%s",
              source.file.path().c_str());
         return false;
@@ -208,6 +218,7 @@ bool ProductionBackend::install(const Source& source, const std::string& content
     const bool source_still_current = configured_source() == source;
     if(!source_still_current) return false;
     if(!ssl_factory.replace_def_tls_client_ctx(std::move(replacement))) {
+        report_activation_failure("download", "replace-context");
         _war("cannot replace default client TLS context: file=%s",
              source.file.path().c_str());
         return false;
@@ -232,8 +243,11 @@ bool ProductionBackend::apply_local(const Source& source) {
     auto& ssl_factory = SSLFactory::factory();
     auto replacement = ssl_factory.make_client_ctx(source.file.path());
     const bool source_still_current = configured_source() == source;
-    if(!replacement || !source_still_current ||
-       !ssl_factory.replace_def_tls_client_ctx(std::move(replacement))) {
+    const bool can_replace = replacement && source_still_current;
+
+    if(!can_replace || !ssl_factory.replace_def_tls_client_ctx(std::move(replacement))) {
+        if(source_still_current)
+            report_activation_failure("local", can_replace ? "replace-context" : "create-context");
         _war("cannot activate local CT log list: file=%s", source.file.path().c_str());
         return false;
     }

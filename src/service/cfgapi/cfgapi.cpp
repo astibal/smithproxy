@@ -1379,6 +1379,9 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1058) {
         return upgrade_to_1058();
     }
+    else if(upgrade_to_num == 1059) {
+        return upgrade_to_1059();
+    }
 
 
     return false;
@@ -1497,6 +1500,27 @@ bool CfgFactory::upgrade_to_1058() {
         }
     }
     log.event(INF, "added optional automatic CT log-list source");
+    return true;
+}
+
+bool CfgFactory::upgrade_to_1059() {
+    auto& root = cfgapi.getRoot();
+
+    if(!root.exists("tls_profiles")) return true;
+
+    // The CLI discovers editable fields from the loaded configuration.
+    // Keep explicit values from installations already running the align branch.
+    auto& profiles = root["tls_profiles"];
+
+    for(int i = 0; i < profiles.getLength(); ++i) {
+        auto& profile = profiles[i];
+
+        if(profile.getType() == Setting::TypeGroup && !profile.exists("align_crypto_params")) {
+            profile.add("align_crypto_params", Setting::TypeBoolean) = false;
+        }
+    }
+
+    log.event(INF, "added tls_profiles.[x].align_crypto_params (disabled by default)");
     return true;
 }
 
@@ -3745,6 +3769,7 @@ int CfgFactory::load_db_prof_tls () {
                 }
                 load_checked("ct_enable", new_profile->opt_ct_enable);
                 load_checked("alpn_block", new_profile->opt_alpn_block);
+                load_checked("align_crypto_params", new_profile->opt_dupe);
                 load_checked("failed_certcheck_replacement", new_profile->failed_certcheck_replacement);
                 load_checked("failed_certcheck_override", new_profile->failed_certcheck_override);
                 load_checked("failed_certcheck_override_timeout", new_profile->failed_certcheck_override_timeout);
@@ -5023,7 +5048,8 @@ int CfgFactory::load_signatures(libconfig::Config &cfg, const char *name, Signat
 
                     if(use_pcre2) {
                         matcher = new sx::inspect::Pcre2Match(
-                            sigtext, bytes_start, bytes_max, pcre2_limits);
+                            sigtext, bytes_start, bytes_max, pcre2_limits,
+                            newsig->name() + "/" + std::to_string(j));
                     } else {
                         matcher = new regexMatch(
                             sigtext, bytes_start, bytes_max);
@@ -5339,6 +5365,7 @@ bool CfgFactory::policy_apply_tls (const std::shared_ptr<ProfileTls> &pt, baseCo
 
         // alpn alpn
         sslcom->opt.alpn_block = pt->opt_alpn_block;
+        sslcom->opt.dupe = pt->opt_dupe;
 
         cfgapi_detail::replace_sni_bypass_filter(
             sslcom->sni_filter_to_bypass(), pt->sni_filter_bypass);
@@ -5962,6 +5989,7 @@ bool CfgFactory::new_tls_profile(Setting& ex, std::string const& name) const {
 
         item.add("ct_enable", Setting::TypeBoolean) = true;
         item.add("alpn_block", Setting::TypeBoolean) = false;
+        item.add("align_crypto_params", Setting::TypeBoolean) = false;
 
         // add sni bypass list
         item.add("sni_filter_bypass", Setting::TypeArray);
@@ -6027,6 +6055,7 @@ int CfgFactory::save_tls_profiles(Config& ex) const {
         item.add("ct_enable", Setting::TypeBoolean) = obj->opt_ct_enable;
 
         item.add("alpn_block", Setting::TypeBoolean) = obj->opt_alpn_block;
+        item.add("align_crypto_params", Setting::TypeBoolean) = obj->opt_dupe;
 
         // add sni bypass list
         if(obj->sni_filter_bypass && ! obj->sni_filter_bypass->empty() ) {
@@ -7716,8 +7745,9 @@ sx::cfg::tx::Result<void> CfgFactory::apply_snapshot(std::string const& candidat
     if(applied) return {};
 
     _err("transaction configuration apply failed; restoring previous running snapshot");
+    bool restored = false;
     try {
-        const bool restored = replace_config(*previous) && apply_config(true) && !LOAD_ERRORS;
+        restored = replace_config(*previous) && apply_config(true) && !LOAD_ERRORS;
         if(!restored) {
             _fat("previous running configuration snapshot could not be restored completely");
         }
@@ -7731,6 +7761,7 @@ sx::cfg::tx::Result<void> CfgFactory::apply_snapshot(std::string const& candidat
         "runtime_apply_failed",
         {},
         "Candidate could not be applied to the running configuration",
+        restored ? sx::cfg::tx::Issue::Rollback::restored : sx::cfg::tx::Issue::Rollback::incomplete,
     };
 }
 

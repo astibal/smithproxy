@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include <resources/default_templates.hpp>
 #include <service/helper_log.hpp>
 /*
@@ -549,6 +550,14 @@ void prepare_native_pki() {
             SSLFactory::config_t::SR_CERTF);
     resolve(factory.config.native_sr_key, SSLFactory::config_t::SR_KEYF,
             SSLFactory::config_t::SR_KEYF);
+    resolve(factory.config.native_sr_cert_ec256, SSLFactory::config_t::SR_CERTF_EC256,
+            SSLFactory::config_t::SR_CERTF_EC256, true);
+    resolve(factory.config.native_sr_key_ec256, SSLFactory::config_t::SR_KEYF_EC256,
+            SSLFactory::config_t::SR_KEYF_EC256, true);
+    resolve(factory.config.native_sr_cert_ec384, SSLFactory::config_t::SR_CERTF_EC384,
+            SSLFactory::config_t::SR_CERTF_EC384, true);
+    resolve(factory.config.native_sr_key_ec384, SSLFactory::config_t::SR_KEYF_EC384,
+            SSLFactory::config_t::SR_KEYF_EC384, true);
     resolve(factory.config.native_cl_cert, SSLFactory::config_t::CL_CERTF,
             SSLFactory::config_t::CL_CERTF);
     resolve(factory.config.native_cl_key, SSLFactory::config_t::CL_KEYF,
@@ -1082,12 +1091,18 @@ int main(int argc, char *argv[]) {
                 if(!certificate_directory.empty() && certificate_directory.back() != '/') {
                     certificate_directory += '/';
                 }
-                for(const auto* name : {"ca-cert.pem", "ca-key.pem", "srv-cert.pem",
-                                        "srv-key.pem", "cl-cert.pem", "cl-key.pem",
-                                        "portal-cert.pem", "portal-key.pem",
+                using Pki = SSLFactory::config_t;
+
+                for(const auto* name : {Pki::CA_CERTF, Pki::CA_KEYF, Pki::SR_CERTF, Pki::SR_KEYF,
+                                        Pki::SR_CERTF_EC256, Pki::SR_KEYF_EC256,
+                                        Pki::SR_CERTF_EC384, Pki::SR_KEYF_EC384,
+                                        Pki::CL_CERTF, Pki::CL_KEYF, Pki::PO_CERTF, Pki::PO_KEYF,
                                         "portal-gen.info", "sslca.json"}) {
-                    const bool optional = std::string_view(name).rfind("portal-", 0) == 0 ||
-                                          std::string_view(name) == "sslca.json";
+                    const std::string_view file(name);
+                    const bool ec256 = file == Pki::SR_CERTF_EC256 || file == Pki::SR_KEYF_EC256;
+                    const bool ec384 = file == Pki::SR_CERTF_EC384 || file == Pki::SR_KEYF_EC384;
+                    const bool optional = ec256 || ec384 || file.rfind("portal-", 0) == 0 || file == "sslca.json";
+
                     migration.input.files.push_back({
                         std::string("pki/ca/default/") + name,
                         certificate_directory + name,
@@ -1432,7 +1447,14 @@ int main(int argc, char *argv[]) {
 
     auto& network_context = sx::net::NetworkCtx::instance();
     network_context.set_event_sink([](bool warning, const std::string& message) {
-        Log::get()->events().insert(warning ? WAR : INF, "NetworkCtx: %s", message.c_str());
+        constexpr std::string_view retry = "synchronization failed; retrying: ";
+
+        if (warning && std::string_view(message).substr(0, retry.size()) == retry) {
+            sx::event_log::write(WAR, "NetworkCtx: synchronization failed; retrying",
+                                 std::string_view(message).substr(retry.size()));
+        } else {
+            sx::event_log::write(warning ? WAR : INF, "NetworkCtx: " + message);
+        }
     });
     if(network_context.start()) {
         const auto interfaces = network_context.snapshot();

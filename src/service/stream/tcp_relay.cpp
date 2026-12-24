@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <poll.h>
@@ -117,6 +118,10 @@ int TcpRelayServer::run() {
     ::sigemptyset(&action.sa_mask);
     ::sigaction(SIGINT, &action, nullptr);
     ::sigaction(SIGTERM, &action, nullptr);
+#ifndef NDEBUG
+    std::fprintf(stderr, "DEBUG TCP relay: connecting to %s:%u on demand, max sessions=%zu\n",
+                 config_.destination_host.c_str(), unsigned(config_.destination_port), config_.max_active_sessions);
+#endif
     return run_until(relay_stop);
 }
 
@@ -199,6 +204,9 @@ int TcpRelayServer::run_until(std::atomic<bool>& stop) {
                         stats ? &stats->bytes_from_upstream : nullptr,
                         config.idle_timeout_ms);
                 } else if(stats) stats->upstream_connect_errors.fetch_add(1);
+#ifndef NDEBUG
+                else std::fprintf(stderr, "DEBUG TCP relay: upstream connect failed (errno=%d)\n", errno);
+#endif
                 if(upstream >= 0) ::close(upstream);
                 ::close(client);
                 if(stats) {
@@ -214,6 +222,7 @@ int TcpRelayServer::run_until(std::atomic<bool>& stop) {
             ::close(client);
             active_sessions.fetch_sub(1, std::memory_order_relaxed);
             if(stats_) { stats_->active.fetch_sub(1); stats_->rejected.fetch_add(1); }
+            else std::fprintf(stderr, "WARNING TCP relay: failed to start session worker\n");
         }
     }
     ::close(listener);

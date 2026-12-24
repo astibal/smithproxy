@@ -1,3 +1,6 @@
+#include <proxy/lifecycle_log.hpp>
+#include <service/diag_throttle.hpp>
+#include <service/event_log.hpp>
 /*
     Smithproxy- transparent proxy with SSL inspection capabilities.
     Copyright (c) 2014, Ales Stibal <astib@mag0.net>, All rights reserved.
@@ -1543,6 +1546,8 @@ int MitmProxy::handle_sockets_once(baseCom* xcom) {
     if(!state().dead()) {
         for(auto* upstream : rs()) {
             if(sx::mitmproxy::half_close_finished(upstream)) {
+                const auto& log = sx::proxy::lifecycle_log();
+                _deb("connection=%s half-close result=drained", to_connection_ID().c_str());
                 state().dead(true);
                 break;
             }
@@ -2622,7 +2627,12 @@ void MitmProxy::on_error(baseHostCX* cx, char side, const char* side_label) {
                 // request and continue waiting for a delayed response. Keep
                 // both remaining directions alive for the bounded grace
                 // period even when the request queue has already drained.
-                if(half_holdtimer == 0) half_holdtimer = ::time(nullptr);
+                if(half_holdtimer == 0) {
+                    half_holdtimer = ::time(nullptr);
+                    const auto& log = sx::proxy::lifecycle_log();
+                    _deb("connection=%s half-close side=%c phase=read-eof pending=%zu",
+                         to_connection_ID().c_str(), side, peer->writebuf()->size());
+                }
                 _log_closed_on(DIA, "half-closing");
                 if(!peer->writebuf()->empty()) {
                     com()->set_write_monitor(peer->socket());
@@ -2726,6 +2736,8 @@ bool MitmProxy::run_timers() {
     if(ret && !state().dead()) {
         for(auto* upstream : rs()) {
             if(sx::mitmproxy::half_close_finished(upstream)) {
+                const auto& log = sx::proxy::lifecycle_log();
+                _deb("connection=%s half-close result=drained", to_connection_ID().c_str());
                 state().dead(true);
                 break;
             }
@@ -2737,6 +2749,17 @@ bool MitmProxy::run_timers() {
            half_holdtimer, half_timeout(), std::time(nullptr))) {
         _dia("half-close drain grace expired; closing proxy");
         state().dead(true);
+        const auto& log = sx::proxy::lifecycle_log();
+        _deb("connection=%s half-close result=grace-expired timeout_s=%ld",
+             to_connection_ID().c_str(), static_cast<long>(half_timeout()));
+
+        static sx::DiagThrottle expirations;
+        if(const auto expired = expirations.add()) {
+            sx::event_log::write(WAR, "proxy half-close grace expired",
+                                 "expired=" + std::to_string(*expired) +
+                                     " last_connection=" + to_connection_ID() +
+                                     " timeout_s=" + std::to_string(half_timeout()));
+        }
     }
 
     // run timers actually crawled children

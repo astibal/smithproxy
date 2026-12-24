@@ -1,3 +1,4 @@
+#include <service/event_log.hpp>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -262,12 +263,15 @@ namespace sx::webserver {
                         *parse_bearer_token(credentials.authorization));
                 case ServiceAuthDecision::gateway:
                     return gateway_actor();
-                case ServiceAuthDecision::denied:
-                    Log::get()->events().insert(
-                        ERR,
-                        "GUI service request with invalid credentials from %s",
-                        client_address(connection).c_str());
+                case ServiceAuthDecision::denied: {
+                    static const logan_lite log{"admin.auth"};
+                    const auto detail = "transport=http source=" + client_address(connection) +
+                                        " access=" + std::to_string(static_cast<int>(required_access));
+                    sx::event_log::write(ERR, "GUI service request denied", detail);
+                    using socle::log::level::DEB;
+                    _deb("service authorization denied %s", detail.c_str());
                     return std::nullopt;
+                }
             }
             return std::nullopt;
         }

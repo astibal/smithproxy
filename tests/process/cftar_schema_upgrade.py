@@ -31,6 +31,27 @@ def contents(archive):
         return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
 
 
+def legacy_tls_profiles(config):
+    # Stock profiles predate alignment. Some installations already saved a
+    # value explicitly while testing the new feature on the previous schema.
+    config, removed = re.subn(r'\balign_crypto_params\s*=\s*false\s*;', '', config, flags=re.I)
+    assert removed == 2, 'expected disabled alignment in default and bypass'
+    profiles = '''
+        opted_in = { inspect = TRUE; align_crypto_params = TRUE; }
+        opted_out = { inspect = TRUE; align_crypto_params = FALSE; }
+        minimal = { inspect = TRUE; }
+    '''
+    return re.sub(r'(tls_profiles\s*[:=]\s*\{)', lambda m: m[1] + profiles, config, count=1)
+
+
+def check_tls_profiles(config):
+    for name in ('default', 'bypass', 'minimal', 'opted_in', 'opted_out'):
+        profile = re.search(rf'\b{name}\s*[:=]\s*\{{([^}}]*)', config)
+        assert profile, name
+        values = re.findall(r'\balign_crypto_params\s*=\s*(\w+)', profile[1].lower())
+        assert values == ['true' if name == 'opted_in' else 'false'], (name, values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
@@ -49,6 +70,7 @@ def main():
         auth_socket = root / 'admin-auth.sock'
         cli_socket = root / 'cli.sock'
         config = payload['smithproxy.cfg'].decode()
+        config = legacy_tls_profiles(config)
         config = re.sub(r'\*_internal_\*\s*[:=]\s*\{[^}]*\}\s*;?', '', config)
         # Equal product identity must not suppress a required schema backup.
         config += f'\n*_internal_* : {{ schema = {args.schema}; version = "{provenance}"; }};\n'
@@ -76,9 +98,11 @@ def main():
                 continue
             if name.startswith(PREFIX) and name[len(PREFIX):] in NEW:
                 # Preserve one already customized fragment during upgrade.
-                if name != PREFIX + 'tls_reason.txt':
+                if name == PREFIX + 'tls_reason.txt':
+                    value = b'<p>custom reason {{ message }}</p>'
+                elif args.schema < 1054:
+                    # Later archives already contain the complete template set.
                     continue
-                value = b'<p>custom reason {{ message }}</p>'
             path = root / f'resource-{index}'
             path.write_bytes(value)
             command += ['--file', f'{name}={path}']
@@ -136,16 +160,23 @@ def main():
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
 
-        boot('upgrade')
+        def first_boot():
+            initial_admin = contents(archive)['admin.cfg']
+            assert re.search(rb'name\s*=\s*"admin"', initial_admin)
+            assert re.search(rb'enabled\s*=\s*true', initial_admin, re.I)
+            assert b'password_verifier' not in initial_admin
+
+            # Inspect the live settings before any manual save or reload.
+            with AuthenticatedCli(binary.with_name('smithproxy-cli'), auth_socket, cli_socket) as cli:
+                check_tls_profiles(cli.command_ok('show config tls_profiles'))
+
+        boot('upgrade', first_boot)
         migration_backup = Path(str(archive) + f'.{provenance}.bak.cftar')
         assert migration_backup.is_file(), 'schema migration backup is missing'
         assert migration_backup.read_bytes() == before, 'backup does not preserve original archive'
         upgraded = contents(archive)
         assert 'admin.cfg' in upgraded, 'startup did not create admin.cfg'
-        initial_admin = upgraded['admin.cfg']
-        assert re.search(rb'name\s*=\s*"admin"', initial_admin)
-        assert re.search(rb'enabled\s*=\s*true', initial_admin, re.I)
-        assert b'password_verifier' not in initial_admin
+        check_tls_profiles(upgraded['smithproxy.cfg'].decode().split('tls_profiles', 1)[1])
         expected_schema = str(current_schema()).encode()
         assert re.search(
             rb'schema\s*=\s*' + expected_schema + rb'\b',
@@ -199,7 +230,8 @@ def main():
 
         def maintenance():
             with AuthenticatedCli(
-                    binary.with_name('smithproxy-cli'), auth_socket, cli_socket) as cli:
+                    binary.with_name('smithproxy-cli'), auth_socket, cli_socket,
+                    password_is_set=True) as cli:
                 original = archive.read_bytes()
                 assert "archive unchanged" in cli.command_ok("maintenance template fix-missing")
                 assert "including custom edits" in cli.command_until(

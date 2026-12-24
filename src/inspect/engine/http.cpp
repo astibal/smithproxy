@@ -619,7 +619,7 @@ namespace sx::engine::http {
                     auto *app_request = dynamic_cast<app_HttpRequest *>(ctx.application_data.get());
                     if (app_request != nullptr) {
                         app_request->http_data.referer.assign(value->data(), value->size());
-                        _deb("Referer: %s", ESC(app_request->http_data.referer));
+                        _dum("Referer: %s", ESC(app_request->http_data.referer));
                     }
 
                     return true;
@@ -3001,7 +3001,7 @@ namespace sx::engine::http {
                     if (typ == 1 && (flg & 0x20))
                         _inf("Frame prio: stream dep = %X, weight: %d", stream_dep, wgh);
 
-                    _deb("Frame: \r\n%s", hex_dump(frame.view(0, frame_sz), 4, 0, true).c_str());
+                    _dum("Frame: \r\n%s", hex_dump(frame.view(0, frame_sz), 4, 0, true).c_str());
 
                     // A header block must be followed by CONTINUATION frames
                     // without any interleaved frame in the same direction.
