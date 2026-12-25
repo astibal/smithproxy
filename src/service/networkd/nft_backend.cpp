@@ -1,4 +1,4 @@
-#include "backend.hpp"
+#include "nft_backend.hpp"
 #include "interfaces.hpp"
 #include <nftables/libnftables.h>
 #include <nlohmann/json.hpp>
@@ -8,7 +8,7 @@
 namespace sx::networkd {
 
 // Keep buffers private: library diagnostics must not leak into the wire protocol.
-backend::backend() : context_(nft_ctx_new(NFT_CTX_DEFAULT)) {
+nft_backend::nft_backend() : context_(nft_ctx_new(NFT_CTX_DEFAULT)) {
     if(!context_) {
         throw std::runtime_error("cannot allocate nftables context");
     }
@@ -24,7 +24,7 @@ backend::backend() : context_(nft_ctx_new(NFT_CTX_DEFAULT)) {
 }
 
 // Closing the netlink socket releases ephemeral tables; timed leases persist.
-backend::~backend() {
+nft_backend::~nft_backend() {
     // A timed lease may outlive Core. Drop only an empty table that this
     // netlink socket owns. An unreadable snapshot must preserve the leases.
     if(active_) {
@@ -49,7 +49,7 @@ backend::~backend() {
 }
 
 // libnftables processes the batch and its kernel acknowledgements synchronously.
-std::string backend::execute(const std::string& commands) {
+std::string nft_backend::execute(const std::string& commands) {
     if(nft_run_cmd_from_buffer(context_, commands.c_str()) != 0) {
         const char* diagnostic = nft_ctx_get_error_buffer(context_);
         throw std::runtime_error(diagnostic ? diagnostic : "nftables transaction failed");
@@ -59,7 +59,7 @@ std::string backend::execute(const std::string& commands) {
 }
 
 // Replace interception and chain placement atomically without discarding timed sets.
-void backend::configure(configuration config) {
+void nft_backend::configure(configuration config) {
     if(active_ && active_->table != config.table) {
         throw std::runtime_error("changing network.table requires a restart");
     }
@@ -149,7 +149,7 @@ void backend::configure(configuration config) {
 }
 
 // Owner-protected tables should remain identical between our transactions.
-void backend::check() {
+void nft_backend::check() {
     if(!active_ || expected_table_.empty()) {
         throw std::runtime_error("firewall is not ready");
     }
@@ -160,7 +160,7 @@ void backend::check() {
 }
 
 // Validate local endpoints immediately before creating the atomic lease update.
-void backend::blackhole(const tuple& flow, unsigned ttl_ms) {
+void nft_backend::blackhole(const tuple& flow, unsigned ttl_ms) {
     if(!active_) {
         throw std::runtime_error("network is not configured");
     }

@@ -9,12 +9,12 @@ struct nft_ctx;
 namespace sx::networkd {
 
 // One context owns the netlink socket and therefore our nftables owner tables.
-class backend {
+class nft_backend {
   public:
-    backend();
-    ~backend();
-    backend(const backend&) = delete;
-    backend& operator=(const backend&) = delete;
+    nft_backend();
+    ~nft_backend();
+    nft_backend(const nft_backend&) = delete;
+    nft_backend& operator=(const nft_backend&) = delete;
 
     // Commit all changes before returning; exceptions leave the previous config active.
     void configure(configuration config);

@@ -21,7 +21,7 @@ if(SMITHPROXY_NETWORKD)
     target_link_libraries(smithproxy-network-config PRIVATE sxnetworkd_config sxcftar::sxcftar)
     add_executable(smithproxy-networkd
             src/service/networkd/main.cpp
-            src/service/networkd/backend.cpp
+            src/service/networkd/nft_backend.cpp
             src/service/networkd/routing.cpp
             src/service/networkd/control.cpp
             src/service/networkd/config.cpp

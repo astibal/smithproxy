@@ -1,4 +1,4 @@
-#include "backend.hpp"
+#include "nft_backend.hpp"
 #include "routing.hpp"
 #include "control.hpp"
 #include "client.hpp"
@@ -45,7 +45,7 @@ struct descriptor {
 };
 
 // Coalesce bursts of topology notifications, with a periodic recovery rescan.
-void refresh_topology(topology_monitor& monitor, short events, backend& firewall,
+void refresh_topology(topology_monitor& monitor, short events, nft_backend& firewall,
                       const configuration& configured, bool& topology_pending,
                       clock::time_point& refresh_at, event_buffer& event_log) {
     if(events & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -93,7 +93,7 @@ void check_health(const control_actions& actions, std::string& previous_health,
 struct active_network {
     topology_monitor monitor;
     host_network routing;
-    backend firewall;
+    nft_backend firewall;
     configuration current;
     bool topology_pending = false;
     clock::time_point refresh_at = clock::now() + std::chrono::seconds(30);
