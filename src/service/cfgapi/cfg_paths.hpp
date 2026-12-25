@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#if !defined(__GLIBC__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
+
 namespace sx::cfg::paths {
 namespace fs = std::filesystem;
 
@@ -50,6 +55,16 @@ inline void sync_path(const fs::path& path) {
     }
 }
 
+// Some libcs, including Alpine's musl, expose only the Linux syscall.
+inline int rename_no_replace(const fs::path& source, const fs::path& target) {
+#if defined(__GLIBC__)
+    return ::renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE);
+#else
+    return static_cast<int>(::syscall(SYS_renameat2, AT_FDCWD, source.c_str(),
+                                      AT_FDCWD, target.c_str(), RENAME_NOREPLACE));
+#endif
+}
+
 // Renaming preserves ownership and permissions. Never replace a racing writer.
 inline void promote(const fs::path& source, const fs::path& target) {
     const auto backup = backup_path(source);
@@ -57,7 +72,7 @@ inline void promote(const fs::path& source, const fs::path& target) {
     sync_path(backup);
     sync_path(source.parent_path());
 
-    if(::renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) != 0) {
+    if(rename_no_replace(source, target) != 0) {
         throw fs::filesystem_error("Normalize configuration name", source, target,
                                    std::error_code(errno, std::generic_category()));
     }

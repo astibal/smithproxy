@@ -10,6 +10,36 @@ Older release notes remain available in the historical document.
 
 ## [Unreleased]
 
+## [0.9.53.0] - 2026-12-24
+
+> [!IMPORTANT]
+> **Last version supporting tenants**
+>
+> Smithproxy 0.9.53.0 is the last release that supports named tenants.
+> The next release will remove this support. If you run any named tenant,
+> pin your deployment to `0.9.53.0` until you have migrated it. This applies
+> even if you run only one instance under a custom tenant name.
+
+### Upgrade notes
+- Back up each tenant's configuration and CFtar archive before upgrading.
+  Keep the corresponding service definitions with the backups.
+- Schema 1059 adds `align_crypto_params` to TLS profiles. The upgrade sets
+  missing values to `false` and preserves explicit settings.
+
+### Added
+- TLS profiles can now mirror the upstream TLS version, cipher suite and
+  certificate key type when possible. Optional EC server identities can
+  coexist with the RSA identity.
+- Use `show event detail <id>` to inspect bounded diagnostic traces for
+  individual events. Runtime debug topics let operators narrow the output.
+
+### Fixed
+- Certificate generation uses the active CFtar workspace and keeps temporary
+  workspace paths out of saved settings.
+- Webhook logging limits payload dumps and throttles repeated warnings.
+- The systemd Core unit now lets Core stop its brokers before systemd cleans
+  up any remaining processes.
+
 ## [0.9.52.0] - 2026-12-20
 
 ### Added
@@ -123,7 +153,8 @@ Retrospective highlights since 0.9.32.
   captive portal identity backend, smithdog supervisor, and smithd backend are
   removed. Review deployments relying on those components before upgrading.
 
-[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.52.0...master
+[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.53.0...master
+[0.9.53.0]: https://github.com/astibal/smithproxy/compare/0.9.52.0...0.9.53.0
 [0.9.52.0]: https://github.com/astibal/smithproxy/compare/0.9.51.0...0.9.52.0
 [0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...0.9.51.0
 [0.9.50.0]: https://github.com/astibal/smithproxy/compare/0.9.49.9...0.9.50.0

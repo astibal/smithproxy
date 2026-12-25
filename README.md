@@ -3,6 +3,14 @@
  written in C++17.  
 It uses our C++17 socket proxying library called [*socle*](https://github.com/astibal/socle). 
 
+> [!IMPORTANT]
+> **Last version supporting tenants**
+>
+> Smithproxy `0.9.53.0` is the final release with named tenant support.
+> The next release will remove it. If you use named tenants, stay on
+> `0.9.53.0` until you have migrated them. See the
+> [upgrade notes](CHANGELOG.md#09530---2026-12-24).
+
 ## Shared CLI and configuration libraries
 
 The CLI engine and CFtar implementation are statically linked from the pinned
