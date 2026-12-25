@@ -19,7 +19,7 @@ using namespace demo;
 using namespace std::chrono_literals;
 
 // Stand in for a link whose writable capacity can change between bursts.
-struct Capture final : Adapter {
+struct Capture : Adapter {
     LinkType kind = LinkType::ip;
     size_t limit = 512;
     size_t ip_mtu = 1500;
@@ -286,6 +286,59 @@ void topology_test() {
     check(ingress.id() != egress.id(), "interface slots overlap");
 }
 
+// Check metadata and buffer identity while the borrowed view is live.
+struct ProtocolProbe final : Capture {
+    Bytes packet;
+    unsigned network = 0, transport = 0;
+
+    void unknown_network(uint8_t version, PacketView view) override {
+
+        check(version == 7, "unexpected IP version");
+        check(view.data == packet.data() && view.size == packet.size(), "network view");
+        ++network;
+    }
+
+    void unknown_transport(IpVersion version, uint8_t protocol, PacketView view) override {
+
+        check(view.data == packet.data() && view.size == packet.size(), "transport view");
+        check(static_cast<uint8_t>(version) == packet[0] >> 4, "wrong family");
+        check(protocol == 253, "unexpected protocol");
+        ++transport;
+    }
+};
+
+// Known stubs stay silent. Other discriminators notify only their own layer.
+void protocol_test() {
+
+    ProtocolProbe probe;
+    Engine engine(target);
+    auto& link = engine.attach(probe);
+    auto& packet = probe.packet;
+
+    packet = {0x70};
+    check(!link.input(packet) && probe.network == 1, "unknown network");
+
+    packet = {0x60};
+    check(!link.input(packet), "truncated IPv6");
+    packet.resize(60);
+    packet[6] = 6;
+    check(!link.input(packet), "TCP/IPv6 stub");
+    packet[6] = 17;
+    check(!link.input(packet), "UDP/IPv6 stub");
+    packet[6] = 253;
+    check(!link.input(packet) && probe.transport == 1, "IPv6 next header");
+
+    packet = originator().segment(syn);
+    packet[9] = 17;
+    check(!link.input(packet), "UDP/IPv4 stub");
+    packet[9] = 253;
+    check(!link.input(packet) && probe.transport == 2, "IPv4 protocol");
+
+    check(probe.network == 1, "spurious network hook");
+    check(link.flush() && probe.packets.empty(), "unexpected output");
+    check(!engine.active() && !engine.accept(), "unexpected session");
+}
+
 // Invalid attachments leave the existing interface untouched.
 void check_attachment_errors(Engine& engine, Capture& wire) {
 
@@ -503,6 +556,12 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if(section == "protocol") {
+            protocol_test();
+            std::cout << "suite=tcp section=protocol PASS\n";
+            return 0;
+        }
+
         if(section == "topology") {
             topology_test();
             std::cout << "suite=tcp section=topology PASS\n";

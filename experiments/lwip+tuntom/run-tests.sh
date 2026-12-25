@@ -21,7 +21,7 @@ case "$suite" in
         ;;
     all)  targets=(mitm_demo tcp_checks); sections=all; filter='^(tcp|mitm)_' ;;
     mitm) targets=(mitm_demo); sections='exchange|symmetric|tls|tls-symmetric|admission'; filter='^mitm_' ;;
-    tcp)  targets=(tcp_checks); sections='stream|adapter|topology|loss|reset|pressure|limits|early|partial'; filter='^tcp_' ;;
+    tcp)  targets=(tcp_checks); sections='stream|adapter|topology|protocol|loss|reset|pressure|limits|early|partial'; filter='^tcp_' ;;
     *) echo "usage: $0 [all|mitm|tcp|bench|bulk|tls-bench|asymmetric] [section]" >&2; exit 2 ;;
 esac
 

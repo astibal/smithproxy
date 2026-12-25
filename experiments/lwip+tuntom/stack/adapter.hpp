@@ -9,6 +9,13 @@ namespace vtcp {
 
 using Bytes = std::vector<uint8_t>;
 enum class LinkType { ip, ethernet };
+enum class IpVersion : uint8_t { v4 = 4, v6 = 6 };
+
+// Complete input buffer, borrowed only during a hook. Contents are unverified.
+struct PacketView {
+    const uint8_t* data;
+    std::size_t size;
+};
 
 // One logical link. The adapter outlives its engine. Calls run on the owner
 // thread. Never re-enter the engine from transmit().
@@ -21,6 +28,10 @@ public:
     // Take a prefix, in order. Only accepted buffers may be moved from.
     // Return zero for backpressure. Do not resize the batch or retain references.
     virtual std::size_t transmit(std::vector<Bytes>& packets) = 0;
+
+    // Optional observers. Neither hook accepts a packet into the stack.
+    virtual void unknown_network(uint8_t, PacketView) {}
+    virtual void unknown_transport(IpVersion, uint8_t, PacketView) {}
 };
 
 // Engine-owned endpoint. The adapter supplies complete packets and the

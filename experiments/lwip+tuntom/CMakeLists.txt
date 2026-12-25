@@ -49,7 +49,7 @@ add_executable(tcp_checks tests/tcp.cpp)
 target_compile_features(tcp_checks PRIVATE cxx_std_20)
 target_link_libraries(tcp_checks PRIVATE experiment_stack)
 
-foreach(section stream adapter topology loss reset pressure limits early partial)
+foreach(section stream adapter topology protocol loss reset pressure limits early partial)
     add_test(NAME tcp_${section} COMMAND tcp_checks ${section})
 endforeach()
 

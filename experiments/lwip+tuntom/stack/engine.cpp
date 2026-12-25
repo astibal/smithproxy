@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <list>
+#include <lwip/prot/ip.h>
 #include <span>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -267,6 +268,9 @@ struct Interface::State {
     State(LwipApi& api, Adapter& adapter, unsigned number, uint16_t mtu)
         : api(api), adapter(adapter), number(number), mtu(mtu) {}
 
+    // Only the existing TCP/IPv4 path may allocate a pbuf.
+    bool input_tcp4(std::span<const uint8_t> bytes);
+
     // lwIP selects the interface even when a timer initiated transmission.
     static err_t emit(netif* device, pbuf* chain, const ip4_addr_t*) {
 
@@ -482,22 +486,57 @@ Interface& Engine::attach(Adapter& adapter, Side side) {
 
 Engine::~Engine() = default;
 
-// Restrict the transparent input path to complete unfragmented IPv4 TCP.
-// lwIP handles IP and TCP checksum verification and TCP state transitions.
+// Read only the fixed header discriminators. IPv6 extension headers are
+// reported as their first Next Header value, never parsed as transport data.
 bool Interface::input(const uint8_t* data, std::size_t size) {
 
-    if(!data || size < 40 || size > state_->mtu) return false;
+    if(!data || !size || size > state_->mtu) return false;
 
-    const std::span<const uint8_t> bytes(data, size);
+    const auto version = static_cast<IpVersion>(data[0] >> 4);
+    uint8_t protocol;
 
-    const auto& api = state_->api;
-    const bool tcp4 = bytes[0] == 0x45 && bytes[9] == 6;
+    switch(version) {
+        case IpVersion::v4:
+            if(size < 20) return false;
+            protocol = data[9];
+            break;
+
+        case IpVersion::v6:
+            if(size < 40) return false;
+            protocol = data[6];
+            break;
+
+        default:
+            state_->adapter.unknown_network(data[0] >> 4, {data, size});
+            return false;
+    }
+
+    switch(protocol) {
+        case IP_PROTO_TCP:
+            if(version == IpVersion::v6) return false; // TCP/IPv6 stub
+            return state_->input_tcp4({data, size});
+
+        case IP_PROTO_UDP:
+            return false; // UDP stub for both IP versions
+
+        default:
+            state_->adapter.unknown_transport(version, protocol, {data, size});
+            return false;
+    }
+}
+
+// Restrict the transparent path to complete, unfragmented IPv4 TCP.
+// lwIP handles IP and TCP checksum verification and TCP state transitions.
+bool Interface::State::input_tcp4(std::span<const uint8_t> bytes) {
+
+    if(bytes.size() < 40 || bytes[0] != 0x45) return false;
+
     const bool fragmented = (bytes[6] & 0x3f) || bytes[7];
     const unsigned length = bytes[2] * 256u + bytes[3];
     const bool unicast = bytes[16] && bytes[16] < 224 && bytes[16] != 127;
 
     const bool complete = length == bytes.size() && !fragmented;
-    const bool supported = tcp4 && unicast && complete;
+    const bool supported = unicast && complete;
 
     if(!supported) return false;
 
@@ -510,7 +549,7 @@ bool Interface::input(const uint8_t* data, std::size_t size) {
         return false;
     }
 
-    return api.ip4_input(packet, &state_->net) == ERR_OK;
+    return api.ip4_input(packet, &net) == ERR_OK;
 }
 
 // The policy may choose the responder interface exactly once for a live claim.
