@@ -37,9 +37,11 @@ class client {
     bool blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms);
     bool ping();
     // Success acknowledges that the current configuration was applied.
-    bool configure(const config_documents& documents);
+    bool configure(const config_documents& documents, bool paused = false);
     // Inspect live prerequisites or pause/resume new TPROXY and REDIRECT interception.
     bool check();
+    bool rebuild();
+    std::string inspect(operation op);
     bool pause();
     bool resume();
 

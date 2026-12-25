@@ -45,11 +45,11 @@ inline void send_document(int fd, const std::string& text) {
     transfer(fd, const_cast<char*>(text.data()), text.size(), true);
 }
 
-inline std::string receive_document(int fd) {
+inline std::string receive_document(int fd, std::size_t maximum = limit) {
     std::uint32_t size = 0;
     transfer(fd, &size, sizeof(size), false);
     size = ntohl(size);
-    if(!size || size > limit) throw std::runtime_error("invalid configuration size");
+    if(!size || size > maximum) throw std::runtime_error("invalid configuration size");
     std::string text(size, '\0');
     transfer(fd, text.data(), size, false);
     return text;

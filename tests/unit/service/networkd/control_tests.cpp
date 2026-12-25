@@ -112,3 +112,23 @@ TEST(NetworkdControl, HealthAndPauseDispatchSynchronously) {
     EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
     EXPECT_EQ(checks, 1U);
 }
+
+TEST(NetworkdControl, DiagnosticCommandsRejectTupleDataAndUnknownOperations) {
+    control_actions actions;
+    unsigned calls = 0;
+    actions.diagnose = [&](operation op) {
+        EXPECT_EQ(op, operation_rules_diff);
+        ++calls;
+    };
+    wire_request request{};
+    request.magic = htonl(protocol_magic);
+    request.version = htons(protocol_version);
+    request.operation = htons(operation_rules_diff);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_ok);
+    request.destination_port = htons(443);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
+    request.destination_port = 0;
+    request.operation = htons(operation_stats + 1);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
+    EXPECT_EQ(calls, 1u);
+}

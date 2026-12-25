@@ -225,9 +225,30 @@ bool client::blackhole_add_socket(int socket_fd, std::uint32_t ttl_ms) {
 }
 
 // Request a configuration reload and wait for its acknowledgement.
-bool client::configure(const config_documents& documents) {
+bool client::configure(const config_documents& documents, bool paused) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return transact_locked(operation_reload, nullptr, 0, false, &documents);
+    return transact_locked(paused ? operation_reload_paused : operation_reload, nullptr, 0, false, &documents);
+}
+
+// Hold the channel until both records are consumed, including the last chunk.
+std::string client::inspect(operation op) {
+    if(!diagnostic_request(op)) throw std::invalid_argument("invalid diagnostic operation");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!transact_locked(op, nullptr, 0, false, nullptr)) {
+        throw std::runtime_error(last_error_);
+    }
+
+    try {
+        return channel::receive_document(socket_fd_, diagnostic_limit);
+    } catch(...) {
+        close_locked();
+        throw;
+    }
+}
+
+bool client::rebuild() {
+    return transact(operation_rebuild, nullptr, 0, false);
 }
 
 // Request a read-only inspection of live network state.

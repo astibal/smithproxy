@@ -18,11 +18,33 @@ enum operation : std::uint16_t {
     operation_pause = 6,
     operation_resume = 7,
     operation_event_read = 8,
+    operation_rebuild = 9,
+    operation_reload_paused = 10,
+
+    // Successful diagnostic replies carry one bounded text document after the ACK.
+    operation_status = 100,
+    operation_rules_list,
+    operation_rules_generated,
+    operation_rules_check,
+    operation_rules_diff,
+    operation_routing_list,
+    operation_routing_generated,
+    operation_routing_check,
+    operation_routing_diff,
+    operation_sysctl_list,
+    operation_sysctl_check,
+    operation_stats,
 
     // Blackhole commands occupy the 10000 range.
     operation_blackhole_add = 10001,
     operation_blackhole_remove = 10002
 };
+
+constexpr bool diagnostic_request(std::uint16_t op) {
+    return op >= operation_status && op <= operation_stats;
+}
+
+constexpr std::size_t diagnostic_limit = 512 * 1024;
 
 enum request_flags : std::uint16_t { request_flag_reverse = 1U << 0 };
 

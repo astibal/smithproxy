@@ -53,12 +53,16 @@ wire_response handle_request(const wire_request& request, const control_actions&
             throw std::invalid_argument("unsupported protocol");
         }
         const auto operation = ntohs(request.operation);
-        const bool daemon_control = operation == operation_ping || operation == operation_reload ||
+        const bool reload = operation == operation_reload || operation == operation_reload_paused;
+        const bool daemon_control = operation == operation_ping || reload ||
                                     operation == operation_check || operation == operation_pause ||
                                     operation == operation_resume;
-        if(daemon_control) {
+        if(diagnostic_request(operation) || operation == operation_rebuild) {
             require_empty_payload(request);
-            if(operation == operation_reload) {
+            actions.diagnose(static_cast<sx::networkd::operation>(operation));
+        } else if(daemon_control) {
+            require_empty_payload(request);
+            if(reload) {
                 actions.reload();
             } else if(operation == operation_check) {
                 actions.check();

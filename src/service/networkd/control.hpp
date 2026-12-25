@@ -11,6 +11,7 @@ struct control_actions {
     std::function<void(const tuple&, unsigned)> apply;
     std::function<void()> check{};
     std::function<void(bool)> pause{};
+    std::function<void(operation)> diagnose{};
 };
 
 // Decode a fully received record and acknowledge only after its action returns.
