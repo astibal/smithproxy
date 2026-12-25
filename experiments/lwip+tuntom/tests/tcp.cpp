@@ -200,6 +200,46 @@ struct Connection {
     }
 };
 
+// Keep the same client endpoint across all tuples. With one bucket this
+// exercises removal of the first, interior and final PCB in a single run.
+void index_test(Fixture& fixture) {
+
+    constexpr unsigned count = 32;
+    for(unsigned round = 0; round < 2; ++round) {
+        std::vector<Connection> links;
+        links.reserve(count);
+        std::array<Session, count> sessions{};
+
+        for(unsigned i = 0; i < count; ++i) {
+            links.emplace_back(fixture, server + i);
+            sessions[i] = links.back().begin();
+        }
+
+        // Reset in a different order each round. The next round reuses
+        // every tuple, including the last cached match.
+        for(unsigned step = 0; step < count; ++step) {
+            const unsigned victim = (step * 13 + round) % count;
+            links[victim].a.send_segment(rst | ack);
+            fixture.engine.step();
+            sessions[victim].left = -1;
+            check(fixture.engine.active() == count - step - 1, "wrong flow count");
+
+            for(unsigned i = 0; i < count; ++i) {
+                if(sessions[i].left < 0) continue;
+
+                const auto tag = std::to_string(i);
+                links[i].a.send_segment(ack, tag);
+                fixture.engine.step();
+                read_stream(sessions[i].left, tag);
+            }
+
+            fixture.output(); // Discard delayed ACKs before reusing the tuples.
+        }
+
+        check(fixture.engine.failures() == (round + 1) * count, "unexpected reset count");
+    }
+}
+
 // A second connection uses the same client endpoint but another server.
 void reset_test(Fixture& fixture) {
 
@@ -572,6 +612,7 @@ int main(int argc, char** argv) {
         Connection link(fixture);
 
         if(section == "stream") link.exchange();
+        else if(section == "index") index_test(fixture);
         else if(section == "adapter") adapter_test(fixture);
         else if(section == "loss") link.loss();
         else if(section == "reset") reset_test(fixture);

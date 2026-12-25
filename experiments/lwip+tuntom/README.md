@@ -80,9 +80,52 @@ export TUNTOM_SOURCE=/path/to/tuntom
 
 The script selects an isolated CMake build via `CMAKE_PROJECT_smithproxy_INCLUDE`.
 It reuses the service target's sources except for its main. The proxy uses the
-parent build's dialect and the packet engine uses C++20. Only the build copy
-of lwIP's ip4.c is patched to accept routed IPv4 TCP on the tunnel input.
+parent build's dialect and the packet engine uses C++20. The experiment
+patches build-local copies only. The supplied lwIP tree stays untouched.
 No changes to the daemon, submodules, install rules or normal build are needed.
+
+## Local lwIP patches
+
+- [ip4.patch](stack/ip4.patch) accepts routed IPv4 TCP destinations on the
+  dedicated experimental stack. This patch is required for transparent ingress.
+- [pcb-index.patch](stack/pcb-index.patch) optionally indexes active TCP
+  connections in IPv4, IPv6 and dual-stack lwIP builds. It leaves listener and TIME_WAIT lookups unchanged. Each bucket
+  points to the first PCB in a contiguous run of the existing active list or
+  is NULL. A single last-hit cache precedes the lookup. The index adds no
+  fields to tcp_pcb. The default 128 buckets plus one pointer cost 1,032 bytes
+  per stack on a 64-bit target.
+
+Use a power of two for VTCP_PCB_BUCKETS. Zero builds the unmodified TCP
+sources. One forces all active connections to collide. The index test opens
+32 connections, resets them in different orders, checks each surviving
+stream and reuses the same tuples.
+
+```sh
+VTCP_PCB_BUCKETS=0 ./run-tests.sh all
+VTCP_PCB_BUCKETS=1 ./run-tests.sh tcp index
+./run-tests.sh all
+VTCP_ISOLATED=ON ./run-tests.sh all
+```
+
+The index uses a local tuple mixer. IPv4 retains its original 32-bit key.
+IPv6 folds all four address words in order for each endpoint. The multiplier
+is [XXH_PRIME32_1](https://github.com/Cyan4973/xxHash/blob/v0.8.2/xxhash.h#L2406).
+The final mixing step uses the first three operations of
+[MurmurHash3 fmix32](https://github.com/aappleby/smhasher/blob/master/src/MurmurHash3.cpp#L65-L67).
+Only the full tuple and interface comparison can confirm a match.
+
+Run `./tests/pcb/run.sh` from this directory with LWIP_SOURCE set to check
+the index alone under ASan and UBSan. It feeds checksummed TCP ACKs to
+pre-established PCBs for IPv4, IPv6 and both families together. It tests
+one bucket and 128 buckets, removes PCBs and reuses their tuples. This
+standalone test uses local IP destinations. The routed ingress patch and
+the VTCP adapter still process IPv4 TCP only.
+
+When updating lwIP, review every active PCB insertion, unlink, tuple change
+and timer expiry. The index relies on stable tuples and contiguous runs,
+so the original global move-to-front lookup must stay disabled while indexed.
+Check both patches separately against the new revision and rerun the matrix
+above. Keep these patches independent for upstream review.
 
 ## Two routes and timing
 

@@ -1,0 +1,240 @@
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -1389,6 +1389,7 @@
+       enum tcp_state last_state;
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_active_pcbs list. */
++      tcp_index_remove(pcb);
+       if (prev != NULL) {
+         LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
+         prev->next = pcb->next;
+@@ -2189,6 +2190,11 @@
+   LWIP_ASSERT("tcp_pcb_remove: invalid pcb", pcb != NULL);
+   LWIP_ASSERT("tcp_pcb_remove: invalid pcblist", pcblist != NULL);
+ 
++#if LWIP_TCP_PCB_HASH_SIZE
++  if (pcblist == &tcp_active_pcbs) {
++    tcp_index_remove(pcb);
++  }
++#endif
+   TCP_RMV(pcblist, pcb);
+ 
+   tcp_pcb_purge(pcb);
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -104,6 +104,170 @@
+ static void tcp_remove_sacks_gt(struct tcp_pcb *pcb, u32_t seq);
+ #endif /* TCP_OOSEQ_BYTES_LIMIT || TCP_OOSEQ_PBUFS_LIMIT */
+ #endif /* LWIP_TCP_SACK_OUT */
++
++#if LWIP_TCP_PCB_HASH_SIZE
++#if (LWIP_TCP_PCB_HASH_SIZE & (LWIP_TCP_PCB_HASH_SIZE - 1))
++#error "LWIP_TCP_PCB_HASH_SIZE must be a power of two or zero"
++#endif
++
++/* Each bucket points to the first PCB in a contiguous run of the active
++ * list, or NULL. All runs share the existing pcb->next links. */
++static struct tcp_pcb *buckets[LWIP_TCP_PCB_HASH_SIZE];
++
++#if LWIP_TCP_PCB_HOT
++static struct tcp_pcb *last_hit;
++#endif
++
++/* Keep the original IPv4 word. For IPv6, mix each of the four words
++ * in order so that changes in either prefix or host bits affect the key.
++ * Scope and interface are checked by matches() on the full addresses. */
++static u32_t
++address_key(const ip_addr_t *address)
++{
++#if LWIP_IPV6
++  if (IP_IS_V6(address)) {
++    const ip6_addr_t *ip6 = ip_2_ip6(address);
++    u32_t key = ip6->addr[0];
++    unsigned int i;
++
++    for (i = 1; i < 4; ++i) {
++      key = (key * 0x9e3779b1U) ^ ip6->addr[i];
++      key ^= key >> 16;
++    }
++
++    return key;
++  }
++#endif
++#if LWIP_IPV4
++  return ip_addr_get_ip4_u32(address);
++#endif
++}
++
++/* Local tuple mixer. The result selects a run, not a unique PCB.
++ * Return the slot address so callers can also replace its first PCB. */
++static struct tcp_pcb **
++bucket(const ip_addr_t *src, const ip_addr_t *dst, u16_t sport, u16_t dport)
++{
++  const u32_t ports = ((u32_t)sport << 16) | dport;
++  const u32_t mask = LWIP_TCP_PCB_HASH_SIZE - 1;
++
++  /* Both paths use address words in network order and ports in host order.
++   * Weight the source with xxHash's XXH_PRIME32_1 to distinguish direction. */
++  u32_t hash = address_key(src) * 0x9e3779b1U;
++
++  hash ^= address_key(dst);
++  hash ^= ports;
++
++  /* The first three steps of Austin Appleby's MurmurHash3 fmix32 fold
++   * high bits (including the source port) into the low bits we keep. */
++  hash ^= hash >> 16;
++  hash *= 0x85ebca6bU;
++  hash ^= hash >> 13;
++
++  /* Power-of-two table: masking is equivalent to taking the remainder. */
++  return &buckets[hash & mask];
++}
++
++/* An incoming segment travels from the remote peer to the local endpoint. */
++static struct tcp_pcb **
++pcb_bucket(const struct tcp_pcb *pcb)
++{
++  return bucket(&pcb->remote_ip, &pcb->local_ip, pcb->remote_port, pcb->local_port);
++}
++
++/* TCP_REG has just prepended pcb. Keep a new run at the front or splice
++ * the PCB immediately after the existing run's first element. */
++void
++tcp_index_add(struct tcp_pcb *pcb)
++{
++  struct tcp_pcb **head = pcb_bucket(pcb);
++  LWIP_ASSERT("new active head", tcp_active_pcbs == pcb);
++
++  if (*head == NULL) {
++    *head = pcb;
++    return;
++  }
++
++  /* Undo the prepend without changing the existing bucket head. */
++  tcp_active_pcbs = pcb->next;
++  pcb->next = (*head)->next;
++  (*head)->next = pcb;
++}
++
++/* The caller unlinks pcb from the active list after this notification. */
++void
++tcp_index_remove(struct tcp_pcb *pcb)
++{
++  struct tcp_pcb **head = pcb_bucket(pcb);
++
++#if LWIP_TCP_PCB_HOT
++  if (last_hit == pcb) {
++    last_hit = NULL;
++  }
++#endif
++
++  /* Only the first PCB can change the slot. Its successor may already
++   * belong to the next run, in which case this bucket becomes empty. */
++  if (*head == pcb) {
++    struct tcp_pcb *next = pcb->next;
++
++    if (next && pcb_bucket(next) == head) {
++      *head = next;
++    } else {
++      *head = NULL;
++    }
++  }
++}
++
++/* A PCB may match any interface. Check the binding here, outside the
++ * hash key, and compare the entire tuple to resolve collisions. */
++static int
++matches(const struct tcp_pcb *pcb, const struct tcp_hdr *hdr)
++{
++  return (pcb->netif_idx == NETIF_NO_INDEX ||
++          pcb->netif_idx == netif_get_index(ip_data.current_input_netif)) &&
++         pcb->remote_port == hdr->src && pcb->local_port == hdr->dest &&
++         ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()) &&
++         ip_addr_eq(&pcb->local_ip, ip_current_dest_addr());
++}
++
++/* Walk one run. A single optional cache entry covers consecutive segments
++ * without reordering the list observed by the timer callbacks. */
++static struct tcp_pcb *
++indexed_lookup(const struct tcp_hdr *hdr)
++{
++  struct tcp_pcb **head;
++  struct tcp_pcb *candidate;
++
++#if LWIP_TCP_PCB_HOT
++  if (last_hit && matches(last_hit, hdr)) {
++    return last_hit;
++  }
++#endif
++
++  head = bucket(ip_current_src_addr(), ip_current_dest_addr(),
++                hdr->src, hdr->dest);
++  candidate = *head;
++
++  while (candidate) {
++    if (matches(candidate, hdr)) {
++#if LWIP_TCP_PCB_HOT
++      last_hit = candidate;
++#endif
++      return candidate;
++    }
++
++    /* Stop at the next run without storing a tail pointer per bucket. */
++    candidate = candidate->next;
++
++    if (candidate && pcb_bucket(candidate) != head) {
++      break;
++    }
++  }
++
++  return NULL;
++}
++#endif /* LWIP_TCP_PCB_HASH_SIZE */
+ 
+ /**
+  * The initial input processing of TCP. It verifies the TCP header, demultiplexes
+@@ -245,6 +409,9 @@
+ 
+   /* Demultiplex an incoming segment. First, we check if it is destined
+      for an active connection. */
++#if LWIP_TCP_PCB_HASH_SIZE
++  pcb = indexed_lookup(tcphdr);
++#else
+   prev = NULL;
+ 
+   for (pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+@@ -279,6 +446,7 @@
+     }
+     prev = pcb;
+   }
++#endif
+ 
+   if (pcb == NULL) {
+     /* If it did not go to an active connection, we check the connections
+--- a/src/include/lwip/priv/tcp_priv.h
++++ b/src/include/lwip/priv/tcp_priv.h
+@@ -414,14 +414,24 @@
+ 
+ #endif /* LWIP_DEBUG */
+ 
++#if LWIP_TCP_PCB_HASH_SIZE
++void tcp_index_add(struct tcp_pcb *pcb);
++void tcp_index_remove(struct tcp_pcb *pcb);
++#else
++#define tcp_index_add(pcb) ((void)0)
++#define tcp_index_remove(pcb) ((void)0)
++#endif
++
+ #define TCP_REG_ACTIVE(npcb)                       \
+   do {                                             \
+     TCP_REG(&tcp_active_pcbs, npcb);               \
++    tcp_index_add(npcb);                           \
+     tcp_active_pcbs_changed = 1;                   \
+   } while (0)
+ 
+ #define TCP_RMV_ACTIVE(npcb)                       \
+   do {                                             \
++    tcp_index_remove(npcb);                        \
+     TCP_RMV(&tcp_active_pcbs, npcb);               \
+     tcp_active_pcbs_changed = 1;                   \
+   } while (0)
