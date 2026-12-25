@@ -198,7 +198,16 @@ def main():
                             output += cli.command_ok('diag network stats')
                             if 'transaction committed in' in output: break
                         require(output, 'transaction committed in')
-                        assert 'transaction committed in' not in cli.command_ok('diag network events')
+                        # Keep the producer terminal subscribed while inspecting history
+                        # through a quiet session. Live logs can arrive with any command.
+                        observer = connect()
+                        try:
+                            observer.command_ok('debug term 0')
+                            history = observer.command_ok('diag network events')
+                            require(history, 'network applied')
+                            assert 'transaction committed in' not in history, history
+                        finally:
+                            observer.close()
                         print('PASS worker trace delivered to live CLI separately from event history')
                         previous = child_pid()
                         os.kill(previous, signal.SIGKILL)
