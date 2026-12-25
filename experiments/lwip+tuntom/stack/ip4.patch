@@ -1,0 +1,13 @@
+--- ip4.c
++++ ip4.c
+@@ -581,7 +581,9 @@
+   } else {
+     /* start trying with inp. if that's not acceptable, start walking the
+        list of configured netifs. */
+-    if (ip4_input_accept(inp)) {
++    /* Accept routed TCP on the dedicated tunnel interface. */
++    if (ip4_input_accept(inp) ||
++        (netif_is_up(inp) && IPH_PROTO(iphdr) == IP_PROTO_TCP)) {
+       netif = inp;
+     } else {
+       netif = NULL;
