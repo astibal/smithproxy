@@ -119,6 +119,10 @@ def main():
                 else:
                     raise AssertionError('CLI did not start')
                 try:
+                    if absent or explicit:
+                        require(cli.command_ok('diag network status'), 'DISABLED')
+                        cli.command_failed('diag network rules list')
+                        assert not child_pid()
                     if absent:
                         require(cli.command_failed('configure network'), 'unavailable')
                         cli.command_ok('configure engine')
@@ -137,6 +141,45 @@ def main():
                     assert child_pid()
                     assert not (root / 'networkd.sock').exists()
                     print('PASS private NetworkD child and event forwarding', flush=True)
+                    if os.environ.get('SX_TEST_DIAGNOSTICS') == '1':
+                        before = archive.read_bytes()
+                        def diag(action, expected):
+                            require(cli.command_ok('diag network ' + action), expected)
+
+                        for topic in ('network', 'network.nft', 'network.interfaces', 'network.ipc',
+                                      'network.health', 'network.routing', 'network.lifecycle'):
+                            require(cli.command_ok('debug set ' + topic + ' 8'), 'debug level:')
+                        for action, expected in [
+                            ('status', 'RUNNING'), ('interfaces', 'Applied interfaces'),
+                            ('stats', 'Firewall transactions'), ('events', 'network applied'),
+                            ('rules generated', 'create table inet'), ('rules list', 'smithproxy_networkd'),
+                            ('rules check', 'OK'), ('rules diff', 'OK'), ('check', 'OK'),
+                            ('routing list', 'unmanaged'), ('sysctl check', 'unmanaged'),
+                            ('reload', 'applied'), ('rebuild', 'rebuilt'), ('pause', 'paused')]:
+                            diag(action, expected)
+                        previous = child_pid()
+                        os.kill(previous, signal.SIGKILL)
+                        for _ in range(100):
+                            if child_pid() not in (None, previous): break
+                            time.sleep(.1)
+                        assert child_pid() not in (None, previous)
+                        diag('status', 'PAUSED')
+                        diag('resume', 'resumed')
+                        diag('stop', 'stopped')
+                        time.sleep(2.5)
+                        diag('status', 'STOPPED')
+                        cli.command_failed('diag network reload')
+                        assert not child_pid()
+                        assert not subprocess.check_output(['nft', 'list', 'tables']).strip()
+                        diag('start', 'applied')
+                        old = child_pid()
+                        diag('restart', 'applied')
+                        assert child_pid() and old != child_pid()
+                        diag('status', 'RUNNING')
+                        assert process.poll() is None and archive.read_bytes() == before
+                        print('PASS diagnostic CLI, pause across crash, manual stop, start and restart')
+                        return
+
                     # The optional bypass collection is navigable even when absent
                     # from the stored document. Failed edits never create a revision.
                     untouched = archive.read_bytes()

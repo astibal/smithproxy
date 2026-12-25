@@ -45,6 +45,49 @@ Entries that predate tracking are preserved and may require manual review.
 No other instance coordinates
 shared host resources. Use separate network namespaces for isolated instances.
 
+## Operator diagnostics
+
+In privileged EXEC mode, start with `diag network status` and
+`diag network check`. Status combines the last worker health sample with
+Core's current interface roles. Check reads live state without repairing it.
+A queued or retrying configuration can differ from the active one.
+
+| Command under `diag network` | What it shows |
+|---|---|
+| `interfaces` | Configured selectors, applied interface names and Core roles |
+| `stats`, `events` | Supervisor counters, worker counters since start and up to 32 recent messages |
+| `rules list` | Live interception table in nft syntax with handles |
+| `rules generated` | Preview using the worker's active settings and current topology |
+| `rules check`, `rules diff` | Last acknowledged interception snapshot versus live kernel state, excluding handles and counter values |
+| `routing list`, `routing generated` | Relevant live policy rules and routes, or the desired entries |
+| `routing check`, `routing diff` | Missing entries, direct conflicts and possible mark overlaps |
+| `sysctl list`, `sysctl check` | Managed values or just mismatches |
+
+Diff lines use `-` for missing and `+` for unexpected entries. Rule order
+matters. A mark overlap alone does not establish a conflict since other
+selectors can narrow a rule. The separate timed lease table is outside
+the interception diff. Reports larger than 512 KiB are rejected.
+
+Use `debug set network 8` or select a topic such as `network.interfaces`,
+`network.routing`, `network.nft`, `network.health`, `network.ipc` or
+`network.lifecycle`. Core samples status changes on its collector interval.
+Query the level first with `debug set network` and restore that number afterwards.
+
+### Manual operations
+
+These commands affect live traffic. They leave the saved configuration intact.
+
+- `diag network reload` replays the latest configuration submitted by Core.
+- `diag network rebuild` forces the active worker to reapply its current rules.
+- `diag network pause` suspends interception across worker recovery.
+  Use `diag network resume` to resume it.
+- `diag network stop` stops the worker and suppresses automatic restarts
+  until `diag network start` or a Core restart. A disabled configuration
+  still prevents startup. Owned interception and routing state is released.
+  Timed leases and host sysctl values can remain.
+- `diag network restart` replaces the worker and applies the latest submitted
+  configuration. Core stays up but interception may be interrupted.
+
 ## Editing
 
 Use `configure network` alongside `configure engine`, `configure admin` and

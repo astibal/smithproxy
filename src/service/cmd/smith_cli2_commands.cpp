@@ -1,4 +1,5 @@
 #include <service/event_log.hpp>
+#include <service/networkd/diagnostics.hpp>
 #include "smith_cli2_commands.hpp"
 
 #include "config_cli2_admin.hpp"
@@ -511,10 +512,39 @@ void section_command(libcli2::Cli& cli, std::string_view name, std::string_view 
 }  // namespace
 
 void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber_id,
-                                       std::function<void()> refresh_prompt) {
+                                       std::function<void()> refresh_prompt, std::string administrator) {
     register_smithproxy_cli2_debug(cli);
     register_smithproxy_cli2_test(cli);
     register_diags(cli);
+
+    // Keep diagnostics available when no child exists, including CONNECT-only builds.
+    const auto network_command = [&](std::string name, const char* help) {
+        cli.command("diag network " + name).reset_definition().help(help)
+            .available_if(privileged_exec)
+            .handler([name, administrator, subscriber_id](libcli2::Context& context, const libcli2::Invocation&) {
+                try {
+                    const auto& actor = administrator.empty() ? subscriber_id : administrator;
+                    auto text = CfgFactory::get()->diagnose_network(name, actor);
+                    context.print(text);
+                    return 0;
+                } catch(const std::exception& error) {
+                    context.print(libcli2::Style::error, error.what());
+                    return -1;
+                }
+            });
+    };
+    for(const auto& query : sx::networkd::queries) network_command(query.name, query.help);
+    network_command("interfaces", "Show Core roles and NetworkD selection");
+    network_command("events", "Show recent NetworkD events retained by Core");
+    network_command("check", "Check firewall, routing and sysctls without applying changes");
+    network_command("reload", "Resubmit the latest committed network configuration");
+    network_command("rebuild", "Force replacement of the interception rules");
+    network_command("pause", "Suspend interception until resumed");
+    network_command("resume", "Restore interception after a pause");
+    network_command("stop", "Stop the worker and inhibit automatic recovery");
+    network_command("start", "Release the manual stop and apply the committed configuration");
+    network_command("restart", "Restart the worker without restarting Core");
+
     const auto show_status = [](libcli2::Context& context, const libcli2::Invocation&) {
         if (context.mode != "0") {
             const auto* config = static_cast<const ConfigCli2Session*>(context.user_data);

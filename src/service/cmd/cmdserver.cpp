@@ -192,8 +192,8 @@ void run_cli_session(int client_socket, const CliSessionMetadata& metadata) {
     }
     options.prompt = prompt;
     options.regular = regular;
-    options.register_commands = [](libcli2::Cli& cli) {
-        register_smithproxy_cli2_commands(cli, cli_id());
+    options.register_commands = [actor = metadata.authenticated_user](libcli2::Cli& cli) {
+        register_smithproxy_cli2_commands(cli, cli_id(), {}, actor);
     };
     libcli2_socket_loop(transport, std::move(options));
 

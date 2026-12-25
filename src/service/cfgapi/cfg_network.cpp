@@ -2,6 +2,7 @@
 #include "cfg_serialization.hpp"
 #include <service/networkd/config.hpp>
 #include <sstream>
+#include <service/network_context.hpp>
 #include <service/networkd/client.hpp>
 #include <service/networkd/editor.hpp>
 
@@ -88,6 +89,18 @@ bool CfgFactory::start_networkd() {
                     : level == sx::networkd::event_level::warning ? WAR : NOT;
                 log.event(severity, "NetworkD: %s", message.c_str());
             });
+        // A single master switch or individual topics use the existing log targets.
+        collector->trace = [](const std::string& topic, const std::string& text) {
+            const logan_lite all{"network"};
+            if(*all.level() >= DEB) all.deb("%s: %s", topic.c_str(), text.c_str());
+            else logan_lite{"network." + topic}.deb("%s", text.c_str());
+        };
+        collector->watching = [] {
+            for(const char* topic : {"network", "network.interfaces", "network.nft", "network.routing", "network.health"}) {
+                if(*logan_lite{topic}.level() >= DEB) return true;
+            }
+            return false;
+        };
         collector->start(std::move(documents));
         networkd_events_id_ = networkd_events_service_.add(collector, std::chrono::seconds(2));
         if(!networkd_events_id_) throw std::runtime_error("cannot register NetworkD worker");
@@ -115,7 +128,38 @@ void CfgFactory::stop_networkd() {
         networkd_events_service_.remove(networkd_events_id_);
         networkd_events_id_ = 0;
     }
+    std::lock_guard<std::recursive_mutex> guard(lock_);
     networkd_events_collector_.reset();
+}
+
+// The configuration writer must never wait for the child's response.
+std::string CfgFactory::diagnose_network(const std::string& command, const std::string& actor) {
+    std::shared_ptr<sx::networkd::netd_collector> collector;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        collector = networkd_events_collector_;
+    }
+    if(!collector) throw std::runtime_error("NetworkD supervisor unavailable");
+
+    const bool control = command == "stop" || command == "start" || command == "restart" ||
+                         command == "pause" || command == "resume" || command == "reload" ||
+                         command == "rebuild";
+    if(control) log.event(NOT, "NetworkD: %s requested by %s", command.c_str(), actor.c_str());
+
+    auto text = collector->diagnose(command);
+    if(command != "interfaces" && command != "status") return text;
+
+    // Roles remain authoritative in Core. The worker reports its applied selection.
+    const auto snapshot = sx::net::NetworkCtx::instance().snapshot();
+    if(!snapshot || !snapshot->valid) return text + "\nCore topology unavailable";
+
+    std::ostringstream out;
+    out << text << "\nCore interfaces (generation " << snapshot->generation << ")\n";
+    for(const auto& item : snapshot->interfaces) {
+        out << "  " << item.name << "  role=" << item.role
+            << "  uplink=" << (snapshot->uplinks.count(item.index) ? "yes" : "no") << '\n';
+    }
+    return out.str();
 }
 
 // Validate the mounted document against the same candidate's proxy listeners.

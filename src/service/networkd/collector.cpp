@@ -1,4 +1,6 @@
 #include "collector.hpp"
+#include "diagnostics.hpp"
+#include <sstream>
 #include <service/priv_broker.hpp>
 #include <system_error>
 #include <unistd.h>
@@ -14,6 +16,7 @@ void netd_collector::spawn_child() {
 
     try {
         daemon_ = std::make_unique<client>(fd, 5000);
+        ++starts_;
     } catch(...) {
         ::close(fd);
         sx::priv_broker::stop_networkd();
@@ -22,10 +25,10 @@ void netd_collector::spawn_child() {
 }
 
 // Request orderly cleanup through EOF before the broker waits for exit.
-void netd_collector::stop_child() noexcept {
-    if(!daemon_) return;
+bool netd_collector::stop_child() noexcept {
+    if(!daemon_) return true;
     daemon_.reset();
-    sx::priv_broker::stop_networkd();
+    return sx::priv_broker::stop_networkd() == 0;
 }
 
 netd_collector::~netd_collector() {
@@ -35,12 +38,19 @@ netd_collector::~netd_collector() {
 // Do not start a child for a disabled configuration. Closing an existing
 // channel releases the state owned by the previous active generation.
 void netd_collector::apply() {
+    if(stopped_) return;
     if(desired_.network.empty() || !parse_config_files(desired_).active()) {
-        stop_child();
+        paused_ = false;
+        if(!stop_child()) throw std::runtime_error("broker failed to stop NetworkD");
         return;
     }
-    if(!daemon_) spawn_child();
-    if(!daemon_->configure(desired_)) throw std::runtime_error(daemon_->last_error());
+    if(!daemon_) {
+        if(trace) trace("lifecycle", "starting child through priv broker");
+        spawn_child();
+    }
+    if(!daemon_->configure(desired_, paused_)) throw std::runtime_error(daemon_->last_error());
+    ++applied_;
+    if(trace) trace("lifecycle", "configuration acknowledged");
 }
 
 void netd_collector::start(config_documents documents) {
@@ -56,6 +66,7 @@ void netd_collector::submit(config_documents documents) {
 // Retry the latest committed document after channel loss. A rejected update
 // leaves the existing child and its last known good rules in place.
 sx::reload::ReloadResult netd_collector::poll() {
+    std::lock_guard<std::mutex> worker(worker_);
     using sx::reload::ReloadStatus;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -71,7 +82,9 @@ sx::reload::ReloadResult netd_collector::poll() {
             apply();
             retry_ = false;
         } catch(const std::exception& error) {
-            if(!unavailable_) output_(event_level::error, error.what());
+            ++failures_;
+            last_error_ = error.what();
+            if(!unavailable_) record(event_level::error, error.what());
             unavailable_ = true;
             if(daemon_ && !daemon_->is_connected()) stop_child();
             return {ReloadStatus::failed, cursor_.sequence, error.what()};
@@ -79,15 +92,39 @@ sx::reload::ReloadResult netd_collector::poll() {
     }
     if(!daemon_) return {ReloadStatus::unchanged, cursor_.sequence, {}};
 
+    // Debugging only samples the cheap in-memory status, never a kernel dump.
+    if(watching && watching() && trace) {
+        try {
+            const auto status = daemon_->inspect(operation_status);
+            if(status != previous_status_) {
+                std::istringstream lines(status);
+                std::string line;
+                while(std::getline(lines, line)) {
+                    const auto topic = line.find("interfaces") != std::string::npos ? "interfaces" :
+                                       line.find("Routing") == 0 ? "routing" :
+                                       line.find("Health") == 0 ? "health" : "nft";
+                    trace(topic, line);
+                }
+                previous_status_ = status;
+            }
+        } catch(const std::exception& e) {
+            trace("ipc", e.what());
+        }
+    } else {
+        previous_status_.clear();
+    }
+
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     for(unsigned count = 0; count < 32 && std::chrono::steady_clock::now() < deadline; ++count) {
         event_result next;
         if(!daemon_->read_event(cursor_, next)) {
             if(!unavailable_) {
-                output_(event_level::warning, "event stream unavailable: " + daemon_->last_error());
+                record(event_level::warning, "event stream unavailable: " + daemon_->last_error());
             }
             unavailable_ = true;
+            ++failures_;
             auto error = daemon_->last_error();
+            last_error_ = error;
             stop_child();
             retry_ = true;
             return {ReloadStatus::failed, cursor_.sequence, error};
@@ -95,18 +132,18 @@ sx::reload::ReloadResult netd_collector::poll() {
 
         // Report transitions once, before delivering the retained events.
         if(unavailable_) {
-            output_(event_level::info, "event stream recovered");
+            record(event_level::info, "event stream recovered");
         }
         unavailable_ = false;
         if(next.restarted) {
-            output_(event_level::warning, "daemon restarted; event sequence reset");
+            record(event_level::warning, "daemon restarted; event sequence reset");
         }
         if(next.gap) {
-            output_(event_level::warning, "event history lost; resuming retained history");
+            record(event_level::warning, "event history lost; resuming retained history");
         }
 
         if(next.present) {
-            output_(next.record.level, "event " + std::to_string(next.record.sequence) + " at " +
+            record(next.record.level, "event " + std::to_string(next.record.sequence) + " at " +
                                            std::to_string(next.record.timestamp_ms) +
                                            "ms: " + next.record.message);
         }
@@ -118,5 +155,113 @@ sx::reload::ReloadResult netd_collector::poll() {
         }
     }
     return {sx::reload::ReloadStatus::unchanged, cursor_.sequence, {}};
+}
+
+// Retain a small local tail so an operator can still inspect a stopped worker.
+void netd_collector::record(event_level level, const std::string& message) {
+    if(history_.size() == 32) history_.pop_front();
+    history_.push_back(message);
+    if(level == event_level::error) last_error_ = message;
+    if(trace) trace("ipc", message);
+    output_(level, message);
+}
+
+// Serialize administrative requests with polling, independently of config saves.
+std::string netd_collector::diagnose(const std::string& command) {
+    std::lock_guard<std::mutex> worker(worker_);
+    std::ostringstream out;
+
+    if(command == "events") {
+        for(const auto& message : history_) out << message << '\n';
+        return history_.empty() ? "No NetworkD events" : out.str();
+    }
+
+    if(command == "status" || command == "interfaces" || command == "stats") {
+        bool pending;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending = pending_.has_value();
+        }
+
+        if(stopped_) out << "STOPPED (manual)";
+        else if(daemon_ && daemon_->is_connected()) out << (paused_ ? "PAUSED" : "RUNNING");
+        else if(daemon_) out << "DISCONNECTED";
+        else if(retry_) out << "RECOVERING";
+        else if(desired_.network.empty()) out << "DISABLED (no network.cfg)";
+        else if(!parse_config_files(desired_).enabled) out << "DISABLED (network.enabled is false)";
+        else out << "DISABLED (no TPROXY or REDIRECT listener)";
+
+        const char* state = "settled";
+        if(pending) state = "queued";
+        if(retry_) state = "retry pending";
+        if(stopped_) state = "held";
+        out << "\nConfiguration: " << state
+            << "\nStarts: " << starts_ << "  Applied: " << applied_ << "  Failures: " << failures_
+            << "\nLast error: " << (last_error_.empty() ? "none" : last_error_);
+        if(daemon_) {
+            try {
+                out << '\n' << daemon_->inspect(command == "stats" ? operation_stats : operation_status);
+            } catch(const std::exception& e) {
+                out << "\nWorker unavailable: " << e.what();
+            }
+        }
+        return out.str();
+    }
+
+    // A manual stop survives saves and worker polls but never changes the archive.
+    if(trace) trace("lifecycle", command);
+    if(command == "stop" || command == "restart") {
+        stopped_ = true;
+        retry_ = false;
+        if(!stop_child()) throw std::runtime_error("worker shutdown not confirmed");
+        if(command == "stop") {
+            record(event_level::info, "NetworkD stopped by operator");
+            return "NetworkD stopped";
+        }
+    }
+
+    if(command == "start" || command == "restart" || command == "reload") {
+        if(command == "reload" && stopped_) throw std::runtime_error("NetworkD manually stopped");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(pending_) {
+                desired_ = std::move(*pending_);
+                pending_.reset();
+            }
+        }
+        stopped_ = false;
+        retry_ = true;
+        apply();
+        retry_ = false;
+        return daemon_ ? "NetworkD configuration applied" : "NetworkD disabled by configuration";
+    }
+
+    if(!daemon_) throw std::runtime_error("NetworkD is not running");
+    for(const auto& query : queries) {
+        if(command == query.name) {
+            if(trace) trace("ipc", command);
+            return daemon_->inspect(query.code);
+        }
+    }
+
+    if(command == "check") {
+        return daemon_->inspect(operation_rules_check) + "\n" +
+               daemon_->inspect(operation_routing_check) + "\n" +
+               daemon_->inspect(operation_sysctl_check);
+    }
+
+    if(command == "pause" || command == "resume") {
+        const bool pause = command == "pause";
+        const bool acknowledged = pause ? daemon_->pause() : daemon_->resume();
+        if(!acknowledged) throw std::runtime_error(daemon_->last_error());
+        paused_ = pause;
+        return pause ? "Interception paused" : "Interception resumed";
+    }
+
+    if(command == "rebuild") {
+        if(!daemon_->rebuild()) throw std::runtime_error(daemon_->last_error());
+        return "Interception rules rebuilt";
+    }
+    throw std::invalid_argument("unknown network command");
 }
 } // namespace sx::networkd

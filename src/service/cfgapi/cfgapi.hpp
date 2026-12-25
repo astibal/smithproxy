@@ -639,6 +639,7 @@ public:
     [[nodiscard]] bool startup_archive_pending() const;
     // Start persistent archive observation after privilege separation is ready.
     bool start_networkd();
+    std::string diagnose_network(const std::string& command, const std::string& actor);
     void reload_networkd();
     void stop_networkd();
     void start_archive_monitor();
