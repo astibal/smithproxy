@@ -117,20 +117,20 @@ struct active_network {
             return routing.inspect(op, current);
         }
         if(op == operation_stats) {
-            return firewall.inspect(op, current) + "\nTopology refreshes: " + std::to_string(refreshes) +
-                   "\nHealth checks: " + std::to_string(health_checks);
+            return firewall.inspect(op, current) + "\n  Topology refreshes: " + std::to_string(refreshes) +
+                   "\n  Health checks: " + std::to_string(health_checks);
         }
         if(op != operation_status) return firewall.inspect(op, current);
 
         std::ostringstream out;
-        out << "PID: " << getpid() << "\nHealth: " << (!checked ? "UNKNOWN" : health.empty() ? "OK" : health)
-            << "\nMonitoring interfaces: rtnetlink (200 ms debounce, 30 s rescan)"
-            << "\nRouting: " << (current.tproxy && current.manage_routing ? "managed" : "unmanaged")
-            << " priority=" << current.routing_priority << " table=" << current.routing_table
-            << " mark=0x" << std::hex << current.mark << "/0x" << current.mask
-            << "\nConfigured interfaces:";
+        out << "Worker\n  PID: " << getpid() << "\n  Health: " << (!checked ? "UNKNOWN" : health.empty() ? "OK" : health)
+            << "\n  Monitoring interfaces: rtnetlink (200 ms debounce, 30 s rescan)"
+            << "\n\nRouting\n  Management: " << (current.tproxy && current.manage_routing ? "managed" : "unmanaged")
+            << "\n  Priority: " << current.routing_priority << "\n  Table: " << current.routing_table
+            << "\n  Mark: 0x" << std::hex << current.mark << "/0x" << current.mask
+            << "\n\nInterfaces\n  Configured interfaces:";
         for(const auto& name : current.interfaces) out << ' ' << name;
-        out << '\n' << firewall.inspect(op, current);
+        out << "\n\n" << firewall.inspect(op, current);
         return out.str();
     }
 

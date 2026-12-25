@@ -29,7 +29,7 @@ TEST(NetworkdRules, NativeTableMetadataPreservesOwnershipAndIgnoresNestedFields)
 TEST(NetworkdConfiguration, RedirectDnsFollowsActualProxyOffset) {
     const auto config = parse_config("settings={udp_port=18053;};network={};");
     EXPECT_EQ(config.redirect_dns_port, 19026);
-    EXPECT_NE(render(config).find("udp dport 53 redirect to :19026"), std::string::npos);
+    EXPECT_NE(render(config).find("udp dport 53 counter redirect to :19026"), std::string::npos);
     EXPECT_EQ(configuration{}.redirect_dns_port, 51053);
 }
 
@@ -50,8 +50,8 @@ TEST(NetworkdRules, DisabledIpv6UdpCannotBypassQuicPolicy) {
     config.ipv6_udp = false;
     config.quic = true;
     const auto rules = render(config);
-    const auto drop = rules.find("meta nfproto ipv6 udp dport 443 drop");
-    const auto bypass = rules.find("meta nfproto ipv6 meta l4proto udp return");
+    const auto drop = rules.find("meta nfproto ipv6 udp dport 443 counter drop");
+    const auto bypass = rules.find("meta nfproto ipv6 meta l4proto udp counter return");
     ASSERT_NE(drop, std::string::npos);
     ASSERT_NE(bypass, std::string::npos);
     EXPECT_LT(drop, bypass);

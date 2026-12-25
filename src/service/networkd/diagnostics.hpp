@@ -13,7 +13,8 @@ struct query {
 
 inline constexpr query queries[] = {
     {"status", operation_status, "Show child state and applied interception interfaces"},
-    {"rules list", operation_rules_list, "List live interception chains and rules"},
+    {"rules list", operation_rules_list, "List live rule definitions without counter values"},
+    {"rules counters", operation_rules_counters, "List live rules with packet/byte counters (reset on rebuild)"},
     {"rules generated", operation_rules_generated, "Preview rules for current topology"},
     {"rules check", operation_rules_check, "Check the live interception table"},
     {"rules diff", operation_rules_diff, "Compare last applied and live interception rules"},

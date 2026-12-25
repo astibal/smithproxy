@@ -156,20 +156,20 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
     chain(commands, config.table, "prerouting", "filter", "prerouting",
           hook_priorities.at("prerouting"));
     commands << pre << "meta l4proto { tcp, udp } socket transparent 1 " << mark(config)
-             << " accept\n";
+             << " counter accept\n";
     if(config.paused) {
         return;
     }
-    commands << pre << "fib daddr type { local, broadcast, multicast } return\n";
+    commands << pre << "fib daddr type { local, broadcast, multicast } counter return\n";
     for(const auto& bypass_rule : config.bypasses) {
         for(const auto* proto : {"tcp", "udp"}) {
             const std::string ip = bypass_rule.family == 4 ? "ip" : "ip6";
             commands << pre << ip << " saddr " << bypass_rule.source << " " << ip << " daddr "
                      << bypass_rule.destination << " " << proto << " dport " << bypass_rule.port
-                     << " return\n";
+                     << " counter return\n";
             commands << pre << ip << " saddr " << bypass_rule.destination << " " << ip << " daddr "
                      << bypass_rule.source << " " << proto << " sport " << bypass_rule.port
-                     << " return\n";
+                     << " counter return\n";
         }
     }
 
@@ -179,25 +179,25 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
         const auto pattern = prefix ? interface.substr(0, interface.size() - 1) + "*" : interface;
         const std::string rule = pre + "iifname " + quote(pattern) + " ";
         if(!config.drop_udp_ports.empty()) {
-            commands << rule << "udp dport " << set(config.drop_udp_ports) << " drop\n";
+            commands << rule << "udp dport " << set(config.drop_udp_ports) << " counter drop\n";
         }
         if(!config.ipv6_udp) {
-            commands << rule << "meta nfproto ipv6 udp dport " << config.quic_port << " drop\n";
-            commands << rule << "meta nfproto ipv6 meta l4proto udp return\n";
+            commands << rule << "meta nfproto ipv6 udp dport " << config.quic_port << " counter drop\n";
+            commands << rule << "meta nfproto ipv6 meta l4proto udp counter return\n";
         }
         commands << rule << "udp dport " << config.quic_port;
         if(config.quic) {
             commands << " tproxy to :" << config.quic_target_port << " " << mark(config)
-                     << " accept\n";
+                     << " counter accept\n";
         } else {
-            commands << " drop\n";
+            commands << " counter drop\n";
         }
 
         // Specific protocol listeners must precede catch-all interception.
         const auto divert = [&](const char* proto, const std::vector<int>& ports, int target) {
             if(!ports.empty()) {
                 commands << rule << proto << " dport " << set(ports) << " tproxy to :" << target
-                         << " " << mark(config) << " accept\n";
+                         << " " << mark(config) << " counter accept\n";
             }
         };
         divert("tcp", config.tls_ports, config.tls_port);
@@ -206,11 +206,11 @@ void append_tproxy_rules(std::ostringstream& commands, const configuration& conf
         divert("udp", config.udp_ports, config.udp_port);
         if(config.tcp_all) {
             commands << rule << "meta l4proto tcp tproxy to :" << config.tcp_port << " "
-                     << mark(config) << " accept\n";
+                     << mark(config) << " counter accept\n";
         }
         if(config.udp_all) {
             commands << rule << "meta l4proto udp tproxy to :" << config.udp_port << " "
-                     << mark(config) << " accept\n";
+                     << mark(config) << " counter accept\n";
         }
     }
 }
@@ -225,27 +225,27 @@ void append_redirect_rules(std::ostringstream& commands, const configuration& co
 
     chain(commands, config.table, "output", "nat", "output", hook_priorities.at("output"));
     const std::string out = "add rule inet " + config.table + " output ";
-    commands << out << "meta skuid 0 return\n";
-    commands << out << "ip saddr 127.0.0.0/8 return\n";
-    commands << out << "ip6 saddr ::1 return\n";
-    commands << out << "meta skuid " << set(config.exempt_uids) << " return\n";
-    commands << out << "fib daddr type { local, broadcast, multicast } return\n";
+    commands << out << "meta skuid 0 counter return\n";
+    commands << out << "ip saddr 127.0.0.0/8 counter return\n";
+    commands << out << "ip6 saddr ::1 counter return\n";
+    commands << out << "meta skuid " << set(config.exempt_uids) << " counter return\n";
+    commands << out << "fib daddr type { local, broadcast, multicast } counter return\n";
     if(config.redirect_exempt_lan) {
-        commands << out << "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return\n";
-        commands << out << "ip6 daddr { fc00::/7, fe80::/10 } return\n";
+        commands << out << "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter return\n";
+        commands << out << "ip6 daddr { fc00::/7, fe80::/10 } counter return\n";
     }
     if(!config.tls_ports.empty()) {
         commands << out << "tcp dport " << set(config.tls_ports)
-                 << " redirect to :" << config.redirect_tls_port << "\n";
+                 << " counter redirect to :" << config.redirect_tls_port << "\n";
     }
     if(!config.tcp_ports.empty()) {
         commands << out << "tcp dport " << set(config.tcp_ports)
-                 << " redirect to :" << config.redirect_tcp_port << "\n";
+                 << " counter redirect to :" << config.redirect_tcp_port << "\n";
     }
     if(config.tcp_all) {
-        commands << out << "meta l4proto tcp redirect to :" << config.redirect_tcp_port << "\n";
+        commands << out << "meta l4proto tcp counter redirect to :" << config.redirect_tcp_port << "\n";
     }
-    commands << out << "udp dport 53 redirect to :" << config.redirect_dns_port << "\n";
+    commands << out << "udp dport 53 counter redirect to :" << config.redirect_dns_port << "\n";
 }
 
 } // namespace

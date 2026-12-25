@@ -86,14 +86,14 @@ std::string nft_backend::read_snapshot(const std::string& command) {
 
 // Table flags in JSON trigger a use-after-free in libnftables 1.0.9.
 // Use native output for tables, including the owner-protected interception table.
-std::string nft_backend::read_native(const std::string& command) {
+std::string nft_backend::read_native(const std::string& command, unsigned output_flags) {
     // Suppress volatile kernel handles while reading through the owning socket.
     struct restore_output {
         nft_ctx* ctx;
         unsigned flags;
         ~restore_output() { nft_ctx_output_set_flags(ctx, flags); }
     } restore{context_, nft_ctx_output_get_flags(context_)};
-    nft_ctx_output_set_flags(context_, NFT_CTX_OUTPUT_NUMERIC_ALL);
+    nft_ctx_output_set_flags(context_, NFT_CTX_OUTPUT_NUMERIC_ALL | output_flags);
     const bool empty_ruleset_allowed = command == "list ruleset\n";
 
     for(int attempt = 0; attempt < 2; ++attempt) {
@@ -297,12 +297,17 @@ std::string nft_backend::inspect(operation op, configuration config) {
     if(!active_) throw std::runtime_error("firewall inactive");
     std::ostringstream out;
 
-    if(op == operation_status || op == operation_stats) {
-        out << "Table: inet " << active_->table << " (" << active_->placement << ")\n"
-            << "Blackhole table: " << (persistent_owner_ ? "owner,persist" : "ordinary (compatibility)") << "\n"
-            << "Applied interfaces:";
+    if(op == operation_stats) {
+        out << "Worker counters\n  Firewall transactions: " << transactions_;
+        return out.str();
+    }
+
+    if(op == operation_status) {
+        out << "Firewall\n  Table: inet " << active_->table << "\n  Placement: " << active_->placement
+            << "\n  Blackhole table: " << (persistent_owner_ ? "owner,persist" : "ordinary (compatibility)")
+            << "\n  Applied interfaces:";
         for(const auto& name : active_->interfaces) out << ' ' << name;
-        out << "\nFirewall transactions: " << transactions_;
+        if(active_->interfaces.empty()) out << " (none)";
         return out.str();
     }
 
@@ -313,8 +318,11 @@ std::string nft_backend::inspect(operation op, configuration config) {
     }
 
     const auto command = "list table inet " + active_->table + "\n";
-    if(op == operation_rules_list) {
-        return execute(command);
+    if(op == operation_rules_list || op == operation_rules_counters) {
+        // Stateless output keeps valid counter declarations for copying rules,
+        // while the dedicated command includes their live packet/byte values.
+        const bool include_counters = op == operation_rules_counters;
+        return read_native(command, include_counters ? 0 : NFT_CTX_OUTPUT_STATELESS);
     }
 
     const auto live = native_lines(read_native(command));

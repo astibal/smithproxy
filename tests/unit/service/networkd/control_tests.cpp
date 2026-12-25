@@ -117,7 +117,7 @@ TEST(NetworkdControl, DiagnosticCommandsRejectTupleDataAndUnknownOperations) {
     control_actions actions;
     unsigned calls = 0;
     actions.diagnose = [&](operation op) {
-        EXPECT_EQ(op, operation_rules_diff);
+        EXPECT_TRUE(op == operation_rules_diff || op == operation_rules_counters);
         ++calls;
     };
     wire_request request{};
@@ -128,7 +128,9 @@ TEST(NetworkdControl, DiagnosticCommandsRejectTupleDataAndUnknownOperations) {
     request.destination_port = htons(443);
     EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
     request.destination_port = 0;
-    request.operation = htons(operation_stats + 1);
+    request.operation = htons(operation_rules_counters);
+    EXPECT_EQ(ntohs(handle_request(request, actions).status), status_ok);
+    request.operation = htons(operation_rules_counters + 1);
     EXPECT_EQ(ntohs(handle_request(request, actions).status), status_bad_request);
-    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(calls, 2u);
 }

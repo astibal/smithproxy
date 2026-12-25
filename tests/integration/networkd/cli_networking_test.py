@@ -151,7 +151,9 @@ def main():
                     if os.environ.get('SX_TEST_DIAGNOSTICS') == '1':
                         before = archive.read_bytes()
                         def diag(action, expected):
-                            require(cli.command_ok('diag network ' + action), expected)
+                            result = cli.command_ok('diag network ' + action)
+                            require(result, expected)
+                            return result
 
                         # Compare the reported mode with kernel state in this fresh namespace.
                         table = 'smithproxy_networkd_blackhole'
@@ -159,24 +161,38 @@ def main():
                         flags = next(item['table'].get('flags', []) for item in json.loads(listing)['nftables']
                                      if 'table' in item)
                         mode = 'owner,persist' if 'persist' in flags else 'ordinary (compatibility)'
-                        diag('stats', 'Blackhole table: ' + mode)
+                        diag('status', 'Blackhole table: ' + mode)
                         print('PASS blackhole ownership mode:', mode, flush=True)
+
+                        status = cli.command_ok('diag network status')
+                        stats = cli.command_ok('diag network stats')
+                        assert 'Worker counters' not in status and 'Worker counters' in stats
+                        assert 'Monitoring interfaces' in status and 'Monitoring interfaces' not in stats
+                        assert '\n\n' in status
+                        plain = cli.command_ok('diag network rules list')
+                        assert 'counter packets' not in plain and ' bytes ' not in plain
+                        counted = cli.command_ok('diag network rules counters')
+                        require(counted, 'counter packets')
+                        require(counted, ' bytes ')
 
                         cli.command_ok('debug level 8')
                         cli.command_ok('debug term 8')
                         for topic in ('network', 'network.nft', 'network.interfaces', 'network.ipc',
                                       'network.health', 'network.routing', 'network.lifecycle'):
                             require(cli.command_ok('debug set ' + topic + ' 8'), 'debug level:')
+                        trace_output = ''
                         for action, expected in [
                             ('status', 'RUNNING'), ('interfaces', 'Applied interfaces'),
                             ('stats', 'Firewall transactions'), ('events', 'network applied'),
                             ('rules generated', 'create table inet'), ('rules list', 'smithproxy_networkd'),
+                            ('rules counters', 'counter packets'),
                             ('rules check', 'OK'), ('rules diff', 'OK'), ('check', 'OK'),
                             ('routing list', 'unmanaged'), ('sysctl check', 'unmanaged'),
                             ('reload', 'applied'), ('rebuild', 'rebuilt'), ('pause', 'paused')]:
-                            diag(action, expected)
+                            trace_output += diag(action, expected)
                         # Worker traces arrive asynchronously through the Core log target.
-                        output = ''
+                        # Debug output can arrive with any preceding command.
+                        output = trace_output
                         for _ in range(25):
                             time.sleep(.2)
                             output += cli.command_ok('diag network stats')
@@ -275,7 +291,19 @@ def main():
                     require(cli.command_failed('set control_socket x'), 'restart-only')
                     cli.command_ok('set interfaces *')
                     cli.command_ok('set tcp_syn_retries 4')
+                    hints = cli.command('set tcp_all ?')
+                    cli.command('\x15')
+                    require(hints, 'true')
+                    require(hints, 'false')
                     cli.command_ok('set tcp_ports 80,443,12345')
+                    cli.command_ok('toggle tcp_ports 443')
+                    cli.command_ok('toggle tcp_ports 8080,8443')
+                    require(cli.command_ok('show'), '8080')
+                    cli.command_ok('toggle tcp_ports 8080,8443')
+                    cli.command_ok('toggle tcp_ports 443')
+                    cli.command_ok('toggle udp_ports 5353')
+                    require(cli.command_ok('show'), '5353')
+                    cli.command_ok('toggle udp_ports 5353')
                     require(cli.command_ok('save config'), 'NetworkD configuration queued')
                     assert Path(str(archive) + '.previous.bak.cftar').read_bytes() == before
                     updated = contents(archive)

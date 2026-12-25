@@ -27,7 +27,7 @@ class nft_backend {
 
   private:
     std::string execute(const std::string& commands);
-    std::string read_native(const std::string& command);
+    std::string read_native(const std::string& command, unsigned output_flags = 0);
     std::string topology_snapshot();
     std::string read_snapshot(const std::string& command);
     bool supports_persistent_owner(const std::string& table);

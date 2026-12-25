@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import json
+import re
+import struct
 """Exercise Networkd-generated TPROXY rules across real veth ingress.
 
 Creates isolated user/network namespaces before changing network. Networkd installs policy
@@ -185,6 +188,35 @@ def isolated(build):
                             (socket.SOCK_DGRAM, 53, 18053),
                             (socket.SOCK_DGRAM, 4444, 18444)):
                         probe(peer, family, target, transport, destination_port, listener_port)
+                # Read chain-only JSON to avoid Noble's table flag serializer.
+                live = json.loads(subprocess.check_output(
+                    ['nft', '-j', 'list', 'chain', 'inet', 'smithproxy_networkd', 'prerouting']))
+                counts = [expr['counter']['packets'] for item in live['nftables'] if 'rule' in item
+                          for expr in item['rule']['expr'] if 'counter' in expr]
+                assert counts and any(value > 0 for value in counts), counts
+                assert request(channel, 5) == 0, 'packet counts caused false rule drift'
+                print('PASS live rule packet counters and stable drift check after traffic')
+
+                def rules_report(operation):
+                    assert request(channel, operation) == 0
+                    size, = struct.unpack('!I', channel.recv(4))
+                    assert 0 < size <= 512 * 1024
+                    data = bytearray()
+                    while len(data) < size:
+                        part = channel.recv(32768)
+                        assert part
+                        data.extend(part)
+                    return data.decode()
+
+                plain = rules_report(101)
+                counted = rules_report(112)
+                assert 'counter packets' not in plain and ' bytes ' not in plain
+                assert re.search(r'counter packets [1-9][0-9]* bytes [1-9][0-9]*', counted), counted
+                # Reading counters must not reset them or alter subsequent output flags.
+                assert rules_report(101) == plain
+                assert request(channel, 5) == 0
+                print('PASS separate clean rules and nonzero counter report after traffic')
+
                 def control(command):
                     assert request(channel, {'--pause': 6, '--resume': 7}[command]) == 0
 

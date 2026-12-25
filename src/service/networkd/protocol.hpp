@@ -34,6 +34,7 @@ enum operation : std::uint16_t {
     operation_sysctl_list,
     operation_sysctl_check,
     operation_stats,
+    operation_rules_counters,
 
     operation_debug_read = 120,
     operation_debug_off = 121,
@@ -44,7 +45,7 @@ enum operation : std::uint16_t {
 };
 
 constexpr bool diagnostic_request(std::uint16_t op) {
-    return (op >= operation_status && op <= operation_stats) ||
+    return (op >= operation_status && op <= operation_rules_counters) ||
            op == operation_debug_read || op == operation_debug_off;
 }
 

@@ -209,12 +209,16 @@ std::string netd_collector::diagnose(const std::string& command) {
         if(pending) state = "queued";
         if(retry_) state = "retry pending";
         if(stopped_) state = "held";
-        out << "\nConfiguration: " << state
-            << "\nStarts: " << starts_ << "  Applied: " << applied_ << "  Failures: " << failures_
-            << "\nLast error: " << (last_error_.empty() ? "none" : last_error_);
+        out << "\n\nCore supervision\n"
+            << "  Configuration: " << state << '\n';
+        if(command == "stats") {
+            out << "  Starts: " << starts_ << "\n  Applied: " << applied_
+                << "\n  Failures: " << failures_ << '\n';
+        }
+        out << "  Last error: " << (last_error_.empty() ? "none" : last_error_);
         if(daemon_) {
             try {
-                out << '\n' << daemon_->inspect(command == "stats" ? operation_stats : operation_status);
+                out << "\n\n" << daemon_->inspect(command == "stats" ? operation_stats : operation_status);
             } catch(const std::exception& e) {
                 out << "\nWorker unavailable: " << e.what();
             }

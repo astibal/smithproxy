@@ -8,6 +8,7 @@
 #include <inspect/sigfactory.hpp>
 #include <utils/str.hpp>
 #include <service/networkd/editor.hpp>
+#include <service/networkd/config.hpp>
 
 #include <algorithm>
 #include <array>
@@ -220,6 +221,24 @@ std::optional<tx::Value> optional_network_value(
     libconfig::Config schema;
     auto& field = schema.getRoot().add("network", S::TypeGroup).add(name, type);
     return transaction_value(field, values, error);
+}
+
+// A missing optional list still has daemon defaults. Toggling starts from
+// those values so adding one port cannot discard the implicit listener ports.
+std::optional<std::vector<std::string>> network_array_defaults(std::string_view name) {
+    const sx::networkd::configuration defaults;
+    if(name == "interfaces") return defaults.interfaces;
+    const std::pair<std::string_view, const std::vector<int>*> arrays[] = {
+        {"tcp_ports", &defaults.tcp_ports}, {"tls_ports", &defaults.tls_ports},
+        {"udp_ports", &defaults.udp_ports}, {"dtls_ports", &defaults.dtls_ports},
+        {"drop_udp_ports", &defaults.drop_udp_ports}, {"redirect_exempt_uids", &defaults.exempt_uids}};
+    for(const auto& [key, values] : arrays) {
+        if(name != key) continue;
+        std::vector<std::string> result;
+        for(int value : *values) result.push_back(std::to_string(value));
+        return result;
+    }
+    return std::nullopt;
 }
 
 bool transaction_set(
@@ -594,7 +613,11 @@ ConfigCli2Access make_smithproxy_config_access(
     access.toggle = [set = access.set](std::string_view path, std::string_view property,
                                        const std::vector<std::string>& values, std::string& error) mutable {
         std::vector<std::string> current;
-        auto toggles = values;
+        std::vector<std::string> toggles;
+        for(const auto& argument : values) {
+            auto items = string_split(argument, ',');
+            toggles.insert(toggles.end(), items.begin(), items.end());
+        }
 
         try {
 
@@ -611,13 +634,30 @@ ConfigCli2Access make_smithproxy_config_access(
                 }
             }
 
+            if(!setting && path == "network") {
+                auto defaults = network_array_defaults(property);
+                if(defaults) {
+                    current = std::move(*defaults);
+                    return set(path, property, CfgValueCleaner::toggle(current, toggles), error);
+                }
+            }
+
             if(!setting || (!setting->isArray() && !setting->isList())) {
                 error = "unknown collection property: " + property_name;
                 return false;
             }
 
             for (int i = 0; i < setting->getLength(); ++i) {
-                current.emplace_back(static_cast<const char*>((*setting)[i]));
+                const auto& item = (*setting)[i];
+                // Port lists use integer elements. Preserve their textual values
+                // for the shared toggle operation instead of casting to strings.
+                if(item.getType() == libconfig::Setting::TypeInt) {
+                    current.push_back(std::to_string(static_cast<int>(item)));
+                } else if(item.getType() == libconfig::Setting::TypeInt64) {
+                    current.push_back(std::to_string(static_cast<long long>(item)));
+                } else {
+                    current.emplace_back(static_cast<const char*>(item));
+                }
             }
         } catch (const libconfig::SettingException& exception) {
             error = exception.what();
