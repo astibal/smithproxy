@@ -70,7 +70,13 @@ the interception diff. Reports larger than 512 KiB are rejected.
 
 Use `debug set network 8` or select a topic such as `network.interfaces`,
 `network.routing`, `network.nft`, `network.health`, `network.ipc` or
-`network.lifecycle`. Core samples status changes on its collector interval.
+`network.lifecycle`. Core picks up worker traces on its two-second collector interval.
+For live output, check the internal and terminal thresholds with
+`debug level` and `debug term`. Set both to 8 if needed.
+The worker keeps up to 64 pending debug lines separately from operational
+events and reports overflow. Repeated identical warnings on the same topic
+are suppressed for 30 seconds. Warnings remain active without tracing.
+
 Query the level first with `debug set network` and restore that number afterwards.
 
 ### Manual operations

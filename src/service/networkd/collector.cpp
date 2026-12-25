@@ -16,6 +16,7 @@ void netd_collector::spawn_child() {
 
     try {
         daemon_ = std::make_unique<client>(fd, 5000);
+        tracing_ = false;
         ++starts_;
     } catch(...) {
         ::close(fd);
@@ -48,6 +49,7 @@ void netd_collector::apply() {
         if(trace) trace("lifecycle", "starting child through priv broker");
         spawn_child();
     }
+    collect_debug();
     if(!daemon_->configure(desired_, paused_)) throw std::runtime_error(daemon_->last_error());
     ++applied_;
     if(trace) trace("lifecycle", "configuration acknowledged");
@@ -61,6 +63,30 @@ void netd_collector::start(config_documents documents) {
 void netd_collector::submit(config_documents documents) {
     std::lock_guard<std::mutex> guard(mutex_);
     pending_ = std::move(documents);
+}
+
+// Pull worker traces on the existing channel. Warnings use the independent
+// event stream and remain visible with all debug topics turned off.
+void netd_collector::collect_debug() {
+    const bool enabled = trace && watching && watching();
+    if(!enabled && !tracing_) return;
+
+    try {
+        const auto batch = daemon_->inspect(enabled ? operation_debug_read : operation_debug_off);
+        tracing_ = enabled;
+        if(!enabled) return;
+
+        std::istringstream lines(batch);
+        std::string line;
+        while(std::getline(lines, line)) {
+            const auto separator = line.find('\t');
+            if(separator != std::string::npos) {
+                trace(line.substr(0, separator), line.substr(separator + 1));
+            }
+        }
+    } catch(const std::exception& error) {
+        if(trace) trace("ipc", error.what());
+    }
 }
 
 // Retry the latest committed document after channel loss. A rejected update
@@ -77,6 +103,7 @@ sx::reload::ReloadResult netd_collector::poll() {
         }
     }
 
+    std::string apply_error;
     if(retry_) {
         try {
             apply();
@@ -84,35 +111,21 @@ sx::reload::ReloadResult netd_collector::poll() {
         } catch(const std::exception& error) {
             ++failures_;
             last_error_ = error.what();
-            if(!unavailable_) record(event_level::error, error.what());
-            unavailable_ = true;
-            if(daemon_ && !daemon_->is_connected()) stop_child();
-            return {ReloadStatus::failed, cursor_.sequence, error.what()};
+            if(!daemon_ || !daemon_->is_connected()) {
+                if(!unavailable_) record(event_level::error, error.what());
+                unavailable_ = true;
+                stop_child();
+                return {ReloadStatus::failed, cursor_.sequence, error.what()};
+            }
+
+            // A rejected reload can leave a healthy channel. Read the worker's
+            // precise warning now, even while the new configuration is pending.
+            apply_error = error.what();
         }
     }
     if(!daemon_) return {ReloadStatus::unchanged, cursor_.sequence, {}};
 
-    // Debugging only samples the cheap in-memory status, never a kernel dump.
-    if(watching && watching() && trace) {
-        try {
-            const auto status = daemon_->inspect(operation_status);
-            if(status != previous_status_) {
-                std::istringstream lines(status);
-                std::string line;
-                while(std::getline(lines, line)) {
-                    const auto topic = line.find("interfaces") != std::string::npos ? "interfaces" :
-                                       line.find("Routing") == 0 ? "routing" :
-                                       line.find("Health") == 0 ? "health" : "nft";
-                    trace(topic, line);
-                }
-                previous_status_ = status;
-            }
-        } catch(const std::exception& e) {
-            trace("ipc", e.what());
-        }
-    } else {
-        previous_status_.clear();
-    }
+    collect_debug();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     for(unsigned count = 0; count < 32 && std::chrono::steady_clock::now() < deadline; ++count) {
@@ -154,6 +167,7 @@ sx::reload::ReloadResult netd_collector::poll() {
             break;
         }
     }
+    if(!apply_error.empty()) return {ReloadStatus::failed, cursor_.sequence, apply_error};
     return {sx::reload::ReloadStatus::unchanged, cursor_.sequence, {}};
 }
 
@@ -250,6 +264,7 @@ std::string netd_collector::diagnose(const std::string& command) {
                daemon_->inspect(operation_sysctl_check);
     }
 
+    collect_debug();
     if(command == "pause" || command == "resume") {
         const bool pause = command == "pause";
         const bool acknowledged = pause ? daemon_->pause() : daemon_->resume();

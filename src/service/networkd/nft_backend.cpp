@@ -1,3 +1,4 @@
+#include "worker_log.hpp"
 #include "nft_backend.hpp"
 #include "interfaces.hpp"
 #include <nftables/libnftables.h>
@@ -65,12 +66,21 @@ void nft_backend::configure(configuration config, bool force) {
         throw std::runtime_error("changing network.table requires a restart");
     }
     config.interfaces = resolve_interfaces(config.interfaces);
+    for(const auto& name : config.interfaces) {
+        worker_log::debug("interfaces", "selected %s", name.c_str());
+    }
+    if(config.tproxy && config.interfaces.empty()) {
+        worker_log::warn("interfaces", "no eligible interfaces for TPROXY");
+    }
     const auto snapshot = execute("list ruleset\n");
     const auto priorities = choose_priorities(config, snapshot);
+    worker_log::debug("nft", "generating table=%s placement=%s paused=%d",
+                      config.table.c_str(), config.placement.c_str(), int(config.paused));
     const auto signature =
         interception_rules(config, priorities, false) + blackhole_rules(config, priorities);
     auto next = std::make_unique<configuration>(config);
     if(!force && active_ && signature == last_rules_) {
+        worker_log::debug("nft", "rules unchanged, skipping transaction");
         active_ = std::move(next);
         return;
     }
@@ -137,7 +147,17 @@ void nft_backend::configure(configuration config, bool force) {
         }
         commands += generated.substr(chains);
     }
-    execute(commands);
+    worker_log::debug("nft", "submitting %zu bytes, forced=%d", commands.size(), int(force));
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        execute(commands);
+    } catch(...) {
+        worker_log::warn("nft", "kernel rejected interception transaction");
+        throw;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    worker_log::debug("nft", "transaction committed in %.3f ms",
+                      std::chrono::duration<double, std::milli>(elapsed).count());
     ++transactions_;
     active_ = std::move(next);
     last_rules_ = signature;
@@ -146,7 +166,8 @@ void nft_backend::configure(configuration config, bool force) {
     expected_table_.clear();
     try {
         expected_table_ = execute("list table inet " + active_->table + "\n");
-    } catch(const std::exception&) { /* check() reports unavailable verification. */
+    } catch(const std::exception&) {
+        worker_log::warn("nft", "transaction committed but table verification unavailable");
     }
 }
 

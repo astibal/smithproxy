@@ -25,6 +25,15 @@ with peer:
     cursor, flags, message = read(peer)
     assert flags & 1 and b'disabled' in message
     assert not read(peer, cursor)[1] & 1
+    # Warnings must survive even if no debug topic was enabled. Duplicate
+    # rejected reloads should not consume the full operational event history.
+    for _ in range(3):
+        assert exchange(peer, 4, b'settings={};', b'network={placement="invalid";};') != 0
+    warning = request(peer, 8, cursor)
+    assert struct.unpack_from('!H', warning, 178)[0] == 2
+    cursor, flags, message = read(peer, cursor)
+    assert b'network.lifecycle' in message and not read(peer, cursor)[1] & 1
+    print('PASS rejected reload warning without tracing and duplicate suppression')
     assert struct.unpack_from('!H', request(peer, 8, reserved=4), 6)[0] == 1
     for _ in range(260):
         assert exchange(peer, 999) == 1

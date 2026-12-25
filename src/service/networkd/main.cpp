@@ -1,3 +1,4 @@
+#include "worker_log.hpp"
 #include "nft_backend.hpp"
 #include "routing.hpp"
 #include "control.hpp"
@@ -53,11 +54,13 @@ bool refresh_topology(topology_monitor& monitor, short events, nft_backend& fire
         throw std::runtime_error("topology monitor unavailable");
     }
     if((events & POLLIN) && monitor.drain() && !topology_pending) {
+        worker_log::debug("interfaces", "topology change, scheduling refresh in 200 ms");
         topology_pending = true;
         refresh_at = clock::now() + std::chrono::milliseconds(200);
     }
     if(clock::now() >= refresh_at) {
         try {
+            worker_log::debug("interfaces", "refresh source=%s", topology_pending ? "netlink" : "periodic");
             firewall.configure(configured);
         } catch(const std::exception& error) {
             event_log.append(event_level::error, std::string("topology update failed: ") + error.what());
@@ -79,6 +82,7 @@ bool check_health(const control_actions& actions, std::string& previous_health,
         } catch(const std::exception& error) {
             health = error.what();
         }
+        worker_log::debug("health", "kernel check: %s", health.empty() ? "OK" : health.c_str());
         if(health != previous_health) {
             event_log.append(health.empty() ? event_level::info : event_level::warning,
                              health.empty() ? "network state recovered" : "network state drift: " + health);
@@ -163,7 +167,7 @@ void reply(int fd, const T& response) {
 
 // Read the complete candidate before dispatch. Invalid framing closes the
 // private channel rather than interpreting leftover chunks as control records.
-bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& events) {
+bool dispatch(int fd, worker_log& log, std::unique_ptr<active_network>& active, event_buffer& events) {
     wire_request request{};
     const auto bytes = ::recv(fd, &request, sizeof(request), MSG_TRUNC);
     if(bytes == 0) return false;
@@ -193,6 +197,7 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
             throw std::runtime_error("invalid listener projection");
         }
 
+        worker_log::debug("lifecycle", "received configuration, network.cfg bytes=%zu", docs.network.size());
         auto next = parse_config_files(docs);
         next.paused = operation == operation_reload_paused;
         configure(active, std::move(next));
@@ -208,6 +213,7 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
         auto next = state.current;
         next.paused = paused;
         state.apply(std::move(next));
+        worker_log::debug("lifecycle", "interception %s", paused ? "paused" : "resumed");
     };
     actions.apply = [&](const tuple& flow, unsigned ttl) {
         require_active().firewall.blackhole(flow, ttl);
@@ -215,8 +221,12 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
 
     std::string report;
     actions.diagnose = [&](sx::networkd::operation op) {
-        auto& state = require_active();
+        if(op == operation_debug_read || op == operation_debug_off) {
+            report = log.drain(op == operation_debug_read);
+            return;
+        }
 
+        auto& state = require_active();
         if(op == operation_rebuild) {
             state.apply(state.current, true);
             return;
@@ -228,7 +238,14 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
     };
 
     const auto response = handle_request(request, actions);
-    if(ntohs(response.status) != status_ok) events.append(event_level::error, response.message);
+    if(!diagnostic_request(operation)) {
+        worker_log::debug("ipc", "operation=%u status=%u", unsigned(operation), unsigned(ntohs(response.status)));
+    }
+    if(ntohs(response.status) != status_ok) {
+        const bool reload = operation == operation_reload || operation == operation_reload_paused;
+        if(reload) worker_log::warn("lifecycle", response.message);
+        else events.append(event_level::error, response.message);
+    }
     reply(fd, response);
     if(diagnostic_request(operation) && ntohs(response.status) == status_ok) {
         channel::send_document(fd, report);
@@ -258,6 +275,7 @@ void run(int fd) {
         throw std::runtime_error("event generation failed");
     }
     event_buffer events(generation);
+    worker_log log(events);
     std::unique_ptr<active_network> active;
     auto health_at = clock::now() + std::chrono::seconds(30);
     control_actions checks;
@@ -287,7 +305,7 @@ void run(int fd) {
                 active->checked = true;
             }
         }
-        if((fds[0].revents & POLLIN) && !dispatch(fd, active, events)) break;
+        if((fds[0].revents & POLLIN) && !dispatch(fd, log, active, events)) break;
     }
 }
 } // namespace

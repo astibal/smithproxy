@@ -35,13 +35,17 @@ enum operation : std::uint16_t {
     operation_sysctl_check,
     operation_stats,
 
+    operation_debug_read = 120,
+    operation_debug_off = 121,
+
     // Blackhole commands occupy the 10000 range.
     operation_blackhole_add = 10001,
     operation_blackhole_remove = 10002
 };
 
 constexpr bool diagnostic_request(std::uint16_t op) {
-    return op >= operation_status && op <= operation_stats;
+    return (op >= operation_status && op <= operation_stats) ||
+           op == operation_debug_read || op == operation_debug_off;
 }
 
 constexpr std::size_t diagnostic_limit = 512 * 1024;

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import time
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,24 @@ def isolated(build):
                                    ('ipv4/tcp_syn_retries', 3)]:
                 assert int(Path('/proc/sys/net', name).read_text()) == expected
             control('--check')
+            # Enable tracing only on the private diagnostic endpoint.
+            assert report(120) == '\n'
+            control('--reload')
+            trace = report(120)
+            assert 'routing\tIPv4 policy rule: already present' in trace, trace
+            assert 'nft\trules unchanged' in trace, trace
+            run('ip', 'link', 'add', 'sxdiag0', 'type', 'dummy')
+            run('ip', 'addr', 'add', '192.0.2.1/24', 'dev', 'sxdiag0')
+            run('ip', 'link', 'set', 'sxdiag0', 'up')
+            for _ in range(40):
+                time.sleep(.1)
+                trace += report(120)
+                if 'transaction committed in' in trace: break
+            assert 'RTM_NEWLINK sxdiag0' in trace, trace
+            assert 'selected sxdiag0' in trace and 'transaction committed in' in trace, trace
+            assert report(121) == '\n'
+            run('ip', 'link', 'del', 'sxdiag0')
+            print('PASS worker debug, route reuse, topology change, transaction timing and disable')
             assert 'owned' in report(105)
             assert 'IPv6 rule priority 29100' in report(106)
             assert 'possible overlap' in report(107)

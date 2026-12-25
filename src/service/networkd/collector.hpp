@@ -36,7 +36,9 @@ class netd_collector final : public sx::reload::ReloadableResourceBase {
     bool stopped_ = false;
     bool paused_ = false;
     std::uint64_t starts_ = 0, applied_ = 0, failures_ = 0;
-    std::string last_error_, previous_status_;
+    std::string last_error_;
+    bool tracing_ = false;
+    void collect_debug();
     std::deque<std::string> history_;
     void record(event_level level, const std::string& message);
     sink output_;

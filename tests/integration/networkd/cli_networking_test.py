@@ -146,6 +146,8 @@ def main():
                         def diag(action, expected):
                             require(cli.command_ok('diag network ' + action), expected)
 
+                        cli.command_ok('debug level 8')
+                        cli.command_ok('debug term 8')
                         for topic in ('network', 'network.nft', 'network.interfaces', 'network.ipc',
                                       'network.health', 'network.routing', 'network.lifecycle'):
                             require(cli.command_ok('debug set ' + topic + ' 8'), 'debug level:')
@@ -157,6 +159,15 @@ def main():
                             ('routing list', 'unmanaged'), ('sysctl check', 'unmanaged'),
                             ('reload', 'applied'), ('rebuild', 'rebuilt'), ('pause', 'paused')]:
                             diag(action, expected)
+                        # Worker traces arrive asynchronously through the Core log target.
+                        output = ''
+                        for _ in range(25):
+                            time.sleep(.2)
+                            output += cli.command_ok('diag network stats')
+                            if 'transaction committed in' in output: break
+                        require(output, 'transaction committed in')
+                        assert 'transaction committed in' not in cli.command_ok('diag network events')
+                        print('PASS worker trace delivered to live CLI separately from event history')
                         previous = child_pid()
                         os.kill(previous, signal.SIGKILL)
                         for _ in range(100):

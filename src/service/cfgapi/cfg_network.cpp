@@ -96,7 +96,8 @@ bool CfgFactory::start_networkd() {
             else logan_lite{"network." + topic}.deb("%s", text.c_str());
         };
         collector->watching = [] {
-            for(const char* topic : {"network", "network.interfaces", "network.nft", "network.routing", "network.health"}) {
+            for(const char* topic : {"network", "network.interfaces", "network.nft", "network.routing",
+                                     "network.health", "network.lifecycle", "network.ipc"}) {
                 if(*logan_lite{topic}.level() >= DEB) return true;
             }
             return false;

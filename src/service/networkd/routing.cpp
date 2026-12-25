@@ -1,3 +1,4 @@
+#include "worker_log.hpp"
 #include "routing.hpp"
 #include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
@@ -260,6 +261,7 @@ void remember(const message& item) {
 
     // Unprivileged user namespaces may have no writable /run. Normal cleanup
     // still uses the in-memory ownership list in this case.
+    worker_log::warn("routing", "cannot persist ownership in /run, crash recovery limited");
     std::cerr << "NetworkD cannot record routing ownership in /run: " << strerror(errno) << '\n';
 }
 
@@ -311,6 +313,7 @@ bool present(const message& wanted, const configuration& config, bool* tagged = 
                 continue;
             }
             if(found || !same_rule(record, wanted)) {
+                worker_log::warn("routing", "policy priority already occupied, preserving existing rule");
                 throw std::runtime_error("routing priority occupied by another rule");
             }
         } else {
@@ -323,6 +326,7 @@ bool present(const message& wanted, const configuration& config, bool* tagged = 
                 continue;
             }
             if(found || !same_route(record, wanted)) {
+                worker_log::warn("routing", "foreign route in configured table, refusing replacement");
                 throw std::runtime_error("routing table contains foreign routes");
             }
         }
@@ -408,6 +412,7 @@ host_network::~host_network() {
                 ::unlink(marker(*it).c_str());
             }
         } catch(const std::exception& error) {
+            worker_log::warn("routing", "routing cleanup failed, verify host state");
             std::cerr << "routing cleanup: " << error.what() << '\n';
         }
     }
@@ -431,11 +436,18 @@ void host_network::configure(const configuration& config, const std::function<vo
     auto next = std::make_unique<configuration>(config);
     try {
         if(config.tproxy && config.manage_routing) {
+            worker_log::debug("routing", "table=%d priority=%d fwmark=0x%x/0x%x",
+                              config.routing_table, config.routing_priority, config.mark, config.mask);
             const auto wanted = desired_routes(config);
             std::vector<message> missing;
             for(const auto& item : wanted) {
                 bool tagged = false;
-                if(!present(item, config, &tagged)) {
+                const bool exists = present(item, config, &tagged);
+                const auto* header = reinterpret_cast<const nlmsghdr*>(item.data());
+                worker_log::debug("routing", "IPv%d %s: %s", item[NLMSG_HDRLEN] == AF_INET ? 4 : 6,
+                                  header->nlmsg_type == RTM_NEWRULE ? "policy rule" : "local route",
+                                  exists ? "already present" : "installing");
+                if(!exists) {
                     missing.push_back(item);
                 } else if(!state_->active && tagged && ::access(marker(item).c_str(), F_OK) == 0) {
                     recovered.push_back(item);
@@ -456,6 +468,7 @@ void host_network::configure(const configuration& config, const std::function<vo
             }
             for(const auto& [key, value] : desired) {
                 if(read_sysctl(key) != value) {
+                    worker_log::debug("routing", "setting %s=%d", key.c_str(), value);
                     write_sysctl(key, value);
                 }
             }
@@ -463,6 +476,8 @@ void host_network::configure(const configuration& config, const std::function<vo
         state_->owned.reserve(state_->owned.size() + added.size() + recovered.size());
         commit();
     } catch(...) {
+        worker_log::debug("routing", "rolling back %zu new entries, %zu tracked sysctls",
+                          added.size(), changed.size());
         // Restore forwarding first, then the other tracked knobs it can reset.
         // This is best effort: Linux offers no transaction across sysctls and nftables.
         for(const auto& [key, value] : changed) {
@@ -471,6 +486,7 @@ void host_network::configure(const configuration& config, const std::function<vo
                     write_sysctl(key, value);
                 }
             } catch(const std::exception& error) {
+                worker_log::warn("routing", "sysctl rollback failed, verify host state");
                 std::cerr << "sysctl rollback: " << error.what() << '\n';
             }
         }
@@ -478,6 +494,7 @@ void host_network::configure(const configuration& config, const std::function<vo
             try {
                 remove(*it);
             } catch(const std::exception& error) {
+                worker_log::warn("routing", "routing rollback failed, verify host state");
                 std::cerr << "routing rollback: " << error.what() << '\n';
             }
         }

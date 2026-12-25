@@ -1,3 +1,4 @@
+#include "worker_log.hpp"
 #include "interfaces.hpp"
 #include <ifaddrs.h>
 #include <arpa/inet.h>
@@ -279,6 +280,7 @@ bool topology_monitor::drain() {
                 continue;
             }
             if(events_lost) {
+                worker_log::warn("interfaces", "netlink receive buffer overflow, rescanning topology");
                 changed = true;
                 continue;
             }
@@ -292,6 +294,7 @@ bool topology_monitor::drain() {
         }
         const bool truncated = static_cast<std::size_t>(received) > bytes.size();
         if(received == 0 || truncated) {
+            worker_log::warn("interfaces", "incomplete netlink datagram, rescanning topology");
             changed = true;
             continue;
         }
@@ -301,15 +304,36 @@ bool topology_monitor::drain() {
             header = NLMSG_NEXT(header, remaining)) {
             switch(header->nlmsg_type) {
             case RTM_NEWLINK:
-            case RTM_DELLINK:
+            case RTM_DELLINK: {
+                const bool added = header->nlmsg_type == RTM_NEWLINK;
+                if(header->nlmsg_len >= NLMSG_LENGTH(sizeof(ifinfomsg))) {
+                    auto* link = static_cast<ifinfomsg*>(NLMSG_DATA(header));
+                    int size = IFLA_PAYLOAD(header);
+                    const char* name = "?";
+                    for(auto* attr = IFLA_RTA(link); RTA_OK(attr, size); attr = RTA_NEXT(attr, size)) {
+                        if(attr->rta_type == IFLA_IFNAME && std::memchr(RTA_DATA(attr), 0, RTA_PAYLOAD(attr))) {
+                            name = static_cast<const char*>(RTA_DATA(attr));
+                        }
+                    }
+                    worker_log::debug("interfaces", "%s %s ifindex=%d",
+                                      added ? "RTM_NEWLINK" : "RTM_DELLINK", name, link->ifi_index);
+                }
+                changed = true;
+                break;
+            }
             case RTM_NEWADDR:
             case RTM_DELADDR:
             case RTM_NEWROUTE:
             case RTM_DELROUTE:
             case RTM_NEWRULE:
             case RTM_DELRULE:
+                worker_log::debug("interfaces", "address or routing change, rtnetlink type=%u",
+                                  unsigned(header->nlmsg_type));
+                changed = true;
+                break;
             case NLMSG_OVERRUN:
             case NLMSG_ERROR:
+                worker_log::warn("interfaces", "netlink error or overrun, rescanning topology");
                 changed = true;
                 break;
             default:

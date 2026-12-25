@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <service/networkd/events.hpp>
+#include <service/networkd/worker_log.hpp>
 #include <arpa/inet.h>
 #include <cstring>
 
@@ -106,4 +107,27 @@ TEST(NetworkdEvents, WireRoundTripAndMalformedRequests) {
     std::memset(reply.message, 'x', sizeof(reply.message));
     EXPECT_FALSE(decode_event_response(reply, 123, decoded));
     EXPECT_EQ(decoded.record.message, "reload rejected");
+}
+
+TEST(NetworkdEvents, WorkerDebugQueueIsOptInBoundedAndIndependent) {
+    event_buffer events({1});
+    worker_log log(events);
+    worker_log::debug("nft", "disabled");
+    EXPECT_EQ(log.drain(true), "\n");
+
+    for(unsigned i = 0; i < 80; ++i) {
+        worker_log::debug("nft", "transaction %u\n", i);
+        worker_log::warn("routing", "collision");
+    }
+    const auto batch = log.drain(true);
+    EXPECT_NE(batch.find("dropped 16"), std::string::npos);
+    EXPECT_NE(batch.find("nft\ttransaction 79?\n"), std::string::npos);
+    EXPECT_EQ(log.drain(true), "\n");
+    const auto first = events.read({});
+    EXPECT_EQ(first.record.level, event_level::warning);
+    EXPECT_FALSE(events.read(first.cursor).present);
+
+    worker_log::debug("nft", "discard");
+    EXPECT_EQ(log.drain(false), "\n");
+    EXPECT_EQ(log.drain(true), "\n");
 }
