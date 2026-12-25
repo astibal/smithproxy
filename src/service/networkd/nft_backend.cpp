@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <chrono>
+#include <sstream>
 
 namespace sx::networkd {
 
@@ -59,7 +60,7 @@ std::string nft_backend::execute(const std::string& commands) {
 }
 
 // Replace interception and chain placement atomically without discarding timed sets.
-void nft_backend::configure(configuration config) {
+void nft_backend::configure(configuration config, bool force) {
     if(active_ && active_->table != config.table) {
         throw std::runtime_error("changing network.table requires a restart");
     }
@@ -69,7 +70,7 @@ void nft_backend::configure(configuration config) {
     const auto signature =
         interception_rules(config, priorities, false) + blackhole_rules(config, priorities);
     auto next = std::make_unique<configuration>(config);
-    if(active_ && signature == last_rules_) {
+    if(!force && active_ && signature == last_rules_) {
         active_ = std::move(next);
         return;
     }
@@ -137,6 +138,7 @@ void nft_backend::configure(configuration config) {
         commands += generated.substr(chains);
     }
     execute(commands);
+    ++transactions_;
     active_ = std::move(next);
     last_rules_ = signature;
     // The transaction is already committed. A diagnostic read must not cause
@@ -148,13 +150,55 @@ void nft_backend::configure(configuration config) {
     }
 }
 
+// The comparison baseline is captured after a successful kernel transaction.
+// A generated preview uses today's topology without mutating that baseline.
+std::string nft_backend::inspect(operation op, configuration config) {
+    if(!active_) throw std::runtime_error("firewall inactive");
+    std::ostringstream out;
+
+    if(op == operation_status || op == operation_stats) {
+        out << "Table: inet " << active_->table << " (" << active_->placement << ")\n"
+            << "Applied interfaces:";
+        for(const auto& name : active_->interfaces) out << ' ' << name;
+        out << "\nFirewall transactions: " << transactions_;
+        return out.str();
+    }
+
+    if(op == operation_rules_generated) {
+        config.interfaces = resolve_interfaces(config.interfaces);
+        const auto priorities = choose_priorities(config, execute("list ruleset\n"));
+        return interception_rules(config, priorities, false);
+    }
+
+    const auto command = "list table inet " + active_->table + "\n";
+    if(op == operation_rules_list) {
+        // Use native nft syntax for operators. Restore JSON even on read failure.
+        struct restore_output {
+            nft_ctx* ctx;
+            unsigned flags;
+            ~restore_output() { nft_ctx_output_set_flags(ctx, flags); }
+        } restore{context_, nft_ctx_output_get_flags(context_)};
+        nft_ctx_output_set_flags(context_, NFT_CTX_OUTPUT_HANDLE | NFT_CTX_OUTPUT_NUMERIC_ALL);
+        return execute(command);
+    }
+
+    const auto live = rule_lines(execute(command));
+
+    if(expected_table_.empty()) throw std::runtime_error("no verified firewall snapshot");
+    const auto applied = rule_lines(expected_table_);
+    if(applied == live) return "Interception table: OK";
+    if(op == operation_rules_check) return "Interception table: OUT_OF_SYNC (see rules diff)";
+
+    return rule_diff(applied, live);
+}
+
 // Owner-protected tables should remain identical between our transactions.
 void nft_backend::check() {
     if(!active_ || expected_table_.empty()) {
         throw std::runtime_error("firewall is not ready");
     }
     const auto actual = execute("list table inet " + active_->table + "\n");
-    if(nlohmann::json::parse(actual) != nlohmann::json::parse(expected_table_)) {
+    if(rule_lines(actual) != rule_lines(expected_table_)) {
         throw std::runtime_error("interception rules have drifted");
     }
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "config.hpp"
+#include "protocol.hpp"
 #include "rules.hpp"
 #include <memory>
 #include <string>
@@ -17,7 +18,8 @@ class nft_backend {
     nft_backend& operator=(const nft_backend&) = delete;
 
     // Commit all changes before returning; exceptions leave the previous config active.
-    void configure(configuration config);
+    void configure(configuration config, bool force = false);
+    std::string inspect(operation op, configuration config);
     // Validate the live interception table against the last committed snapshot.
     void check();
     // Return only after kernel acknowledgement. Both directions share one transaction.
@@ -27,6 +29,7 @@ class nft_backend {
     std::string execute(const std::string& commands);
     nft_ctx* context_ = nullptr;
     std::unique_ptr<configuration> active_;
+    std::uint64_t transactions_ = 0;
     std::string last_rules_;
     std::string expected_table_;
 };

@@ -1,5 +1,6 @@
 #pragma once
 #include "config.hpp"
+#include "protocol.hpp"
 #include <functional>
 #include <memory>
 
@@ -16,6 +17,7 @@ class host_network {
     // Commit nftables last; failed preparation rolls back this attempt's changes.
     void configure(const configuration& config, const std::function<void()>& commit);
     // Read-only drift check; never silently overwrites administrator changes.
+    std::string inspect(operation op, const configuration& config) const;
     void check(const configuration& config) const;
 
   private:

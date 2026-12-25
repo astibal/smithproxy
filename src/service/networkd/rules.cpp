@@ -9,6 +9,51 @@
 #include <stdexcept>
 
 namespace sx::networkd {
+// Keep order and expressions intact. Kernel handles and packet counts are volatile.
+std::vector<std::string> rule_lines(const std::string& snapshot) {
+    std::vector<std::string> lines;
+    auto parsed = nlohmann::json::parse(snapshot);
+    for(auto& item : parsed.at("nftables")) {
+        if(item.contains("metainfo")) continue;
+
+        for(auto& object : item) {
+            if(object.is_object()) object.erase("handle");
+        }
+        if(item.contains("rule")) {
+            for(auto& expression : item.at("rule").at("expr")) {
+                if(expression.contains("counter") && expression.at("counter").is_object()) {
+                    auto& counter = expression.at("counter");
+                    counter.erase("packets");
+                    counter.erase("bytes");
+                }
+            }
+        }
+        lines.push_back(item.dump());
+    }
+    return lines;
+}
+
+// A one-line lookahead isolates insertions and deletions in linear time.
+std::string rule_diff(const std::vector<std::string>& applied, const std::vector<std::string>& live) {
+    std::ostringstream out;
+    out << "--- applied\n+++ kernel\n";
+    std::size_t a = 0, b = 0;
+    while(a < applied.size() || b < live.size()) {
+        if(a < applied.size() && b < live.size() && applied[a] == live[b]) {
+            ++a;
+            ++b;
+            continue;
+        }
+        out << "@@ -" << a + 1 << " +" << b + 1 << " @@\n";
+        const bool inserted = a < applied.size() && b + 1 < live.size() && applied[a] == live[b+1];
+        const bool deleted = b < live.size() && a + 1 < applied.size() && applied[a+1] == live[b];
+
+        if(a < applied.size() && !inserted) out << "- " << applied[a++] << '\n';
+        if(b < live.size() && (!deleted || inserted)) out << "+ " << live[b++] << '\n';
+    }
+    return out.str();
+}
+
 namespace {
 // Quote interface names as nftables string literals.
 std::string quote(const std::string& value) {

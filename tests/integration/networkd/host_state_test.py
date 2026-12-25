@@ -4,6 +4,7 @@ from service_validation_test import spawn, request
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,17 @@ def isolated(build):
             status = request(channel, op, *(docs if op == 4 else ()))
             assert (status == 0) == success, (command, status)
             return status
+
+        def report(op):
+            assert request(channel, op) == 0
+            size, = struct.unpack('!I', channel.recv(4))
+            assert 0 < size <= 512 * 1024
+            data = bytearray()
+            while len(data) < size:
+                part = channel.recv(32768)
+                assert part
+                data.extend(part)
+            return data.decode()
 
         def routes(family):
             return run('ip', family, 'route', 'show', 'table', '100', success=False).stdout
@@ -78,6 +90,16 @@ def isolated(build):
                                    ('ipv4/tcp_syn_retries', 3)]:
                 assert int(Path('/proc/sys/net', name).read_text()) == expected
             control('--check')
+            assert 'owned' in report(105)
+            assert 'IPv6 rule priority 29100' in report(106)
+            assert 'possible overlap' in report(107)
+            assert 'conflict' not in report(108)
+            assert 'net/ipv4/ip_forward' in report(109)
+            assert 'Sysctls: OK' in report(110)
+            run('ip', '-4', 'rule', 'add', 'priority', '29100', 'fwmark', '2', 'lookup', '10002')
+            assert '+ conflict:' in report(108)
+            run('ip', '-4', 'rule', 'del', 'priority', '29100', 'fwmark', '2', 'lookup', '10002')
+            assert 'conflict' not in report(108)
             control('--pause')
             rules = run('nft', 'list', 'table', 'inet', 'smithproxy_networkd').stdout
             assert 'socket transparent' in rules and 'tproxy to' not in rules
@@ -86,6 +108,8 @@ def isolated(build):
             control('--resume')
             # Removing a prerequisite is detectable; reload repairs only the missing entry.
             run('ip', '-6', 'route', 'del', 'local', 'default', 'dev', 'lo', 'table', '100')
+            assert '- missing: IPv6 route' in report(108)
+            assert not routes('-6')
             assert control('--check', success=False) != 0
             control('--reload')
             control('--check')

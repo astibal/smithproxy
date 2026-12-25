@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <memory>
 #include <vector>
@@ -45,7 +46,7 @@ struct descriptor {
 };
 
 // Coalesce bursts of topology notifications, with a periodic recovery rescan.
-void refresh_topology(topology_monitor& monitor, short events, nft_backend& firewall,
+bool refresh_topology(topology_monitor& monitor, short events, nft_backend& firewall,
                       const configuration& configured, bool& topology_pending,
                       clock::time_point& refresh_at, event_buffer& event_log) {
     if(events & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -64,10 +65,12 @@ void refresh_topology(topology_monitor& monitor, short events, nft_backend& fire
         }
         topology_pending = false;
         refresh_at = clock::now() + std::chrono::seconds(30);
+        return true;
     }
+    return false;
 }
 
-void check_health(const control_actions& actions, std::string& previous_health,
+bool check_health(const control_actions& actions, std::string& previous_health,
                   clock::time_point& health_at, event_buffer& event_log) {
     if(clock::now() >= health_at) {
         std::string health;
@@ -85,7 +88,9 @@ void check_health(const control_actions& actions, std::string& previous_health,
             previous_health = std::move(health);
         }
         health_at = clock::now() + std::chrono::seconds(30);
+        return true;
     }
+    return false;
 }
 
 // Allocate network resources only after an enabled document has passed validation.
@@ -98,8 +103,36 @@ struct active_network {
     bool topology_pending = false;
     clock::time_point refresh_at = clock::now() + std::chrono::seconds(30);
 
-    void apply(configuration next) {
-        routing.configure(next, [&] { firewall.configure(next); });
+    std::string health;
+    bool checked = false;
+    std::uint64_t refreshes = 0, health_checks = 0;
+
+    // Report the last health sample. Status never forces a kernel dump.
+    std::string inspect(operation op) {
+        if(op >= operation_routing_list && op <= operation_sysctl_check) {
+            return routing.inspect(op, current);
+        }
+        if(op == operation_stats) {
+            return firewall.inspect(op, current) + "\nTopology refreshes: " + std::to_string(refreshes) +
+                   "\nHealth checks: " + std::to_string(health_checks);
+        }
+        if(op != operation_status) return firewall.inspect(op, current);
+
+        std::ostringstream out;
+        out << "PID: " << getpid() << "\nHealth: " << (!checked ? "UNKNOWN" : health.empty() ? "OK" : health)
+            << "\nMonitoring interfaces: rtnetlink (200 ms debounce, 30 s rescan)"
+            << "\nRouting: " << (current.tproxy && current.manage_routing ? "managed" : "unmanaged")
+            << " priority=" << current.routing_priority << " table=" << current.routing_table
+            << " mark=0x" << std::hex << current.mark << "/0x" << current.mask
+            << "\nConfigured interfaces:";
+        for(const auto& name : current.interfaces) out << ' ' << name;
+        out << '\n' << firewall.inspect(op, current);
+        return out.str();
+    }
+
+    void apply(configuration next, bool force = false) {
+        routing.configure(next, [&] { firewall.configure(next, force); });
+        checked = false;
         current = std::move(next);
     }
 };
@@ -143,7 +176,7 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
     }
 
     config_documents docs;
-    if(operation == operation_reload) {
+    if(operation == operation_reload || operation == operation_reload_paused) {
         docs.main = channel::receive_document(fd);
         docs.network = channel::receive_document(fd);
     }
@@ -160,7 +193,9 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
             throw std::runtime_error("invalid listener projection");
         }
 
-        configure(active, parse_config_files(docs));
+        auto next = parse_config_files(docs);
+        next.paused = operation == operation_reload_paused;
+        configure(active, std::move(next));
         events.append(event_level::info, active ? "network applied" : "network disabled");
     };
     actions.check = [&] {
@@ -178,9 +213,26 @@ bool dispatch(int fd, std::unique_ptr<active_network>& active, event_buffer& eve
         require_active().firewall.blackhole(flow, ttl);
     };
 
+    std::string report;
+    actions.diagnose = [&](sx::networkd::operation op) {
+        auto& state = require_active();
+
+        if(op == operation_rebuild) {
+            state.apply(state.current, true);
+            return;
+        }
+
+        report = state.inspect(op);
+        if(report.empty()) report = "No entries";
+        if(report.size() > diagnostic_limit) throw std::invalid_argument("network report exceeds 512 KiB");
+    };
+
     const auto response = handle_request(request, actions);
     if(ntohs(response.status) != status_ok) events.append(event_level::error, response.message);
     reply(fd, response);
+    if(diagnostic_request(operation) && ntohs(response.status) == status_ok) {
+        channel::send_document(fd, report);
+    }
     return true;
 }
 
@@ -207,7 +259,6 @@ void run(int fd) {
     }
     event_buffer events(generation);
     std::unique_ptr<active_network> active;
-    std::string health;
     auto health_at = clock::now() + std::chrono::seconds(30);
     control_actions checks;
     checks.check = [&] {
@@ -226,9 +277,15 @@ void run(int fd) {
         if(disconnected || fds[1].revents) break;
 
         if(active) {
-            refresh_topology(active->monitor, fds[2].revents, active->firewall, active->current,
-                             active->topology_pending, active->refresh_at, events);
-            check_health(checks, health, health_at, events);
+            const bool refreshed = refresh_topology(active->monitor, fds[2].revents, active->firewall,
+                active->current, active->topology_pending, active->refresh_at, events);
+            if(refreshed) ++active->refreshes;
+
+            if(!active->checked) health_at = clock::now();
+            if(check_health(checks, active->health, health_at, events)) {
+                ++active->health_checks;
+                active->checked = true;
+            }
         }
         if((fds[0].revents & POLLIN) && !dispatch(fd, active, events)) break;
     }

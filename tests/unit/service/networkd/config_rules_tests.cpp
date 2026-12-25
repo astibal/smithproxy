@@ -108,3 +108,19 @@ TEST(NetworkdRules, TunnelPrefixCanCoexistWithExplicitInterfaces) {
     EXPECT_ANY_THROW(parse_config(R"(settings={};network={interfaces=["ut+1"];};)"));
     EXPECT_ANY_THROW(parse_config(R"(settings={};network={interfaces=["eth0","+"];};)"));
 }
+
+TEST(NetworkdDiagnostics, IgnoreHandlesAndCountersButPreserveActions) {
+    const auto a = rule_lines(R"({"nftables":[{"metainfo":{}},{"rule":{"handle":9,"expr":[{"counter":{"packets":1,"bytes":42}},{"accept":null}]}}]})");
+    const auto b = rule_lines(R"({"nftables":[{"rule":{"handle":3,"expr":[{"counter":{"packets":3,"bytes":99}},{"accept":null}]}}]})");
+    EXPECT_EQ(a, b);
+    ASSERT_EQ(a.size(), 1u);
+    EXPECT_NE(a.front().find("accept"), std::string::npos);
+}
+
+TEST(NetworkdDiagnostics, ShowMissingExtraAndReorderedRules) {
+    const auto diff = rule_diff({"first", "missing", "last"}, {"first", "last", "extra"});
+    EXPECT_NE(diff.find("- missing"), std::string::npos);
+    EXPECT_NE(diff.find("+ extra"), std::string::npos);
+    EXPECT_EQ(diff.find("- last"), std::string::npos);
+    EXPECT_NE(rule_diff({"one", "two"}, {"two", "one"}).find("+ two"), std::string::npos);
+}

@@ -16,6 +16,10 @@ struct tuple {
     unsigned destination_port = 0;
 };
 
+// Normalize live nft JSON and compare chain/rule order with the applied snapshot.
+std::vector<std::string> rule_lines(const std::string& snapshot);
+std::string rule_diff(const std::vector<std::string>& applied, const std::vector<std::string>& live);
+
 // Choose hook priorities relative to existing chains in an nftables JSON snapshot.
 priorities choose_priorities(const configuration&, const std::string& ruleset_json);
 

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
+#include <arpa/inet.h>
 #include <stdexcept>
 #include <system_error>
 #include <vector>
@@ -490,6 +492,107 @@ void host_network::configure(const configuration& config, const std::function<vo
         }
     }
     state_->active = std::move(next);
+}
+
+namespace {
+// Print enough identity to find a conflicting entry with ip rule / ip route.
+std::string describe_route(const message& item, bool rule) {
+    std::ostringstream out;
+    out << (item.at(NLMSG_HDRLEN) == AF_INET ? "IPv4 " : "IPv6 ");
+    if(rule) {
+        const auto& header = *reinterpret_cast<const fib_rule_hdr*>(item.data() + NLMSG_HDRLEN);
+        const auto table = value<fib_rule_hdr>(item, FRA_TABLE, header.table);
+        out << "rule priority " << value<fib_rule_hdr>(item, FRA_PRIORITY)
+            << " fwmark 0x" << std::hex << value<fib_rule_hdr>(item, FRA_FWMARK)
+            << "/0x" << value<fib_rule_hdr>(item, FRA_FWMASK, UINT32_MAX)
+            << std::dec << " lookup " << table;
+    } else {
+        const auto& route = *reinterpret_cast<const rtmsg*>(item.data() + NLMSG_HDRLEN);
+        char address[INET6_ADDRSTRLEN]{};
+        for(const auto& [type, bytes] : attributes<rtmsg>(item)) {
+            const std::size_t width = route.rtm_family == AF_INET ? 4 : 16;
+            if(type == RTA_DST && bytes.size() == width)
+                inet_ntop(route.rtm_family, bytes.data(), address, sizeof(address));
+        }
+        out << "route table " << value<rtmsg>(item, RTA_TABLE, route.rtm_table)
+            << " " << (route.rtm_type == RTN_LOCAL ? "local " : "")
+            << (address[0] ? address : "default") << "/" << unsigned(route.rtm_dst_len)
+            << " ifindex " << value<rtmsg>(item, RTA_OIF);
+    }
+    return out.str();
+}
+
+// Only compare mark selectors. Other selectors can make an overlap harmless.
+bool overlapping_mark(const message& record, const configuration& config) {
+    const auto mask = value<fib_rule_hdr>(record, FRA_FWMASK, UINT32_MAX);
+    const auto mark = value<fib_rule_hdr>(record, FRA_FWMARK);
+    bool marked = false;
+    for(const auto& field : attributes<fib_rule_hdr>(record)) {
+        if(field.first == FRA_FWMARK || field.first == FRA_FWMASK) marked = true;
+    }
+    return marked && ((mark ^ config.mark) & mask & config.mask) == 0;
+}
+} // namespace
+
+// Compare one kernel dump per family and object type; never claim or repair it.
+std::string host_network::inspect(operation op, const configuration& config) const {
+    std::ostringstream out;
+    if(op == operation_sysctl_list || op == operation_sysctl_check) {
+        if(!config.tproxy || !config.manage_sysctls) return "Sysctls: unmanaged";
+        for(const auto& [name, expected] : desired_sysctls(config)) {
+            const int live = read_sysctl(name);
+            if(live != expected || op == operation_sysctl_list) {
+                out << name << " expected=" << expected << " actual=" << live
+                    << (live == expected ? " OK\n" : " MISMATCH\n");
+            }
+        }
+        return out.str().empty() ? "Sysctls: OK" : out.str();
+    }
+
+    if(!config.tproxy || !config.manage_routing) return "Routing: unmanaged";
+    for(const auto& wanted : desired_routes(config)) {
+        const auto* header = reinterpret_cast<const nlmsghdr*>(wanted.data());
+        const bool rule = header->nlmsg_type == RTM_NEWRULE;
+        if(op == operation_routing_generated) {
+            out << describe_route(wanted, rule) << '\n';
+            continue;
+        }
+
+        rtmsg route_query{};
+        fib_rule_hdr rule_query{};
+        rule_query.family = route_query.rtm_family = wanted[NLMSG_HDRLEN];
+        const auto records = exchange(rule ? request(RTM_GETRULE, NLM_F_DUMP, rule_query)
+                                           : request(RTM_GETROUTE, NLM_F_DUMP, route_query));
+        bool found = false;
+        for(const auto& item : records) {
+            if(item.size() < NLMSG_LENGTH(sizeof(rtmsg))) throw std::runtime_error("short routing record");
+            if(rule) {
+                const auto priority = value<fib_rule_hdr>(item, FRA_PRIORITY);
+                if(priority != static_cast<unsigned>(config.routing_priority)) {
+                    if(overlapping_mark(item, config)) out << "possible overlap: " << describe_route(item, true) << '\n';
+                    continue;
+                }
+            } else {
+                const auto& route = *reinterpret_cast<const rtmsg*>(item.data() + NLMSG_HDRLEN);
+                const auto table = value<rtmsg>(item, RTA_TABLE, route.rtm_table);
+                if(table != static_cast<unsigned>(config.routing_table)) continue;
+            }
+
+            const bool matches = rule ? same_rule(item, wanted) : same_route(item, wanted);
+            if(found || !matches) {
+                out << "+ conflict: " << describe_route(item, rule) << '\n';
+                continue;
+            }
+            found = true;
+            if(op == operation_routing_list) {
+                const auto& owned = state_->owned;
+                const bool ours = std::find(owned.begin(), owned.end(), wanted) != owned.end();
+                out << describe_route(item, rule) << (ours ? " owned\n" : " shared\n");
+            }
+        }
+        if(!found) out << "- missing: " << describe_route(wanted, rule) << '\n';
+    }
+    return out.str().empty() ? "Routing: OK" : out.str();
 }
 
 // Report drift without recreating state or changing shared host settings.
