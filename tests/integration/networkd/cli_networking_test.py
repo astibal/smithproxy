@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the shared configuration CLI and event collection with real isolated processes."""
+import json
 import os
 from pathlib import Path
 import re
@@ -86,15 +87,21 @@ def main():
 
         def children(parent):
             for path in Path(f'/proc/{parent}/task').glob('*/children'):
-                yield from path.read_text().split()
+                try:
+                    yield from path.read_text().split()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # The task exited while enumerating /proc.
 
         def child_pid():
             for pid in children(process.pid):
-                if Path(f'/proc/{pid}/comm').read_text().strip() != 'sx_priv_broker':
-                    continue
-                for child in children(pid):
-                    if Path(f'/proc/{child}/exe').resolve() == build / 'smithproxy-networkd':
-                        return int(child)
+                try:
+                    if Path(f'/proc/{pid}/comm').read_text().strip() != 'sx_priv_broker':
+                        continue
+                    for child in children(pid):
+                        if Path(f'/proc/{child}/exe').resolve() == build / 'smithproxy-networkd':
+                            return int(child)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # Broker or worker exited during discovery.
             return None
 
         def logged(needle):
@@ -145,6 +152,15 @@ def main():
                         before = archive.read_bytes()
                         def diag(action, expected):
                             require(cli.command_ok('diag network ' + action), expected)
+
+                        # Compare the reported mode with kernel state in this fresh namespace.
+                        table = 'smithproxy_networkd_blackhole'
+                        listing = subprocess.check_output(['nft', '-j', 'list', 'table', 'inet', table])
+                        flags = next(item['table'].get('flags', []) for item in json.loads(listing)['nftables']
+                                     if 'table' in item)
+                        mode = 'owner,persist' if 'persist' in flags else 'ordinary (compatibility)'
+                        diag('stats', 'Blackhole table: ' + mode)
+                        print('PASS blackhole ownership mode:', mode, flush=True)
 
                         cli.command_ok('debug level 8')
                         cli.command_ok('debug term 8')

@@ -4,11 +4,55 @@
 #include <nlohmann/json.hpp>
 #include <arpa/inet.h>
 #include <array>
+#include <algorithm>
 #include <sstream>
+#include <iomanip>
 #include <set>
 #include <stdexcept>
 
 namespace sx::networkd {
+// Parse the table-level lines emitted by nft itself. Nested chain/set contents
+// are intentionally ignored. JSON chain and rule decoding remains unchanged.
+std::string table_metadata(const std::string& snapshot) {
+    nlohmann::json tables = nlohmann::json::array();
+    nlohmann::json* current = nullptr;
+    std::istringstream input(snapshot);
+    std::string line;
+
+    while(std::getline(input, line)) {
+        if(line.rfind("table ", 0) == 0) {
+            std::istringstream header(line);
+            std::string keyword, family, name;
+            header >> keyword >> family >> std::quoted(name);
+
+            if(!header || name.empty()) {
+                throw std::runtime_error("invalid native nft table header");
+            }
+            tables.push_back({{"table", {{"family", family}, {"name", name}}}});
+            current = &tables.back().at("table");
+        } else if(line == "}") {
+            current = nullptr;
+        } else if(current && line.rfind("\tcomment ", 0) == 0) {
+            std::istringstream comment(line.substr(9));
+            std::string value;
+            comment >> std::quoted(value);
+
+            if(!comment) throw std::runtime_error("invalid native nft table comment");
+            (*current)["comment"] = value;
+        } else if(current && line.rfind("\tflags ", 0) == 0) {
+            auto flags = line.substr(7);
+            std::replace_if(flags.begin(), flags.end(),
+                            [](char c) { return c == ',' || c == ';'; }, ' ');
+            std::istringstream values(flags);
+            std::string flag;
+            (*current)["flags"] = nlohmann::json::array();
+
+            while(values >> flag) (*current)["flags"].push_back(flag);
+        }
+    }
+    return nlohmann::json{{"nftables", tables}}.dump();
+}
+
 // Keep order and expressions intact. Kernel handles and packet counts are volatile.
 std::vector<std::string> rule_lines(const std::string& snapshot) {
     std::vector<std::string> lines;
@@ -278,11 +322,14 @@ std::string interception_rules(const configuration& config, const priorities& ho
 
 // Create persistent timeout sets and bidirectional drop lookups at every hook.
 std::string blackhole_rules(const configuration& config, const priorities& hook_priorities,
-                            const std::string& chain_suffix) {
+                            bool owned, const std::string& chain_suffix) {
     const std::string table = config.table + "_blackhole";
     std::ostringstream commands;
-    commands << "create table inet " << table
-             << " { flags owner, persist; comment \"smithproxy-networkd blackhole v1\"; }\n";
+    commands << "create table inet " << table << " { ";
+    if(owned) {
+        commands << "flags owner, persist; ";
+    }
+    commands << "comment \"smithproxy-networkd blackhole v1\"; }\n";
     for(int family : {4, 6}) {
         commands << "add set inet " << table << " blocked" << family << " { type inet_proto . ipv"
                  << family << "_addr . inet_service . ipv" << family

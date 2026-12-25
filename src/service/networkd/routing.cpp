@@ -4,7 +4,6 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <poll.h>
@@ -12,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -236,12 +236,19 @@ bool same_route(const message& actual, const message& wanted) {
 constexpr std::uint8_t networkd_protocol = 243;
 
 std::string marker(const message& item) {
-    struct stat identity{};
-    if(::stat("/proc/self/ns/net", &identity) != 0) {
-        throw std::system_error(errno, std::generic_category(), "network namespace identity");
+    // The procfs link contains the namespace inode. Reading it avoids following
+    // the link to a disconnected nsfs path under AppArmor.
+    const auto identity = std::filesystem::read_symlink("/proc/self/ns/net").string();
+    const bool namespace_link = identity.size() > 6 && identity.compare(0, 5, "net:[") == 0 &&
+                                identity.back() == ']';
+    if(!namespace_link) {
+        throw std::runtime_error("invalid network namespace link");
     }
-
-    auto path = "/run/smithproxy-networkd-" + std::to_string(identity.st_ino) + "-";
+    const auto inode = identity.substr(5, identity.size() - 6);
+    if(inode.empty() || inode.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::runtime_error("invalid network namespace inode");
+    }
+    auto path = "/run/smithproxy-networkd-" + inode + "-";
     // The request is generated locally and includes the family and all selectors.
     constexpr char hex[] = "0123456789abcdef";
     for(auto byte : item) {

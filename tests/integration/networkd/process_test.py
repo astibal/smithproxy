@@ -67,6 +67,9 @@ try:
     else:
         raise AssertionError('topology change did not regenerate interception rules')
 
+    # The peer is a capture endpoint, never a router back into wire0.
+    subprocess.run(['sysctl', '-q', '-w', 'net.ipv4.conf.wire1.forwarding=0'], check=True)
+
     capture = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
     capture.bind(('wire1', 0))
     capture.settimeout(0.2)

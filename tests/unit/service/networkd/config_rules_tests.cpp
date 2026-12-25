@@ -11,6 +11,21 @@ std::string render(const configuration& config) {
 }
 } // namespace
 
+TEST(NetworkdRules, NativeTableMetadataPreservesOwnershipAndIgnoresNestedFields) {
+    const auto metadata = table_metadata(
+        "table inet example {\n\tflags owner, persist;\n"
+        "\tcomment \"smithproxy-networkd blackhole v1\"\n"
+        "\tchain output {\n\t\tcomment \"unrelated\"\n\t}\n}\n"
+        "table ip \"name with spaces\" {\n\tchain input {\n\t\tflags offload;\n\t}\n}\n");
+    EXPECT_NE(metadata.find("\"flags\":[\"owner\",\"persist\"]"), std::string::npos);
+    EXPECT_NE(metadata.find("smithproxy-networkd blackhole v1"), std::string::npos);
+    EXPECT_NE(metadata.find("name with spaces"), std::string::npos);
+    EXPECT_EQ(metadata.find("unrelated"), std::string::npos);
+    EXPECT_EQ(metadata.find("offload"), std::string::npos);
+    EXPECT_EQ(table_metadata("\n"), "{\"nftables\":[]}");
+    EXPECT_THROW(table_metadata("table inet "), std::runtime_error);
+}
+
 TEST(NetworkdConfiguration, RedirectDnsFollowsActualProxyOffset) {
     const auto config = parse_config("settings={udp_port=18053;};network={};");
     EXPECT_EQ(config.redirect_dns_port, 19026);
