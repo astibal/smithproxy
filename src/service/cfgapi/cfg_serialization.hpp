@@ -6,8 +6,45 @@
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <stdexcept>
 
 namespace cfgapi_detail {
+
+// Copy libconfig values recursively; no opaque field is discarded by an edit.
+inline void copy_value(const libconfig::Setting& source, libconfig::Setting& target, int index = -1) {
+    using S = libconfig::Setting;
+    switch(source.getType()) {
+    case S::TypeInt:
+        target = static_cast<int>(source);
+        break;
+    case S::TypeInt64:
+        target = static_cast<long long>(source);
+        break;
+    case S::TypeFloat:
+        target = static_cast<double>(source);
+        break;
+    case S::TypeBoolean:
+        target = static_cast<bool>(source);
+        break;
+    case S::TypeString:
+        target = static_cast<const char*>(source);
+        break;
+    case S::TypeGroup:
+    case S::TypeArray:
+    case S::TypeList:
+        for(int i = 0; i < source.getLength(); ++i) {
+            if(index >= 0 && i != index) continue;
+
+            const auto& child = source[i];
+            auto& added = source.isGroup() ? target.add(child.getName(), child.getType())
+                                           : target.add(child.getType());
+            copy_value(child, added);
+        }
+        break;
+    default:
+        throw std::invalid_argument("unsupported network value");
+    }
+}
 
 // Copy a boolean setting while rejecting accidental type changes.
 inline bool copy_bool(const libconfig::Setting& source,

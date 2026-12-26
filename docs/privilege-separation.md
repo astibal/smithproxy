@@ -27,10 +27,12 @@ create the privileged helpers.
 
 The privileged socket helper accepts only its fixed socket operations
 (`socket`, `setsockopt`, `bind` and `listen`) and receives descriptors over a
-private Unix socket pair. The file helper is restricted to the selected config
-and PID paths and implements config read/write/backup and PID operations. It is
-not a general filesystem service. Neither helper executes commands or accepts a
-network listener.
+private Unix socket pair. The priv broker (process name `sx_priv_broker`, logger
+`sys.priv_broker`) owns operations on the selected configuration and PID paths.
+It also starts and reaps a single NetworkD process. The start and stop opcodes
+accept no payload and no caller-provided descriptor. Only the fixed sibling
+`smithproxy-networkd --broker` can run. Core receives a private socket via
+`SCM_RIGHTS` and sends the configuration directly to NetworkD.
 
 Communication brokers keep integration traffic out of the core namespace:
 

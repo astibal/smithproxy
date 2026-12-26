@@ -135,6 +135,35 @@ void CfgValueHelp::init() {
     .help_quick("enter <value>");
 
 
+    // NetworkD shares the configuration editor but stores its own document.
+    // These descriptions also supply value completion to the CLI.
+    add("network", "NetworkD traffic interception and host routing");
+    for(const char* key : {"enabled", "tcp_all", "udp_all", "ipv6_udp", "redirect_exempt_lan",
+                          "manage_routing", "manage_sysctls", "forwarding", "nonlocal_bind", "tcp_low_latency"}) {
+        add(std::string("network.") + key, "Enable or disable " + std::string(key))
+            .help_quick("<bool>: true or false")
+            .suggestion_generator(CfgValue::SUGGESTION_BOOL)
+            .value_filter(CfgValue::VALUE_BOOL);
+    }
+    for(const char* key : {"tcp_ports", "tls_ports", "udp_ports", "dtls_ports", "drop_udp_ports"}) {
+        add(std::string("network.") + key, "Destination port list for " + std::string(key))
+            .help_quick("<ports>: comma-separated ports; toggle adds or removes ports")
+            .may_be_empty(true)
+            .value_filter(VALUE_UINT_RANGE<1, 65535>);
+    }
+    add("network.interfaces", "Interface names or prefixes; * selects eligible interfaces, + follows routes")
+        .help_quick("<names>: interface names, ut+, * or +").may_be_empty(true);
+    add("network.placement", "Place interception before or after foreign firewall chains")
+        .help_quick("before | after")
+        .suggestion_generator([](auto const&, auto const&) { return std::vector<std::string>{"before", "after"}; });
+    for(const char* key : {"redirect_tcp_port", "redirect_tls_port", "redirect_dns_port", "tcp_syn_retries",
+                          "blackhole_max_ttl_ms", "mark", "mask", "routing_table", "routing_priority"}) {
+        add(std::string("network.") + key, "NetworkD " + std::string(key))
+            .help_quick("<integer>: validated against the NetworkD configuration");
+    }
+    add("network.redirect_exempt_uids", "User IDs exempt from local-output redirects")
+        .help_quick("<uids>: comma-separated numeric user IDs").may_be_empty(true);
+
     add("settings.certs_ctlog", "file containing certificate transparency log list")
             .help_quick("<string>: local CT log-list file; empty disables CT validation")
             .may_be_empty(true);

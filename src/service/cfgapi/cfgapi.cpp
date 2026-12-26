@@ -2,6 +2,8 @@
 
 #include <proxy/master_policy.hpp>
 #include <service/interface_roles.hpp>
+#include <service/networkd/client.hpp>
+#include <service/networkd/editor.hpp>
 #include <proxy/proxymaker.hpp>
 /*
     Smithproxy- transparent proxy with SSL inspection capabilities.
@@ -66,7 +68,7 @@
 #include <service/cfgapi/cfg_serialization.hpp>
 #include <service/cfgapi/tls_ca_config.hpp>
 #include <service/cfgapi/cfgvalue.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cfgapi/profile_runtime_options.hpp>
 #include <log/logger.hpp>
@@ -188,7 +190,7 @@ bool CfgFactory::ArchiveStorage::publish(
     // One privileged operation binds the recovery and replacement writes to
     // the exact archive from which prepare() derived this candidate.
     if(!prepared.previous ||
-       sx::privsep::files::config_install(
+       sx::priv_broker::config_install(
            owner_.config_file, *prepared.previous, prepared.replacement) != 0) {
         owner_.log.err("native configuration archive publication failed");
         return false;
@@ -569,10 +571,15 @@ bool CfgFactory::cfgapi_init(sx::cfg::CfgArchive source) {
         if(source.is_cftar()) {
             content = source.main_config();
         }
-        else if(sx::privsep::files::config_read(source.path(), content) != 0) {
+        else if(sx::priv_broker::config_read(source.path(), content) != 0) {
             throw FileIOException();
         }
         cfgapi.readString(content);
+        if(source.is_cftar() && source.archive().contains("network.cfg")) {
+            const auto& document = source.archive().at("network.cfg").data;
+            sx::networkd::parse_config_files({content, document});
+            sx::networkd::mount_network(cfgapi, document);
+        }
     }
     catch(const FileIOException &fioex)
     {
@@ -583,6 +590,11 @@ bool CfgFactory::cfgapi_init(sx::cfg::CfgArchive source) {
     {
         _err("Parse error in %s at %s:%d - %s", source.path().c_str(),
              pex.getFile(), pex.getLine(), pex.getError());
+        return false;
+    }
+
+    catch(const std::exception& error) {
+        _err("Cannot load configuration from %s: %s", source.path().c_str(), error.what());
         return false;
     }
 
@@ -614,7 +626,7 @@ sx::cfg::CfgArchive CfgFactory::reload_source() {
     sx::cfg::CfgArchive::Paths paths;
     if (native) {
         std::string bytes;
-        if (sx::privsep::files::config_read(path, bytes) != 0) {
+        if (sx::priv_broker::config_read(path, bytes) != 0) {
             throw sx::cfg::CfgTarError("cannot read native configuration source");
         }
         return sx::cfg::CfgArchive::read_archive(sx::cfg::smithproxy_schema(), std::move(path), bytes);
@@ -721,7 +733,7 @@ std::string CfgFactory::previous_archive_payload() {
     }
 
     std::string payload;
-    if (sx::privsep::files::config_backup_read(config_file, "previous", payload) != 0) {
+    if (sx::priv_broker::config_backup_read(config_file, "previous", payload) != 0) {
         const int error = errno;
         throw sx::cfg::CfgTarError(
             "cannot read previous configuration archive: " +
@@ -819,6 +831,7 @@ void CfgFactory::configure_archive_monitor_locked() {
 }
 
 void CfgFactory::start_archive_monitor() {
+    if(networkd_events_id_) networkd_events_service_.start();
     std::scoped_lock<std::recursive_mutex> guard(CfgFactory::lock());
     if(archive_monitor_) {
         archive_monitor_service_.start();
@@ -1532,11 +1545,11 @@ bool CfgFactory::backup_before_upgrade(
             // Preserve every native resource, not only smithproxy.cfg.
             content = archive_storage_.current();
         }
-        else if(sx::privsep::files::config_read(config_file, content) != 0) {
+        else if(sx::priv_broker::config_read(config_file, content) != 0) {
             throw FileIOException();
         }
 
-        if(sx::privsep::files::config_backup(
+        if(sx::priv_broker::config_backup(
                config_file, previous_version, content) != 0) {
             throw FileIOException();
         }
@@ -6263,67 +6276,7 @@ bool CfgFactory::new_policy (Setting &ex, const std::string &name) const {
 
 // libconfig API is lacking cloning facility despite it's really trivial to implement:
 void CfgFactory::cfg_clone_setting(Setting& dst, Setting& orig, int index ) {
-
-
-    std::string orig_name;
-    if(orig.getName()) {
-        orig_name = orig.getName();
-    }
-
-    //cli_print(debug_cli, "clone start: name: %s, len: %d", orig_name.c_str(), orig.getLength());
-
-    for (unsigned int i = 0; i < (unsigned int) orig.getLength(); i++) {
-
-        if( index >= 0 && index != (int)i) {
-            continue;
-        }
-
-        Setting &cur_object = orig[(int)i];
-
-
-        Setting::Type type = cur_object.getType();
-
-        std::string name;
-        if(cur_object.getName()) {
-            name = cur_object.getName();
-        }
-
-
-        Setting& new_setting =  name.empty() ? dst.add(type) : dst.add(name.c_str(), type);
-
-        if(cur_object.isScalar()) {
-            switch(type) {
-                case Setting::TypeInt:
-                    new_setting = (int)cur_object;
-                    break;
-
-                case Setting::TypeInt64:
-                    new_setting = (long long int)cur_object;
-
-                    break;
-
-                case Setting::TypeString:
-                    new_setting = (const char*)cur_object;
-                    break;
-
-                case Setting::TypeFloat:
-                    new_setting = (float)cur_object;
-                    break;
-
-                case Setting::TypeBoolean:
-                    new_setting = (bool)cur_object;
-                    break;
-
-                default:
-                    // well, that sucks. Unknown type and no way to convert or report
-                    break;
-            }
-        }
-        else {
-            // index is always here -1, we don't filter sub-items
-            cfg_clone_setting(new_setting, cur_object, -1 /*, debug_cli */ );
-        }
-    }
+    cfgapi_detail::copy_value(orig, dst, index);
 }
 
 int CfgFactory::cfg_write(Config& cfg, FILE* where, unsigned long iobufsz) {
@@ -7491,7 +7444,8 @@ int CfgFactory::save_captures(Config& ex) const {
     return 1;
 }
 
-bool CfgFactory::save_config() const {
+bool CfgFactory::save_config(std::string* application_status) const {
+    if(application_status) application_status->clear();
 
     std::scoped_lock<std::recursive_mutex> l_(CfgFactory::lock());
 
@@ -7623,12 +7577,28 @@ bool CfgFactory::save_config() const {
         // untouched and UpdateBoard continues to report an unsaved revision.
         if(archive_storage_.available()) {
             auto prepared = archive_storage_.prepare_main(std::move(content));
+            const auto network = prepare_network_document(CfgFactory::cfg_obj());
+            if(!network.empty()) {
+                auto archive = sx::cfg::CfgTar::read(prepared.replacement);
+                archive.replace("network.cfg", network);
+                sx::cfg::CfgManifest::validate(sx::cfg::smithproxy_schema(), archive);
+                prepared.replacement = archive.write();
+            }
             if(!archive_storage_.publish(prepared)) throw FileIOException();
         }
-        else if(sx::privsep::files::config_write(config_file, content) != 0) {
+        else if(sx::priv_broker::config_write(config_file, content) != 0) {
             throw FileIOException();
         }
         log.event(NOT, "Configuration saved");
+
+        // Queue only the committed generation. No socket wait under the writer lock.
+        if(networkd_events_collector_) {
+            networkd_events_collector_->submit(networkd_documents());
+
+            if(application_status && cfgapi.exists("network")) {
+                *application_status = "saved; NetworkD configuration queued";
+            }
+        }
 
         return true;
     }
@@ -7647,12 +7617,14 @@ std::optional<std::string> CfgFactory::snapshot() const {
 
 bool CfgFactory::replace_config(std::string const& snapshot) {
     using namespace libconfig;
+    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
 
     // Parse before touching the running object. Candidate validation already
     // does this, but direct snapshot application remains safe on its own.
     try {
         Config verification;
         verification.readString(snapshot);
+        prepare_network_document(verification);
     }
     catch(ParseException const& error) {
         _err("cannot apply configuration snapshot at line %d: %s",
@@ -7660,7 +7632,6 @@ bool CfgFactory::replace_config(std::string const& snapshot) {
         return false;
     }
 
-    std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
     try {
         // readString replaces the previous settings, including on older libconfig.
         cfgapi.readString(snapshot);

@@ -90,7 +90,7 @@
 #include <service/cfgapi/cfgapi.hpp>
 #include <service/cfgapi/cfg_paths.hpp>
 #include <service/daemon.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <service/network_context.hpp>
 #include <service/gre_broker.hpp>
 #include <service/cli/cli_broker.hpp>
@@ -364,28 +364,28 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             string_error().c_str());
     }
 
-    if(sx::privsep::files::start_local_helper({config_file, daemon.pid_file}) != 0) {
-        _fat("cannot start privileged file helper: %s", string_error().c_str());
+    if(sx::priv_broker::start_local_broker({config_file, daemon.pid_file}) != 0) {
+        _fat("cannot start priv broker: %s", string_error().c_str());
         return -1;
     }
 
     if(socle::privsep::start_local_helper() != 0) {
         _fat("cannot start privileged socket helper: %s", string_error().c_str());
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
     if(comm_webhook && sx::comm::webhook::configure_transport(*comm_webhook) != 0) {
         _fat("cannot initialize webhook transport: %s", string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
     if(comm_sift && sx::comm::sift::configure_transport(*comm_sift) != 0) {
         _fat("cannot initialize Sift transport: %s", string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
@@ -394,7 +394,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
     if(cli_result != 0) {
         _fat("cannot initialize CLI broker (code=%d): %s", cli_result, string_error().c_str());
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
@@ -419,7 +419,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             _fat("cannot initialize API broker: %s", string_error().c_str());
             sx::comm::cli::stop_broker();
             socle::privsep::stop_local_helper();
-            sx::privsep::files::stop_local_helper();
+            sx::priv_broker::stop_local_broker();
             return -1;
         }
     }
@@ -439,7 +439,7 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
             sx::comm::api::stop_broker();
             sx::comm::cli::stop_broker();
             socle::privsep::stop_local_helper();
-            sx::privsep::files::stop_local_helper();
+            sx::priv_broker::stop_local_broker();
             return -1;
         }
         // The initial config load predates helper startup; replace the
@@ -452,19 +452,25 @@ int prepare_privilege_separation(DaemonFactory& daemon, const std::string& confi
         sx::comm::api::stop_broker();
         sx::comm::cli::stop_broker();
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         return -1;
     }
 
-    if(run_as && drop_process_identity(*run_as) != 0) {
+    const bool network_ready = CfgFactory::get()->start_networkd();
+    if(!network_ready || (run_as && drop_process_identity(*run_as) != 0)) {
         const int saved_errno = errno;
-        _fat("cannot drop Smithproxy core identity: %s", string_error(saved_errno).c_str());
+        CfgFactory::get()->stop_networkd();
+        if(network_ready) {
+            _fat("cannot drop Smithproxy core identity: %s", string_error(saved_errno).c_str());
+        } else {
+            _fat("cannot start NetworkD");
+        }
         daemon.unlink_pidfile();
         sx::comm::gre::stop_local_broker();
         sx::comm::api::stop_broker();
         sx::comm::cli::stop_broker();
         socle::privsep::stop_local_helper();
-        sx::privsep::files::stop_local_helper();
+        sx::priv_broker::stop_local_broker();
         errno = saved_errno;
         return -1;
     }
@@ -714,6 +720,96 @@ void print_help() {
     std::cerr << "    Without arguments, smithproxy starts with defaults in the foreground." << std::endl;
     std::cerr << std::endl;
     std::cerr << std::endl;
+}
+
+// Preserve the legacy configuration on migration errors. A failed reload
+// of an already published archive must still propagate to startup.
+static bool migrate_legacy_to_cftar(bool& config_loaded) {
+    auto const& log = DaemonFactory::instance()->get_log();
+
+    try {
+        const auto migration_startup = sx::cfg::CfgArchive::startup_path_for(CfgFactory::get()->config_file);
+        sx::cfg::CfgPack::Migration migration {
+            {
+                CfgFactory::get()->config_file,
+                migration_startup,
+                legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
+                {},
+                true,
+            },
+            sx::cfg::CfgArchive::native_path_for(
+                CfgFactory::get()->config_file),
+        };
+        migration.input.resource_defaults = sx::resources::default_templates::all();
+
+        // Default identities are explicit files. Custom TLS identity
+        // collections move into purpose-oriented server/client and
+        // SNI/IP namespaces instead of preserving legacy cc-* names.
+        auto certificate_directory = CfgFactory::get()->configured_certs_path;
+        if(!certificate_directory.empty() && certificate_directory.back() != '/') {
+            certificate_directory += '/';
+        }
+        using Pki = SSLFactory::config_t;
+
+        for(const auto* name : {Pki::CA_CERTF, Pki::CA_KEYF, Pki::SR_CERTF, Pki::SR_KEYF,
+                                Pki::SR_CERTF_EC256, Pki::SR_KEYF_EC256,
+                                Pki::SR_CERTF_EC384, Pki::SR_KEYF_EC384,
+                                Pki::CL_CERTF, Pki::CL_KEYF, Pki::PO_CERTF, Pki::PO_KEYF,
+                                "portal-gen.info", "sslca.json"}) {
+            const std::string_view file(name);
+            const bool ec256 = file == Pki::SR_CERTF_EC256 || file == Pki::SR_KEYF_EC256;
+            const bool ec384 = file == Pki::SR_CERTF_EC384 || file == Pki::SR_KEYF_EC384;
+            const bool optional = ec256 || ec384 || file.rfind("portal-", 0) == 0 || file == "sslca.json";
+
+            migration.input.files.push_back({
+                std::string("pki/ca/default/") + name,
+                certificate_directory + name,
+                false, optional});
+        }
+        for(const auto& directory : std::initializer_list<sx::cfg::CfgPack::Directory>{
+                {"pki/mitm/tls/server/sni", certificate_directory + "sni", true},
+                {"pki/mitm/tls/server/ip", certificate_directory + "ip", true},
+                {"pki/mitm/tls/client/sni", certificate_directory + "cc-sni", true},
+                {"pki/mitm/tls/client/ip", certificate_directory + "cc-ip", true}}) {
+            migration.input.directories.push_back(directory);
+        }
+
+        // Product-managed trust material is portable configuration.
+        // System trust stores remain external operating-system state.
+        const auto& trust_file = CfgFactory::get()->configured_ca_bundle_file;
+        if(trust_file.rfind("/etc/smithproxy/", 0) == 0) {
+            migration.input.files.push_back({
+                "pki/trust/ca-bundle.pem", trust_file, false, false});
+        }
+        const auto& trust_path = CfgFactory::get()->configured_ca_bundle_path;
+        if(trust_path.rfind("/etc/smithproxy/", 0) == 0) {
+            migration.input.directories.push_back({
+                "pki/trust/directory", trust_path, false});
+        }
+
+        const bool created = sx::cfg::CfgPack::migrate(sx::cfg::smithproxy_schema(), migration);
+        _not("native configuration archive %s",
+             created ? "created" : "accepted after concurrent creation");
+
+        sx::cfg::CfgArchive::Paths archive_paths {
+            migration.archive_path,
+            CfgFactory::get()->config_file,
+            std::nullopt,
+        };
+        config_loaded = SmithProxy::instance().load_config(
+            sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths)), true);
+        if(!config_loaded) {
+            _cri("new native configuration archive FAILED to load");
+        }
+        return config_loaded;
+    }
+    catch(const std::exception& error) {
+        // Migration never replaces the working legacy files. Keep the
+        // process usable and retry the absent archive on the next boot.
+        _err("cannot create native configuration archive: %s", error.what());
+        log.event(ERR, "Native configuration migration failed: %s", error.what());
+    }
+    return false;
 }
 
 int main(int argc, char *argv[]) {
@@ -1068,90 +1164,8 @@ int main(int argc, char *argv[]) {
             return EXIT_FAILURE;
         }
 
-        bool migrated_to_cftar = false;
-        if(migrate_legacy && !CfgFactory::get()->config_file_check_only) {
-            try {
-                sx::cfg::CfgPack::Migration migration {
-                    {
-                        CfgFactory::get()->config_file,
-                        sx::cfg::CfgArchive::startup_path_for(CfgFactory::get()->config_file),
-                        legacy_cftar_resources(CfgFactory::get()->dir_msg_templates),
-                        {},
-                        true,
-                    },
-                    sx::cfg::CfgArchive::native_path_for(
-                        CfgFactory::get()->config_file),
-                };
-                migration.input.resource_defaults = sx::resources::default_templates::all();
-
-                // Default identities are explicit files. Custom TLS identity
-                // collections move into purpose-oriented server/client and
-                // SNI/IP namespaces instead of preserving legacy cc-* names.
-                auto certificate_directory = CfgFactory::get()->configured_certs_path;
-                if(!certificate_directory.empty() && certificate_directory.back() != '/') {
-                    certificate_directory += '/';
-                }
-                using Pki = SSLFactory::config_t;
-
-                for(const auto* name : {Pki::CA_CERTF, Pki::CA_KEYF, Pki::SR_CERTF, Pki::SR_KEYF,
-                                        Pki::SR_CERTF_EC256, Pki::SR_KEYF_EC256,
-                                        Pki::SR_CERTF_EC384, Pki::SR_KEYF_EC384,
-                                        Pki::CL_CERTF, Pki::CL_KEYF, Pki::PO_CERTF, Pki::PO_KEYF,
-                                        "portal-gen.info", "sslca.json"}) {
-                    const std::string_view file(name);
-                    const bool ec256 = file == Pki::SR_CERTF_EC256 || file == Pki::SR_KEYF_EC256;
-                    const bool ec384 = file == Pki::SR_CERTF_EC384 || file == Pki::SR_KEYF_EC384;
-                    const bool optional = ec256 || ec384 || file.rfind("portal-", 0) == 0 || file == "sslca.json";
-
-                    migration.input.files.push_back({
-                        std::string("pki/ca/default/") + name,
-                        certificate_directory + name,
-                        false, optional});
-                }
-                for(const auto& directory : std::initializer_list<sx::cfg::CfgPack::Directory>{
-                        {"pki/mitm/tls/server/sni", certificate_directory + "sni", true},
-                        {"pki/mitm/tls/server/ip", certificate_directory + "ip", true},
-                        {"pki/mitm/tls/client/sni", certificate_directory + "cc-sni", true},
-                        {"pki/mitm/tls/client/ip", certificate_directory + "cc-ip", true}}) {
-                    migration.input.directories.push_back(directory);
-                }
-
-                // Product-managed trust material is portable configuration.
-                // System trust stores remain external operating-system state.
-                const auto& trust_file = CfgFactory::get()->configured_ca_bundle_file;
-                if(trust_file.rfind("/etc/smithproxy/", 0) == 0) {
-                    migration.input.files.push_back({
-                        "pki/trust/ca-bundle.pem", trust_file, false, false});
-                }
-                const auto& trust_path = CfgFactory::get()->configured_ca_bundle_path;
-                if(trust_path.rfind("/etc/smithproxy/", 0) == 0) {
-                    migration.input.directories.push_back({
-                        "pki/trust/directory", trust_path, false});
-                }
-
-                const bool created = sx::cfg::CfgPack::migrate(sx::cfg::smithproxy_schema(), migration);
-                _not("native configuration archive %s",
-                     created ? "created" : "accepted after concurrent creation");
-
-                sx::cfg::CfgArchive::Paths archive_paths {
-                    migration.archive_path,
-                    CfgFactory::get()->config_file,
-                    std::nullopt,
-                };
-                CONFIG_LOADED = SmithProxy::instance().load_config(
-                    sx::cfg::CfgArchive::open(sx::cfg::smithproxy_schema(), std::move(archive_paths)), true);
-                migrated_to_cftar = CONFIG_LOADED;
-                if(!CONFIG_LOADED) {
-                    _cri("new native configuration archive FAILED to load");
-                }
-            }
-            catch(const std::exception& error) {
-                // Migration never replaces the working legacy files. Keep the
-                // process usable and retry the absent archive on the next boot.
-                _err("cannot create native configuration archive: %s", error.what());
-                log.event(ERR, "Native configuration migration failed: %s", error.what());
-            }
-        }
+        const bool migrated_to_cftar = migrate_legacy && !CfgFactory::get()->config_file_check_only &&
+                                       migrate_legacy_to_cftar(CONFIG_LOADED);
 
         if(upgraded_status && !migrated_to_cftar) {
             CONFIG_LOADED = SmithProxy::instance().reload_config();
@@ -1497,11 +1511,11 @@ int main(int argc, char *argv[]) {
         SmithProxy::instance().join_all();
     }
 
+    CfgFactory::get()->stop_networkd();
     do_cleanup();
     this_daemon->unlink_pidfile();
-    // The socket helper is forked after the file helper and therefore inherits
-    // a copy of the file-helper control descriptor.  Stop it first so the file
-    // helper can observe EOF, perform PID cleanup and exit.
+    // Later helpers inherit the priv broker channel. Stop them first so
+    // the broker can observe EOF and release its PID file and child.
     if(sx::comm::gre::stop_local_broker() != 0) {
         _err("cannot stop local GRE broker: %s", string_error().c_str());
     }
@@ -1514,8 +1528,8 @@ int main(int argc, char *argv[]) {
     if(socle::privsep::stop_local_helper() != 0) {
         _err("privileged socket helper did not stop cleanly: %s", string_error().c_str());
     }
-    if(sx::privsep::files::stop_local_helper() != 0) {
-        _err("privileged file helper did not stop cleanly: %s", string_error().c_str());
+    if(sx::priv_broker::stop_local_broker() != 0) {
+        _err("priv broker did not stop cleanly: %s", string_error().c_str());
     }
     // Don't do crashdumps on exit in Release builds
     #ifdef BUILD_RELEASE

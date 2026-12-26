@@ -91,6 +91,10 @@ void register_smithproxy_cli2_debug(libcli2::Cli& cli) {
     // This keeps `debug set com.quic <level>` stable across installations.
     (void)logan_lite{"policy.roles"}.level();
     (void)logan_lite{"net.route"}.level();
+    for(const char* topic : {"network", "network.lifecycle", "network.ipc", "network.interfaces",
+                             "network.nft", "network.routing", "network.health"}) {
+        (void)logan_lite{topic}.level();
+    }
     (void)logan_lite{"config.tx"}.level();
     (void)logan_lite{"proxy.hooks"}.level();
     (void)logan_lite{"admin.auth"}.level();

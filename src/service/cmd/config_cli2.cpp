@@ -118,11 +118,23 @@ bool ConfigCli2Session::enter_configuration(const std::string_view document) {
     }
 
     active_ = true;
-    locations_.assign(1U, {});
+    const auto section = selected_document_ && documents_[*selected_document_].engine_section
+        ? documents_[*selected_document_].name : std::string{};
+    locations_.assign(1U, section);
     try {
         // Refresh only the selected adapter. Long-lived CLI sessions thus see
         // changes made through HTTP or another administrator session.
         if(access().enter) access().enter();
+
+        if(!section.empty()) {
+            std::unique_lock<std::recursive_mutex> lock;
+            if(access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
+
+            if(!current()) {
+                reset();
+                return false;
+            }
+        }
     }
     catch(...) {
         active_ = false;
@@ -149,10 +161,13 @@ bool ConfigCli2Session::can_mutate(int session_privilege, ConfigMutation mutatio
 std::string ConfigCli2Session::path() const {
     std::unique_lock<std::recursive_mutex> lock;
     if (access().mutex) lock = std::unique_lock<std::recursive_mutex>(*access().mutex);
-    auto local = operation_path();
+    const auto local = operation_path();
     if(!selected_document_) return local;
-    const auto& document = documents_[*selected_document_].name;
-    return local.empty() ? document : document + "/" + local;
+
+    const auto& document = documents_[*selected_document_];
+    if(document.engine_section) return local;
+
+    return local.empty() ? document.name : document.name + "/" + local;
 }
 
 std::optional<std::string> ConfigCli2Session::rendered() const {
@@ -390,7 +405,10 @@ void ConfigCli2Session::register_commands(libcli2::Cli& cli) {
             })
             .handler([name](libcli2::Context& context, const libcli2::Invocation&) {
                 auto& state = session(context);
-                if(!state.enter_configuration(name)) return -1;
+                if(!state.enter_configuration(name)) {
+                    context.print(libcli2::Style::error, name + " configuration is unavailable");
+                    return -1;
+                }
                 context.mode = "config";
                 return 0;
             });

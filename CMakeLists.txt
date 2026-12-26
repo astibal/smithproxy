@@ -242,6 +242,7 @@ foreach(dependency IN ITEMS libsxcftar libsxcli2)
     endif()
 endforeach()
 add_subdirectory(src/ext/libsxcftar EXCLUDE_FROM_ALL)
+include(${PROJECT_SOURCE_DIR}/cmake/Networkd.cmake)
 add_subdirectory(src/ext/libsxcli2 EXCLUDE_FROM_ALL)
 
 add_executable(smithproxy-cftar
@@ -309,6 +310,7 @@ add_executable(smithproxy
         src/utils/input_filter.cpp
         src/resources/default_templates.cpp
         src/service/cfgapi/cfgapi.cpp
+        src/service/cfgapi/cfg_network.cpp
         src/service/cfgapi/cfg_lease.cpp
         src/service/cfgapi/cfg_write_gate.cpp
         src/service/cfgapi/cfg_tx.cpp
@@ -414,7 +416,7 @@ add_executable(smithproxy
 
         src/service/daemon.cpp
         src/service/comm.cpp
-        src/service/privileged_file.cpp
+        src/service/priv_broker.cpp
         src/service/gre_broker.cpp
         src/service/cli/cli_broker.cpp
         src/service/api/api_broker.cpp
@@ -655,7 +657,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 src/smithlog.cpp
                 src/service/daemon.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 src/service/gre_broker.cpp
                 src/service/cli/cli_broker.cpp
                 src/service/netservice.cpp
@@ -911,10 +913,31 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 tests/unit/service/reload/reloadable_resource_test.cpp
         )
 
+        add_executable(sx_gtests_networkd_blackhole
+                src/service/networkd/editor.cpp
+                tests/unit/service/networkd/editor_tests.cpp
+                src/service/networkd/events.cpp
+                tests/unit/service/networkd/events_tests.cpp
+                src/service/networkd/migration.cpp
+                tests/unit/service/networkd/migration_tests.cpp
+                src/service/networkd/config.cpp
+                tests/unit/service/networkd/config_rules_tests.cpp
+                src/service/networkd/control.cpp
+                tests/unit/service/networkd/control_tests.cpp
+                src/service/networkd/interfaces.cpp
+                src/service/networkd/client.cpp
+                src/service/networkd/rules.cpp
+                tests/unit/service/networkd/blackhole_validation_tests.cpp)
+        target_include_directories(sx_gtests_networkd_blackhole PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(sx_gtests_networkd_blackhole PRIVATE
+                sxcftar::sxcftar ${LIBCONFIGPP_LIBRARIES}
+                nlohmann_json::nlohmann_json gtest gtest_main pthread)
+        add_test(NAME unit.networkd_blackhole COMMAND sx_gtests_networkd_blackhole)
+
         add_executable(sx_gtests_cfg_archive_monitor
                 src/utils/crypto.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 src/service/reload/file_reload_service.cpp
                 src/service/cfgapi/cfg_archive_monitor.cpp
                 tests/unit/service/cfg_archive_monitor_tests.cpp
@@ -936,12 +959,12 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
                 socle/tests/privileged_socket_tests.cpp
         )
 
-        add_executable(sx_gtests_file_privsep
+        add_executable(sx_gtests_priv_broker
                 src/utils/crypto.cpp
                 src/service/comm.cpp
-                src/service/privileged_file.cpp
+                src/service/priv_broker.cpp
                 tests/unit/service/comm_tests.cpp
-                tests/unit/service/privileged_file_tests.cpp
+                tests/unit/service/priv_broker_tests.cpp
         )
 
         add_executable(sx_gtests_gre_broker
@@ -1063,7 +1086,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
         target_link_libraries(sx_gtests_network_context gtest gtest_main pthread socle_common_lib
                 nlohmann_json::nlohmann_json ${LIBCONFIGPP_LIBRARIES})
         target_link_libraries(sx_gtests_privsep gtest gtest_main socle_lib pthread crypto ssl)
-        target_link_libraries(sx_gtests_file_privsep gtest gtest_main socle_lib pthread crypto ssl)
+        target_link_libraries(sx_gtests_priv_broker gtest gtest_main socle_lib pthread crypto ssl)
         target_link_libraries(sx_gtests_cfg_archive_monitor PRIVATE
                 sxcftar::sxcftar gtest gtest_main socle_lib pthread crypto ssl
                 LibArchive::LibArchive nlohmann_json::nlohmann_json)
@@ -1174,7 +1197,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
             add_test(NAME unit.cfg_archive_monitor COMMAND sx_gtests_cfg_archive_monitor)
             add_test(NAME unit.network_context COMMAND sx_gtests_network_context)
             add_test(NAME unit.privsep COMMAND sx_gtests_privsep)
-            add_test(NAME unit.file_privsep COMMAND sx_gtests_file_privsep)
+            add_test(NAME unit.priv_broker COMMAND sx_gtests_priv_broker)
             add_test(NAME unit.gre_broker COMMAND sx_gtests_gre_broker)
             add_test(NAME unit.cli_broker COMMAND sx_gtests_cli_broker)
             add_test(NAME unit.api_broker COMMAND sx_gtests_api_broker)
@@ -1212,7 +1235,7 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
             set_tests_properties(unit.listener_lifecycle
                     PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
             set_tests_properties(
-                    unit.privsep unit.file_privsep unit.gre_broker unit.cli_broker unit.api_broker
+                    unit.privsep unit.priv_broker unit.gre_broker unit.cli_broker unit.api_broker
                     unit.webhook_broker
                     PROPERTIES LABELS "native;unit;security;privsep")
             set_tests_properties(
@@ -1260,6 +1283,45 @@ IF (CMAKE_BUILD_TYPE STREQUAL "Debug" OR SMITHPROXY_OPTIMIZED_TESTS)
 
             find_package(Python3 COMPONENTS Interpreter)
             if(Python3_Interpreter_FOUND)
+                if(TARGET smithproxy-networkd)
+                    add_test(NAME integration.networkd_service_validation
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/service_validation_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>)
+                    set_tests_properties(integration.networkd_service_validation PROPERTIES
+                            LABELS "native;integration;networkd;config" TIMEOUT 60)
+                    foreach(case IN ITEMS events migration_preview migration_write)
+                        add_test(NAME integration.networkd_${case}
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/integration/networkd/${case}_test.py
+                                $<TARGET_FILE_DIR:smithproxy-networkd>)
+                        set_tests_properties(integration.networkd_${case} PROPERTIES
+                                LABELS "native;integration;networkd" TIMEOUT 60)
+                    endforeach()
+                    # Read-only document checks and migration preservation need no
+                    # privileged networking; keep them in the normal regression suite.
+                    add_test(NAME integration.networkd_config_documents
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/config_documents_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>)
+                    add_test(NAME integration.networkd_migration_inputs
+                            COMMAND ${Python3_EXECUTABLE}
+                            ${PROJECT_SOURCE_DIR}/tests/integration/networkd/migration_input_matrix_test.py
+                            $<TARGET_FILE_DIR:smithproxy-networkd>
+                            ${CMAKE_BINARY_DIR}/networkd-migration-input-results.json)
+                    set_tests_properties(integration.networkd_config_documents
+                            integration.networkd_migration_inputs PROPERTIES
+                            LABELS "native;integration;networkd;config;migration" TIMEOUT 120)
+                    find_program(SYSTEMD_ANALYZE_EXECUTABLE systemd-analyze)
+                    if(SYSTEMD_ANALYZE_EXECUTABLE)
+                        add_test(NAME install.networkd
+                                COMMAND ${Python3_EXECUTABLE}
+                                ${PROJECT_SOURCE_DIR}/tests/install/networkd_install.py
+                                --build ${CMAKE_BINARY_DIR} --source ${PROJECT_SOURCE_DIR})
+                        set_tests_properties(install.networkd PROPERTIES
+                                LABELS "native;install;networkd;systemd" TIMEOUT 120)
+                    endif()
+                endif()
                 add_test(NAME unit.core_api_registry
                         COMMAND ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/tests/httpapi/core_api_registry_test.py
@@ -1737,7 +1799,10 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "arm") OR (CMAKE_SYSTEM_PROCESSOR STREQUAL "a
     target_link_libraries (smithproxy atomic)
 endif()
 
-target_link_libraries(smithproxy sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
+if(TARGET smithproxy-networkd)
+    add_dependencies(smithproxy smithproxy-networkd)
+endif()
+target_link_libraries(smithproxy sxnetworkd_client sxnetworkd_config sxcli2::sxcli2 smithproxy_qpack socle_lib PkgConfig::PCRE2 pthread ssl crypto rt
         LibArchive::LibArchive ${UNWIND_LIB})
 
 if("${USE_LIBSSH}" STREQUAL "Y")

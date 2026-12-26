@@ -190,14 +190,14 @@ struct CaptureHelperDebug {
 TEST(HelperDebug, CorrelatesTimeoutAndPreservesErrnoWithoutPayload) {
     int channels[2];
     ASSERT_EQ(socle::privsep::make_channel_pair(channels), 0);
-    sx::comm::Client client(channels[0], std::chrono::milliseconds(10), sx::helper_debug::Service::files);
+    sx::comm::Client client(channels[0], std::chrono::milliseconds(10), sx::helper_debug::Service::priv_broker);
     ::close(channels[0]);
     CaptureHelperDebug capture;
     sx::comm::Reply reply;
     EXPECT_EQ(client.request(42, "secret-payload", -1, reply), -1);
     EXPECT_EQ(errno, ETIMEDOUT);
     ASSERT_EQ(debug_records.size(), 3U);
-    EXPECT_EQ(debug_records[0].service, sx::helper_debug::Service::files);
+    EXPECT_EQ(debug_records[0].service, sx::helper_debug::Service::priv_broker);
     EXPECT_EQ(debug_records[1].event, "send");
     EXPECT_EQ(debug_records[2].event, "receive-error");
     EXPECT_NE(debug_records[2].detail.find("errno=" + std::to_string(ETIMEDOUT)), std::string::npos);

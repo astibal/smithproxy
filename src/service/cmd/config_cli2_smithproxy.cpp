@@ -7,6 +7,8 @@
 #include <service/core/smithproxy.hpp>
 #include <inspect/sigfactory.hpp>
 #include <utils/str.hpp>
+#include <service/networkd/editor.hpp>
+#include <service/networkd/config.hpp>
 
 #include <algorithm>
 #include <array>
@@ -145,6 +147,100 @@ std::optional<tx::Value> transaction_value(
     return std::nullopt;
 }
 
+// Bypass entries are created complete: invalid addresses/families/ports must
+// never enter the running revision while a user fills in the remaining fields.
+bool add_network_bypass(const std::string& subscriber_id,
+                           const std::vector<std::string>& arguments, std::string& error) {
+
+    if(arguments.size() != 3) {
+        error = "usage: add <source network> <destination network> <destination port>";
+        return false;
+    }
+    const auto port = sx::cfg::parse_transport_port(arguments[2]);
+
+    if(!port || *port == 0) {
+        error = "bypass destination port must be between 1 and 65535";
+        return false;
+    }
+
+    auto transaction = CfgFactory::make_transaction(subscriber_id);
+
+    if(!transaction) {
+        error = transaction.error().detail;
+        return false;
+    }
+
+    // The initializer changes an isolated candidate. Commit invokes the same
+    // Networkd validator used by set and save, including address-family checks.
+    const auto initialize = [&](libconfig::Setting& list, const std::string&) {
+        using S = libconfig::Setting;
+        auto& entry = list.add(S::TypeGroup);
+        entry.add("source", S::TypeString) = arguments[0];
+        entry.add("destination", S::TypeString) = arguments[1];
+        entry.add("port", S::TypeInt) = static_cast<int>(*port);
+        return true;
+    };
+    auto committed = transaction->commit(tx::Add{"network.bypass", {}}, initialize,
+                                         "add entry to network.bypass");
+
+    if(!committed) {
+        error = committed.error().detail;
+        return false;
+    }
+    return true;
+}
+
+// Convert an optional network field without inserting schema defaults into
+// the live tree. The ordinary transaction still owns validation and application.
+std::optional<tx::Value> optional_network_value(
+    const std::string& name, const std::vector<std::string>& values, std::string& error) {
+
+    if(name == "bypass") {
+        error = "use edit bypass, then add or remove entries";
+        return std::nullopt;
+    }
+
+    using S = libconfig::Setting;
+    const bool string_field = name == "placement";
+    const bool array_field = name == "interfaces" ||
+                             sx::cfg::integer_array_path("network." + name);
+    const bool boolean_field = name == "enabled" || name == "tcp_all" || name == "udp_all" || name == "ipv6_udp" ||
+                               name == "redirect_exempt_lan" || name == "manage_routing" ||
+                               name == "manage_sysctls" || name == "forwarding" ||
+                               name == "nonlocal_bind" || name == "tcp_low_latency";
+
+    auto type = S::TypeInt;
+    if(string_field) {
+        type = S::TypeString;
+    } else if(array_field) {
+        type = S::TypeArray;
+    } else if(boolean_field) {
+        type = S::TypeBoolean;
+    }
+
+    libconfig::Config schema;
+    auto& field = schema.getRoot().add("network", S::TypeGroup).add(name, type);
+    return transaction_value(field, values, error);
+}
+
+// A missing optional list still has daemon defaults. Toggling starts from
+// those values so adding one port cannot discard the implicit listener ports.
+std::optional<std::vector<std::string>> network_array_defaults(std::string_view name) {
+    const sx::networkd::configuration defaults;
+    if(name == "interfaces") return defaults.interfaces;
+    const std::pair<std::string_view, const std::vector<int>*> arrays[] = {
+        {"tcp_ports", &defaults.tcp_ports}, {"tls_ports", &defaults.tls_ports},
+        {"udp_ports", &defaults.udp_ports}, {"dtls_ports", &defaults.dtls_ports},
+        {"drop_udp_ports", &defaults.drop_udp_ports}, {"redirect_exempt_uids", &defaults.exempt_uids}};
+    for(const auto& [key, values] : arrays) {
+        if(name != key) continue;
+        std::vector<std::string> result;
+        for(int value : *values) result.push_back(std::to_string(value));
+        return result;
+    }
+    return std::nullopt;
+}
+
 bool transaction_set(
     std::string const& subscriber_id,
     std::string path,
@@ -182,9 +278,22 @@ std::string unmask(std::string path) {
 }
 
 bool list_index(std::string_view value, int& result) {
+
     if (value.size() < 3 || value.front() != '[' || value.back() != ']') return false;
     const auto parsed = std::from_chars(value.data() + 1, value.data() + value.size() - 1, result);
     return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() - 1 && result >= 0;
+}
+
+// Only concrete list entries expose these three editable fields. Opaque nested
+// settings elsewhere in network remain protected by the document validator.
+bool network_bypass_field(std::string_view path, std::string_view property) {
+    constexpr std::string_view prefix = "network.bypass.";
+
+    if(!starts_with(path, prefix)) return false;
+    int index = -1;
+    const bool entry_path = list_index(path.substr(prefix.size()), index);
+    const bool known_field = property == "source" || property == "destination" || property == "port";
+    return entry_path && known_field;
 }
 
 bool is_listener_action(CfgValue::live_apply_t action) {
@@ -372,6 +481,14 @@ ConfigCli2Access make_smithproxy_config_access(
         }
         const std::string section(path);
         std::string name(property);
+        const bool network_section = root_section(section) == "network";
+        const bool editable_root = section == "network" && sx::networkd::network_editable(name);
+        const bool editable_bypass = network_bypass_field(section, name);
+
+        if(network_section && !editable_root && !editable_bypass) {
+            error = "unknown or restart-only network field";
+            return false;
+        }
         auto metadata = CfgValueHelp::get().find(section + "." + name);
         const auto live_apply = metadata ? metadata->get().live_apply() : CfgValue::live_apply_t::none;
         bool previous_enabled = false;
@@ -387,6 +504,15 @@ ConfigCli2Access make_smithproxy_config_access(
         }
         if (!CfgFactory::cfg_obj().exists(section)) { error = "unknown configuration section"; return false; }
         auto& setting = CfgFactory::cfg_obj().lookup(section);
+        if(section == "network" && !setting.exists(name.c_str())) {
+            // Optional daemon fields may be absent from migrated documents.
+            // Convert them using the daemon's scalar/array schema without
+            // inserting anything into the running tree before commit.
+            auto value = optional_network_value(name, values, error);
+            if(!value) return false;
+            guard.reset();
+            return transaction_set(subscriber_id, "network." + name, std::move(*value), error);
+        }
         auto* property_setting = setting.exists(name.c_str())
             ? &setting[name.c_str()] : nullptr;
 
@@ -487,7 +613,11 @@ ConfigCli2Access make_smithproxy_config_access(
     access.toggle = [set = access.set](std::string_view path, std::string_view property,
                                        const std::vector<std::string>& values, std::string& error) mutable {
         std::vector<std::string> current;
-        auto toggles = values;
+        std::vector<std::string> toggles;
+        for(const auto& argument : values) {
+            auto items = string_split(argument, ',');
+            toggles.insert(toggles.end(), items.begin(), items.end());
+        }
 
         try {
 
@@ -504,13 +634,30 @@ ConfigCli2Access make_smithproxy_config_access(
                 }
             }
 
+            if(!setting && path == "network") {
+                auto defaults = network_array_defaults(property);
+                if(defaults) {
+                    current = std::move(*defaults);
+                    return set(path, property, CfgValueCleaner::toggle(current, toggles), error);
+                }
+            }
+
             if(!setting || (!setting->isArray() && !setting->isList())) {
                 error = "unknown collection property: " + property_name;
                 return false;
             }
 
             for (int i = 0; i < setting->getLength(); ++i) {
-                current.emplace_back(static_cast<const char*>((*setting)[i]));
+                const auto& item = (*setting)[i];
+                // Port lists use integer elements. Preserve their textual values
+                // for the shared toggle operation instead of casting to strings.
+                if(item.getType() == libconfig::Setting::TypeInt) {
+                    current.push_back(std::to_string(static_cast<int>(item)));
+                } else if(item.getType() == libconfig::Setting::TypeInt64) {
+                    current.push_back(std::to_string(static_cast<long long>(item)));
+                } else {
+                    current.emplace_back(static_cast<const char*>(item));
+                }
             }
         } catch (const libconfig::SettingException& exception) {
             error = exception.what();
@@ -521,7 +668,12 @@ ConfigCli2Access make_smithproxy_config_access(
     access.add = [subscriber_id](std::string_view path, const std::vector<std::string>& input, std::string& error) {
         auto arguments = input;
         const std::string section = unmask(std::string(path));
+
+        if(section == "network.bypass") {
+            return add_network_bypass(subscriber_id, arguments, error);
+        }
         const auto kind = collection_kind(section);
+
         if (kind == ConfigCollectionKind::none) { error = "add is not supported for this section"; return false; }
 
         if(section == "settings.interfaces") {

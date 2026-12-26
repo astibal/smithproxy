@@ -51,7 +51,7 @@
 
 #include <log/logger.hpp>
 #include <service/daemon.hpp>
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 #include <display.hpp>
 
 #ifndef BUILD_RELEASE
@@ -127,7 +127,7 @@ bool DaemonFactory::write_pidfile() {
     if(!pid_file_enabled) {
         return true;
     }
-    if(sx::privsep::files::pid_write(pid_file, ::getpid()) != 0) {
+    if(sx::priv_broker::pid_write(pid_file, ::getpid()) != 0) {
         std::cerr << "cannot claim pid file: " << string_error() << std::endl;
         _err("cannot claim pid file: %s", string_error().c_str());
         return false;
@@ -143,7 +143,7 @@ void DaemonFactory::unlink_pidfile(bool force) {
     }
 
     if(pid_file_owned || force) {
-        if(sx::privsep::files::pid_remove(pid_file) != 0 && errno != ENOENT) {
+        if(sx::priv_broker::pid_remove(pid_file) != 0 && errno != ENOENT) {
             _err("cannot unlink pidfile: %s", string_error().c_str());
         } else {
             // success
@@ -157,7 +157,7 @@ bool DaemonFactory::exists_pidfile() const {
         return false;
     }
     bool exists = false;
-    return sx::privsep::files::pid_exists(pid_file, exists) == 0 && exists;
+    return sx::priv_broker::pid_exists(pid_file, exists) == 0 && exists;
 }
 
 rlim_t DaemonFactory::get_limit_fd() {

@@ -50,7 +50,7 @@ static const char* service_label(helper_debug::Service service) noexcept {
 
     switch (service) {
         case Service::comm: return "comm";
-        case Service::files: return "files";
+        case Service::priv_broker: return "priv_broker";
         case Service::gre: return "gre";
         case Service::webhook: return "webhook";
         case Service::sift: return "sift";

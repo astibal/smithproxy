@@ -10,6 +10,42 @@ Older release notes remain available in the historical document.
 
 ## [Unreleased]
 
+> [!WARNING]
+> **MANUAL NETWORKING AND SYSTEMD CUTOVER REQUIRED WHEN ENABLING NETWORKD**
+>
+> NetworkD-enabled installations use **`smithproxy.service`** and a private
+> network worker. Retire the legacy `sx-core@default`, `sx-network@default`
+> and `sx-network-check@default` timer/service setup before activating it.
+> Older installed files are retained; installation does not disable them.
+> **Core can run without interception if `network.cfg` is absent or disabled.**
+> Migration requires review and explicit activation. Preserve the previous
+> binary, CFtar and service setup, and follow [the cutover guide](docs/networkd-cutover.md).
+
+### Added
+- Optional Linux NetworkD worker, built with `-DSMITHPROXY_NETWORKD=ON`.
+  Core's privileged broker starts and recovers it, including after `--run-as`.
+  The option defaults to OFF and the main proxy does not link libnftables.
+- Native nftables interception, exact timed blackhole tuples, managed policy
+  routing/sysctls and reconciliation after interface changes.
+- Separate `network.cfg` in the existing CFtar, offline migration/validation,
+  shared CLI editing and asynchronous configuration notifications.
+- `diag network` status, stats, events, rule/routing diffs and lifecycle controls.
+  `rules list` gives copyable definitions; `rules counters` adds live packet
+  and byte counts, which reset when rules are replaced.
+
+### Upgrade notes
+- Enabled builds install `smithproxy.service`, `smithproxy-networkd` and
+  `smithproxy-network-config`. They stop installing the legacy script and
+  templated networking/Core units. There is no separate NetworkD systemd unit.
+- `smithproxy.startup.cfg` remains available for migration/rollback. The worker
+  receives validated configuration from Core and does not execute shell hooks.
+- A migrated `network.cfg` is initially disabled. Enabling it requires TPROXY
+  or REDIRECT listeners and explicit CLI activation followed by `save config`.
+  CONNECT/SOCKS-only deployments need no network worker.
+- Existing AppArmor profiles are preserved by installation. Review the NetworkD
+  additions and retain deployment-specific permissions before reloading a profile.
+
+
 ## [0.9.53.0] - 2026-12-24
 
 > [!IMPORTANT]

@@ -1,4 +1,4 @@
-#include <service/privileged_file.hpp>
+#include <service/priv_broker.hpp>
 
 #include <utils/crypto.hpp>
 
@@ -15,6 +15,8 @@
 #include <limits>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/prctl.h>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
@@ -29,18 +31,18 @@
 
 namespace {
 
-constexpr std::size_t max_file_size = sx::privsep::files::max_config_payload;
+constexpr std::size_t max_file_size = sx::priv_broker::max_config_payload;
 constexpr auto config_lock_timeout = std::chrono::seconds(5);
 
 std::mutex state_mutex;
-std::shared_ptr<sx::privsep::files::Client> installed_client;
-sx::privsep::files::Targets installed_targets;
+std::shared_ptr<sx::priv_broker::Client> installed_client;
+sx::priv_broker::Targets installed_targets;
 pid_t helper_pid = -1;
 
 // Own both levels of the CFtar publication lock. The directory inode anchors
 // the lock domain even if an administrator removes and recreates the visible
 // sidecar while another writer is active. This small counterpart deliberately
-// lives inside the privileged helper instead of pulling the wider cfgapi object
+// lives inside the priv broker instead of pulling the wider cfgapi object
 // graph across the privilege boundary; its protocol mirrors CfgFileLock.
 class ConfigPublicationLock final {
 public:
@@ -276,7 +278,7 @@ int install_config_from_fd(
     if(!publication_lock) return -1;
 
     std::string current;
-    int result = sx::privsep::files::read_file(path, current);
+    int result = sx::priv_broker::read_file(path, current);
     if(result == 0 && content_hash(current) != expected_hash) {
         errno = ESTALE;
         result = -1;
@@ -298,24 +300,87 @@ int install_config_from_fd(
     return result;
 }
 
-sx::privsep::files::Reply error_reply(int error) {
+sx::priv_broker::Reply error_reply(int error) {
     return sx::comm::error_reply(error);
 }
 
-class PingOperation final: public sx::privsep::files::Operation {
+// Only the broker can choose the executable, arguments and inherited descriptors.
+// A private channel has at most one NetworkD generation at a time.
+class NetworkdOperation final : public sx::comm::Operation {
 public:
-    sx::privsep::files::Reply execute(const sx::privsep::files::Request& request) override {
+    sx::comm::Reply execute(const sx::comm::Request& request) override {
+        using sx::priv_broker::Opcode;
+        if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
+
+        if(static_cast<Opcode>(request.opcode) == Opcode::NetworkdStop) {
+            shutdown();
+            return {};
+        }
+
+        if(pid_ > 0) return error_reply(EALREADY);
+        return launch();
+    }
+
+    // EOF gives NetworkD time to release its routes before forced termination.
+    void shutdown() noexcept override {
+        if(pid_ <= 0) return;
+        const auto pid = std::exchange(pid_, -1);
+        for(int attempt = 0; attempt < 150; ++attempt) {
+            const auto result = ::waitpid(pid, nullptr, WNOHANG);
+            if(result == pid || (result < 0 && errno != EINTR)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ::kill(pid, SIGKILL);
+        while(::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+
+private:
+    pid_t pid_ = -1;
+
+    sx::comm::Reply launch() {
+        auto binary = (std::filesystem::read_symlink("/proc/self/exe").parent_path() /
+                       "smithproxy-networkd").string();
+        int pair[2];
+        if(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) {
+            return error_reply(errno);
+        }
+
+        posix_spawn_file_actions_t actions;
+        int error = posix_spawn_file_actions_init(&actions);
+        if(!error) {
+            error = posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
+            if(!error) error = posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+
+            char mode[] = "--broker";
+            char* args[] = {binary.data(), mode, nullptr};
+            char* env[] = {nullptr};
+            if(!error) error = posix_spawn(&pid_, binary.c_str(), &actions, nullptr, args, env);
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        ::close(pair[1]);
+        if(error) {
+            ::close(pair[0]);
+            pid_ = -1;
+            return error_reply(error);
+        }
+        return {0, {}, pair[0]};
+    }
+};
+
+class PingOperation final: public sx::priv_broker::Operation {
+public:
+    sx::priv_broker::Reply execute(const sx::priv_broker::Request& request) override {
         if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
         return {};
     }
 };
 
-class ConfigOperation final: public sx::privsep::files::Operation {
+class ConfigOperation final: public sx::priv_broker::Operation {
 public:
     explicit ConfigOperation(std::string target): target_(std::move(target)) {}
 
-    sx::privsep::files::Reply execute(const sx::privsep::files::Request& request) override {
-        using sx::privsep::files::Opcode;
+    sx::priv_broker::Reply execute(const sx::priv_broker::Request& request) override {
+        using sx::priv_broker::Opcode;
         const auto opcode = static_cast<Opcode>(request.opcode);
         if(opcode == Opcode::ConfigRead) {
             if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
@@ -354,13 +419,13 @@ private:
     std::string target_;
 };
 
-class PidOperation final: public sx::privsep::files::Operation {
+class PidOperation final: public sx::priv_broker::Operation {
 public:
     explicit PidOperation(std::string target): target_(std::move(target)) {}
     ~PidOperation() override { cleanup(); }
 
-    sx::privsep::files::Reply execute(const sx::privsep::files::Request& request) override {
-        using sx::privsep::files::Opcode;
+    sx::priv_broker::Reply execute(const sx::priv_broker::Request& request) override {
+        using sx::priv_broker::Opcode;
         switch(static_cast<Opcode>(request.opcode)) {
             case Opcode::PidExists: return exists(request);
             case Opcode::PidWrite: return write(request);
@@ -372,7 +437,7 @@ public:
     void shutdown() noexcept override { cleanup(); }
 
 private:
-    sx::privsep::files::Reply exists(const sx::privsep::files::Request& request) const {
+    sx::priv_broker::Reply exists(const sx::priv_broker::Request& request) const {
         if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
         struct stat state{};
         if(::lstat(target_.c_str(), &state) == 0) return {0, std::string(1, '\1'), -1};
@@ -380,7 +445,7 @@ private:
         return error_reply(errno);
     }
 
-    sx::privsep::files::Reply write(const sx::privsep::files::Request& request) {
+    sx::priv_broker::Reply write(const sx::priv_broker::Request& request) {
         if(request.fd >= 0 || owned_) return error_reply(request.fd >= 0 ? EINVAL : EALREADY);
         long long value = 0;
         const auto parsed = std::from_chars(request.payload.data(),
@@ -408,7 +473,7 @@ private:
         return {};
     }
 
-    sx::privsep::files::Reply remove(const sx::privsep::files::Request& request) {
+    sx::priv_broker::Reply remove(const sx::priv_broker::Request& request) {
         if(request.fd >= 0 || !request.payload.empty()) return error_reply(EINVAL);
         if(!owned_) return error_reply(EPERM);
         struct stat current{};
@@ -447,7 +512,7 @@ private:
     ino_t inode_ = 0;
 };
 
-std::shared_ptr<sx::privsep::files::Client> current_client() {
+std::shared_ptr<sx::priv_broker::Client> current_client() {
     std::lock_guard lock(state_mutex);
     return installed_client;
 }
@@ -456,11 +521,12 @@ bool target_matches(const std::string& actual, const std::string& expected) {
     return !expected.empty() && actual == expected;
 }
 
-[[noreturn]] void helper_entry(int channel, sx::privsep::files::Targets targets) {
+[[noreturn]] void helper_entry(int channel, sx::priv_broker::Targets targets) {
+    ::prctl(PR_SET_NAME, "sx_priv_broker", 0, 0, 0);
     if(::setpgid(0, 0) != 0) ::_exit(EXIT_FAILURE);
     // EOF on the private control channel is the ownership signal.  Unlike a
     // parent-death signal it lets Server unwind and remove an owned PID file.
-    sx::privsep::files::Server server(channel, std::move(targets));
+    sx::priv_broker::Server server(channel, std::move(targets));
     ::close(channel);
     const int result = server.run();
     ::_exit(result == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -468,7 +534,7 @@ bool target_matches(const std::string& actual, const std::string& expected) {
 
 } // namespace
 
-namespace sx::privsep::files {
+namespace sx::priv_broker {
 
 int read_file(const std::string& path, std::string& output) {
     const int fd = open_regular_readonly(path);
@@ -497,7 +563,7 @@ int write_backup_atomic(const std::string& path, const std::string& version_text
 }
 
 Client::Client(int fd, std::chrono::milliseconds timeout)
-    : sx::comm::Client(fd, timeout, helper_debug::Service::files) {}
+    : sx::comm::Client(fd, timeout, helper_debug::Service::priv_broker) {}
 
 int Client::ping() {
     Reply response;
@@ -580,6 +646,10 @@ int Client::pid_remove() {
 }
 
 Server::Server(int fd, Targets targets): sx::comm::Server(fd) {
+    auto networkd = std::make_shared<NetworkdOperation>();
+    register_operation(Opcode::NetworkdStart, networkd);
+    register_operation(Opcode::NetworkdStop, std::move(networkd));
+
     auto ping = std::make_shared<PingOperation>();
     auto config = std::make_shared<ConfigOperation>(targets.config);
     auto pid = std::make_shared<PidOperation>(targets.pid);
@@ -594,7 +664,31 @@ Server::Server(int fd, Targets targets): sx::comm::Server(fd) {
     register_operation(Opcode::PidRemove, std::move(pid));
 }
 
-int start_local_helper(Targets targets) {
+// Never fall back to launching under the caller's possibly reduced identity.
+int start_networkd() {
+    auto client = current_client();
+    if(!client) { errno = ENOTCONN; return -1; }
+
+    Reply reply;
+    if(client->request(static_cast<std::uint8_t>(Opcode::NetworkdStart), {}, -1, reply) != 0) return -1;
+    if(reply.fd < 0) { errno = EPROTO; return -1; }
+    return reply.fd;
+}
+
+int stop_networkd() noexcept {
+    try {
+        auto client = current_client();
+        if(!client) { errno = ENOTCONN; return -1; }
+
+        Reply reply;
+        return client->request(static_cast<std::uint8_t>(Opcode::NetworkdStop), {}, -1, reply);
+    } catch(...) {
+        errno = EIO;
+        return -1;
+    }
+}
+
+int start_local_broker(Targets targets) {
     std::lock_guard lock(state_mutex);
     if(helper_pid > 0 || installed_client || targets.config.empty() || targets.pid.empty()) {
         errno = helper_pid > 0 || installed_client ? EALREADY : EINVAL;
@@ -619,7 +713,7 @@ int start_local_helper(Targets targets) {
     return 0;
 }
 
-int stop_local_helper() {
+int stop_local_broker() {
     std::lock_guard lock(state_mutex);
     installed_client.reset();
     if(helper_pid <= 0) return 0;
@@ -726,4 +820,4 @@ int pid_remove(const std::string& path) {
     return ::unlink(path.c_str());
 }
 
-} // namespace sx::privsep::files
+} // namespace sx::priv_broker

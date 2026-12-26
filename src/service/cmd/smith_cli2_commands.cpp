@@ -1,4 +1,5 @@
 #include <service/event_log.hpp>
+#include <service/networkd/diagnostics.hpp>
 #include "smith_cli2_commands.hpp"
 
 #include "config_cli2_admin.hpp"
@@ -331,7 +332,14 @@ std::string render(libconfig::Config& config) {
 
 std::string render_engine_config() {
     std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
-    return render(CfgFactory::cfg_obj());
+    auto& engine = CfgFactory::cfg_obj();
+    if(!engine.exists("network")) return render(engine);
+
+    // Keep the output split on the same document boundaries as the archive.
+    libconfig::Config copy;
+    CfgFactory::cfg_clone_setting(copy.getRoot(), engine.getRoot(), -1);
+    copy.getRoot().remove("network");
+    return render(copy);
 }
 
 void append_config_document(
@@ -348,10 +356,19 @@ void append_config_document(
     output << '\n';
 }
 
+std::string render_section(std::string_view name, int index);
+
 std::string render_all_config_documents() {
     std::ostringstream output;
     append_config_document(output, "engine configuration", "smithproxy.cfg",
                            render_engine_config());
+    {
+        std::scoped_lock<std::recursive_mutex> lock(CfgFactory::lock());
+        if(CfgFactory::cfg_obj().exists("network")) {
+            append_config_document(output, "network configuration", "network.cfg",
+                                   render_section("network", -1));
+        }
+    }
     append_config_document(output, "administrator configuration", "admin.cfg",
                            render_admin_config_document());
     append_config_document(output, "GUI configuration", "gui.cfg",
@@ -495,10 +512,39 @@ void section_command(libcli2::Cli& cli, std::string_view name, std::string_view 
 }  // namespace
 
 void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber_id,
-                                       std::function<void()> refresh_prompt) {
+                                       std::function<void()> refresh_prompt, std::string administrator) {
     register_smithproxy_cli2_debug(cli);
     register_smithproxy_cli2_test(cli);
     register_diags(cli);
+
+    // Keep diagnostics available when no child exists, including CONNECT-only builds.
+    const auto network_command = [&](std::string name, const char* help) {
+        cli.command("diag network " + name).reset_definition().help(help)
+            .available_if(privileged_exec)
+            .handler([name, administrator, subscriber_id](libcli2::Context& context, const libcli2::Invocation&) {
+                try {
+                    const auto& actor = administrator.empty() ? subscriber_id : administrator;
+                    auto text = CfgFactory::get()->diagnose_network(name, actor);
+                    context.print(text);
+                    return 0;
+                } catch(const std::exception& error) {
+                    context.print(libcli2::Style::error, error.what());
+                    return -1;
+                }
+            });
+    };
+    for(const auto& query : sx::networkd::queries) network_command(query.name, query.help);
+    network_command("interfaces", "Show Core roles and NetworkD selection");
+    network_command("events", "Show recent NetworkD events retained by Core");
+    network_command("check", "Check firewall, routing and sysctls without applying changes");
+    network_command("reload", "Resubmit the latest committed network configuration");
+    network_command("rebuild", "Force replacement of the interception rules");
+    network_command("pause", "Suspend interception until resumed");
+    network_command("resume", "Restore interception after a pause");
+    network_command("stop", "Stop the worker and inhibit automatic recovery");
+    network_command("start", "Release the manual stop and apply the committed configuration");
+    network_command("restart", "Restart the worker without restarting Core");
+
     const auto show_status = [](libcli2::Context& context, const libcli2::Invocation&) {
         if (context.mode != "0") {
             const auto* config = static_cast<const ConfigCli2Session*>(context.user_data);
@@ -550,7 +596,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
 
     cli.command("show config full")
         .reset_definition()
-        .help("Show engine, administrator and GUI configuration documents")
+        .help("Show engine, network, administrator and GUI configuration documents")
         .handler([](libcli2::Context& context, const libcli2::Invocation&) {
             context.print(render_all_config_documents());
             return 0;
@@ -605,6 +651,14 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             context.print(render_section("proto_objects"));
             context.print(render_section("port_objects"));
             context.print(render_section("address_objects"));
+            return 0;
+        });
+
+    cli.command("show config network")
+        .reset_definition()
+        .help("Show network configuration")
+        .handler([](libcli2::Context& context, const libcli2::Invocation&) {
+            context.print(render_section("network"));
             return 0;
         });
 
@@ -887,8 +941,9 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
                               " to discard invalid parts.");
                 return 0;
             }
-            const int result = CfgFactory::get()->save_config();
-            if (result < 0) {
+            std::string application_status;
+            const bool result = CfgFactory::get()->save_config(&application_status);
+            if (!result) {
                 context.print(context.decor().error(std::string(force ? "enforced: " : "") +
                                                     "error writing config file!"));
                 return -1;
@@ -898,6 +953,7 @@ void register_smithproxy_cli2_commands(libcli2::Cli& cli, std::string subscriber
             if (refresh_prompt) refresh_prompt();
             context.print(context.decor().success(std::string(force ? "enforced: " : "") +
                                                   "config saved successfully."));
+            if(!application_status.empty()) context.print(application_status);
             return 0;
         });
 

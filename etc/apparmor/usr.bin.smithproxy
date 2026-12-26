@@ -17,6 +17,20 @@
   # read self
   @{SX_BIN} r,
 
+  # The privileged broker launches NetworkD under the same confinement.
+  /usr/bin/smithproxy-networkd rix,
+  @{PROC}/@{pid}/ns/net r,
+  # Native nft table listings resolve owner names through process metadata.
+  @{PROC}/ r,
+  @{PROC}/@{pid}/net/netlink r,
+  @{PROC}/@{pid}/fd/ r,
+  @{PROC}/@{pid}/fd/[0-9]* r,
+  @{PROC}/@{pid}/stat r,
+  @{PROC}/sys/net/ipv4/{ip_forward,ip_nonlocal_bind,tcp_low_latency,tcp_syn_retries} rw,
+  @{PROC}/sys/net/ipv6/{ip_nonlocal_bind,conf/all/forwarding} rw,
+  /etc/iproute2/{group,rt_realms} r,
+  /run/smithproxy-networkd-[0-9]*-[0-9a-f]* rw,
+
   # networking
   network,
 
