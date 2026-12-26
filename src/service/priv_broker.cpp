@@ -1,4 +1,5 @@
 #include <service/priv_broker.hpp>
+#include <service/spawn_actions.hpp>
 
 #include <utils/crypto.hpp>
 
@@ -349,7 +350,10 @@ private:
         int error = posix_spawn_file_actions_init(&actions);
         if(!error) {
             error = posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
-            if(!error) error = posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+
+            if(!error) {
+                error = sx::priv_broker::detail::close_inherited_descriptors(actions, 4);
+            }
 
             char mode[] = "--broker";
             char* args[] = {binary.data(), mode, nullptr};

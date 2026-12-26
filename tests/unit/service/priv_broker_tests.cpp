@@ -17,11 +17,68 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <service/priv_broker.hpp>
+#include <service/spawn_actions.hpp>
 
 namespace {
+
+TEST(PrivBrokerSpawnTest, PreservesChannelAndClosesInheritedDescriptors) {
+    // Deliberately omit CLOEXEC: the close actions must prevent this leak.
+    const int source = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(source, 0);
+    const int inherited = ::fcntl(source, F_DUPFD, 64);
+    ::close(source);
+    ASSERT_GE(inherited, 64);
+
+    auto spawn_shell = [](std::string script, posix_spawn_file_actions_t* actions) {
+        char shell[] = "/bin/sh";
+        char command[] = "-c";
+        char* args[] = {shell, command, script.data(), nullptr};
+        char* environment[] = {nullptr};
+        pid_t child = -1;
+        const int error = ::posix_spawn(&child, shell, actions, nullptr, args, environment);
+
+        if(error) {
+            return error;
+        }
+
+        int status = 0;
+        pid_t waited;
+
+        do {
+            waited = ::waitpid(child, &status, 0);
+        } while(waited < 0 && errno == EINTR);
+
+        const bool succeeded = waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        return succeeded ? 0 : EIO;
+    };
+
+    const auto descriptor_path = "/proc/self/fd/" + std::to_string(inherited);
+    EXPECT_EQ(spawn_shell("test -e " + descriptor_path, nullptr), 0);
+
+    posix_spawn_file_actions_t actions;
+    int error = ::posix_spawn_file_actions_init(&actions);
+
+    if(!error) {
+        error = ::posix_spawn_file_actions_adddup2(&actions, inherited, 3);
+
+        if(!error) {
+            error = sx::priv_broker::detail::close_inherited_descriptors(actions, 4);
+        }
+
+        if(!error) {
+            error = spawn_shell("test -e /proc/self/fd/3 && test ! -e " + descriptor_path, &actions);
+        }
+
+        ::posix_spawn_file_actions_destroy(&actions);
+    }
+
+    ::close(inherited);
+    EXPECT_EQ(error, 0);
+}
 
 class TestOperation final: public sx::priv_broker::Operation {
 public:
