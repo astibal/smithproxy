@@ -2,7 +2,17 @@
 
 Build with `-DSMITHPROXY_NETWORKD=ON` to install the private child and the
 offline archive tool alongside Core. Only the child links libnftables.
-See [cutover](networkd-cutover.md) before switching from the legacy script.
+> [!WARNING]
+> **NETWORKD USES A DIFFERENT SERVICE AND CONFIGURATION WORKFLOW.**
+> Enabled builds install `smithproxy.service` and a private worker. They stop
+> installing `sx_network` and the legacy templated Core/networking units.
+> Existing installed units and timers must be stopped and disabled during
+> [manual cutover](networkd-cutover.md). Installing the build leaves the
+> configuration and existing AppArmor profile in place. A disabled or missing
+> `network.cfg` leaves Core running without NetworkD interception.
+
+The option defaults to OFF; the legacy installation path remains available
+in that build mode. There is no `smithproxy-networkd.service` to enable.
 
 ## Activation and ownership
 
@@ -56,7 +66,8 @@ A queued or retrying configuration can differ from the active one.
 |---|---|
 | `interfaces` | Configured selectors, applied interface names and Core roles |
 | `stats`, `events` | Supervisor counters, worker counters since start and up to 32 recent messages |
-| `rules list` | Live interception table in nft syntax with handles |
+| `rules list` | Copyable live rule definitions without handles or packet/byte values |
+| `rules counters` | Live rules with packet/byte counts, reset when rules are replaced |
 | `rules generated` | Preview using the worker's active settings and current topology |
 | `rules check`, `rules diff` | Last acknowledged interception snapshot versus live kernel state, excluding handles and counter values |
 | `routing list`, `routing generated` | Relevant live policy rules and routes, or the desired entries |

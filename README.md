@@ -11,6 +11,30 @@ It uses our C++17 socket proxying library called [*socle*](https://github.com/as
 > `0.9.53.0` until you have migrated them. See the
 > [upgrade notes](CHANGELOG.md#09530---2026-12-24).
 
+## NetworkD upgrade warning
+
+> [!WARNING]
+> **BREAKING NETWORKING AND SYSTEMD SERVICE CHANGE FOR NETWORKD-ENABLED BUILDS**
+>
+> Building with `-DSMITHPROXY_NETWORKD=ON` installs **`smithproxy.service`**
+> and moves interception/routing management into a private worker started by
+> Core's privileged broker. The legacy `sx_network`, `sx-core@default.service`,
+> `sx-network@default.service` and `sx-network-check@default.timer` workflow
+> must be retired during cutover. Old files and enabled units can remain after
+> installing the new build. **Stop and disable the legacy services and timer
+> before activating NetworkD.**
+>
+> **A running Core does not guarantee that traffic is intercepted.** Migrate
+> the startup settings into `network.cfg` in the same CFtar, validate the
+> result and explicitly enable networking. Migration leaves activation off.
+> Shell hooks are not executed by the worker. Keep traffic isolated or guarded
+> throughout the transition and retain the previous binary, archive and units
+> for rollback. Follow the [complete cutover procedure](docs/networkd-cutover.md).
+>
+> The CMake option defaults to **OFF**. Builds with it disabled retain the
+> legacy installation path. Installing an enabled build does not automatically
+> migrate configuration, replace existing AppArmor site rules or switch services.
+
 ## Shared CLI and configuration libraries
 
 The CLI engine and CFtar implementation are statically linked from the pinned
