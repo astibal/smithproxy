@@ -1395,6 +1395,13 @@ bool CfgFactory::upgrade_schema(int upgrade_to_num) {
     else if(upgrade_to_num == 1059) {
         return upgrade_to_1059();
     }
+    else if(upgrade_to_num == 1060) {
+        // Expose the single-instance and separate network.cfg boundary to GUI
+        // clients. Activation and startup-script migration remain explicit;
+        // this schema step must not create or enable networking configuration.
+        log.event(INF, "marked the single-instance and NetworkD configuration schema");
+        return true;
+    }
 
 
     return false;
