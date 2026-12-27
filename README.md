@@ -4,12 +4,14 @@
 It uses our C++17 socket proxying library called [*socle*](https://github.com/astibal/socle). 
 
 > [!IMPORTANT]
-> **Last version supporting tenants**
+> **Named tenants have been removed**
 >
 > Smithproxy `0.9.53.0` is the final release with named tenant support.
-> The next release will remove it. If you use named tenants, stay on
-> `0.9.53.0` until you have migrated them. See the
-> [upgrade notes](CHANGELOG.md#09530---2026-12-24).
+> Starting with `0.9.70.0`, Smithproxy uses a single instance, whether or not
+> NetworkD is enabled at build time. If you use named tenants, stay on
+> `0.9.53.0` until you have migrated them to separate instances. Core's
+> configuration schema advances to **1060** without enabling networking.
+> See the [upgrade notes](CHANGELOG.md#release-0-9-70-0).
 
 ## NetworkD upgrade warning
 
@@ -30,6 +32,7 @@ It uses our C++17 socket proxying library called [*socle*](https://github.com/as
 > Shell hooks are not executed by the worker. Keep traffic isolated or guarded
 > throughout the transition and retain the previous binary, archive and units
 > for rollback. Follow the [complete cutover procedure](docs/networkd-cutover.md).
+> Setting `network.enabled = true` does not stop or disable old systemd units.
 >
 > The CMake option defaults to **OFF**. Builds with it disabled retain the
 > legacy installation path. Installing an enabled build does not automatically

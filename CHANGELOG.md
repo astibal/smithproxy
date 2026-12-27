@@ -10,16 +10,22 @@ Older release notes remain available in the historical document.
 
 ## [Unreleased]
 
-> [!WARNING]
-> **MANUAL NETWORKING AND SYSTEMD CUTOVER REQUIRED WHEN ENABLING NETWORKD**
+<a name="release-0-9-70-0"></a>
+
+## [0.9.70.0] - 2026-12-27
+
+> [!IMPORTANT]
+> **Named tenants are no longer supported.**
 >
-> NetworkD-enabled installations use **`smithproxy.service`** and a private
-> network worker. Retire the legacy `sx-core@default`, `sx-network@default`
-> and `sx-network-check@default` timer/service setup before activating it.
-> Older installed files are retained; installation does not disable them.
-> **Core can run without interception if `network.cfg` is absent or disabled.**
-> Migration requires review and explicit activation. Preserve the previous
-> binary, CFtar and service setup, and follow [the cutover guide](docs/networkd-cutover.md).
+> This affects every build. If you use even one named tenant, stay on
+> `0.9.53.0` until you have migrated to separate instances.
+>
+> **NetworkD fundamentally changes networking and systemd services.**
+>
+> If you opt into NetworkD, a private worker replaces `sx_network`.
+> You must switch services manually. Core can run without intercepting traffic
+> until you enable networking. See [Changed](#networkd-0-9-70-0) and follow
+> [Migrate to NetworkD](#migrate-to-networkd).
 
 ### Added
 - Optional Linux NetworkD worker, built with `-DSMITHPROXY_NETWORKD=ON`.
@@ -33,18 +39,124 @@ Older release notes remain available in the historical document.
   `rules list` gives copyable definitions; `rules counters` adds live packet
   and byte counts, which reset when rules are replaced.
 
-### Upgrade notes
-- Enabled builds install `smithproxy.service`, `smithproxy-networkd` and
-  `smithproxy-network-config`. They stop installing the legacy script and
-  templated networking/Core units. There is no separate NetworkD systemd unit.
-- `smithproxy.startup.cfg` remains available for migration/rollback. The worker
-  receives validated configuration from Core and does not execute shell hooks.
-- A migrated `network.cfg` is initially disabled. Enabling it requires TPROXY
-  or REDIRECT listeners and explicit CLI activation followed by `save config`.
-  CONNECT/SOCKS-only deployments need no network worker.
-- Existing AppArmor profiles are preserved by installation. Review the NetworkD
-  additions and retain deployment-specific permissions before reloading a profile.
+<a name="networkd-0-9-70-0"></a>
 
+### Changed
+- NetworkD builds install `smithproxy.service` in place of the templated Core
+  and networking units and their check timer. Core starts `smithproxy-networkd`
+  through the privileged broker and supervises it over a private socket.
+  The worker applies nftables rules, policy routing and sysctls from
+  `network.cfg` and Core's listener settings. It does not execute shell hooks.
+- Remove named-tenant selection and tenant-specific configuration loading.
+  The former default instance now uses `smithproxy.cfg`, `smithproxy.cftar`
+  and `smithproxy.startup.cfg`. Smithproxy keeps recovery copies when it
+  renames legacy default files and refuses to overwrite existing files.
+  Legacy CFG-to-CFtar schema upgrades remain supported.
+- Advance the Core configuration schema from 1059 to **1060** so GUI clients
+  can identify the single-instance and separate networking configuration model.
+  This marker does not create `network.cfg`, enable networking or change
+  existing network settings. The CFtar archive format and the independent
+  administrator and GUI configuration schemas are unchanged.
+
+### Fixed
+- Build and spawn the NetworkD worker on musl-based Linux distributions,
+  closing unrelated inherited descriptors with portable POSIX spawn actions.
+- Preserve atomic configuration filename promotion on musl.
+
+### Upgrade notes
+- Core requires a successful backup before upgrading the configuration schema.
+- Builds without NetworkD retain the legacy networking setup. CONNECT/SOCKS-only
+  deployments do not need a network worker.
+
+### Migrate to NetworkD
+
+Follow these steps for an existing `sx_network` installation with TPROXY or
+REDIRECT enabled. Stop if a step fails. Installing the build or enabling
+networking in the CLI does not disable the old systemd units.
+
+1. **Plan a maintenance window.** [Build with NetworkD enabled](docs/networkd-cutover.md#1-prepare-and-preserve-the-current-deployment)
+   in `build-networkd`. Back up the active CFtar, binaries, libraries, units
+   and overrides. Record which units are enabled. Keep independent admin access.
+
+2. **Isolate traffic and turn off the old services.** Run these commands
+   for the units installed on your host. Stop any custom `sx_network` jobs too.
+
+   ```sh
+   sudo systemctl stop sx-network-check@default.timer sx-network-check@default.service
+   sudo systemctl stop sx-core@default.service sx-network@default.service
+   sudo systemctl disable sx-network-check@default.timer sx-core@default.service sx-network@default.service
+   ```
+
+3. **Install the new build.**
+
+   ```sh
+   sudo cmake --install build-networkd
+   sudo systemctl daemon-reload
+   sudo systemctl cat smithproxy.service
+   ```
+
+   Carry over any required Core options such as `-c` or `--run-as` to
+   `smithproxy.service`. If you use AppArmor, [update and reload the profile](docs/networkd-cutover.md#3-install-and-review-confinement).
+
+4. **Migrate the active archive while Core is stopped.** Use your actual
+   CFtar path below. If it already contains `network.cfg`, set `archive`,
+   skip to `--validate` and check whether networking is already enabled.
+
+   ```sh
+   archive=/etc/smithproxy/smithproxy.cftar
+   sudo smithproxy-network-config --migration-preview "$archive"
+   ```
+
+   Review the interfaces, ports and bypasses. If they match your deployment,
+   write the settings and validate the result.
+
+   ```sh
+   sudo smithproxy-network-config --migrate-config "$archive"
+   sudo smithproxy-network-config --validate "$archive"
+   ```
+
+   Migration keeps `smithproxy.startup.cfg` and creates `network.cfg` with
+   networking disabled.
+
+5. **Start Core and log in** as a Smithproxy administrator.
+
+   ```sh
+   sudo systemctl start smithproxy.service
+   sudo smithproxy-cli
+   ```
+
+6. **Enable networking in the Smithproxy CLI.** Review the settings first.
+
+   ```text
+   show config network
+   configure network
+   set enabled true
+   save config
+   end
+   ```
+
+   Saving queues the change. With TPROXY or REDIRECT enabled, Core starts
+   NetworkD automatically and the worker applies the rules. **No Core restart
+   or separate NetworkD service is required.**
+
+7. **Verify interception before restoring traffic.** In the same CLI, wait
+   for `RUNNING` and `Configuration: settled`. Check the rules and routing.
+
+   ```text
+   diag network status
+   diag network check
+   diag network rules list
+   diag network routing list
+   ```
+
+   Look for `Interception table: OK`. Routing and sysctls may report
+   `unmanaged` if NetworkD does not manage them. Send a test connection
+   through each required path and confirm it reaches Smithproxy.
+   If a check fails, inspect `diag network events` and keep traffic
+   isolated while you fix the issue or [roll back](docs/networkd-cutover.md#6-roll-back-as-one-consistent-deployment).
+
+8. **Enable the new service at boot.** Back in the shell, run
+   `sudo systemctl enable smithproxy.service`, then restore normal traffic.
 
 ## [0.9.53.0] - 2026-12-24
 
@@ -189,7 +301,8 @@ Retrospective highlights since 0.9.32.
   captive portal identity backend, smithdog supervisor, and smithd backend are
   removed. Review deployments relying on those components before upgrading.
 
-[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.53.0...master
+[Unreleased]: https://github.com/astibal/smithproxy/compare/0.9.70.0...master
+[0.9.70.0]: https://github.com/astibal/smithproxy/compare/0.9.53.0...0.9.70.0
 [0.9.53.0]: https://github.com/astibal/smithproxy/compare/0.9.52.0...0.9.53.0
 [0.9.52.0]: https://github.com/astibal/smithproxy/compare/0.9.51.0...0.9.52.0
 [0.9.51.0]: https://github.com/astibal/smithproxy/compare/0.9.50.0...0.9.51.0
